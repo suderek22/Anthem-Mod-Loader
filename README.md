@@ -18,12 +18,12 @@ Run `python build.py`. The folder `dist\Anthem Mod Loader` contains the standalo
 ## Mod management and safety
 
 - The selected Azimuth directory is the only install managed by the app.
-- Uninstall removes only the selected mod DLL and matching INI.
-- Update archives are limited to the selected mod DLL; an existing INI is preserved.
-- Shop packages are restricted to mod DLL/INI payloads in `fh2-mods`; the Azimuth loader/proxy DLLs are excluded.
+- Uninstall removes the selected mod DLL, its matching INI, and resources tracked from its installed packages.
+- Updates preserve existing INI files, replace the selected mod DLL, synchronize package resources, and immediately update the displayed version. Update All checks repository-backed mods and installs selected available releases together.
+- Shop packages can include any files beneath their `fh2-mods` directory, including nested resource folders; platform metadata and proxy DLLs are excluded. The manager tracks these files so updates remove stale package assets and uninstall cleans up those resources.
 - Archive paths are checked before installation. The app does not elevate, change game assets, alter saves, or distribute Azimuth or the game.
 
-The requested registry endpoint (`https://fh2mods.com/api/registry/v1`) returned HTTP 410 during development. The shop reports this failure directly instead of inventing catalog entries; the endpoint can be changed in Settings when FH2Mods publishes a replacement.
+The shop reads `https://fh2mods.com/api/mods/v1?kind=all`, follows the API's pagination, and reports catalog failures directly. Package download and installation are limited to HTTPS URLs from FH2Mods or supported GitHub release hosts.
 
 ## Tests
 

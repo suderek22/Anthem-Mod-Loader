@@ -4,10 +4,12 @@ import json
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
-DEFAULT_REGISTRY_URL = "https://fh2mods.com/api/registry/v1"
+DEFAULT_REGISTRY_URL = "https://fh2mods.com/api/mods/v1?kind=all"
+PAGE_LIMIT = 100
+MAX_PAGES = 100
 
 
 class RegistryError(RuntimeError):
@@ -22,6 +24,11 @@ class CatalogMod:
     download_url: str
     repository: str
     dll_name: str
+    slug: str = ""
+    kind: str = "mod"
+    category: str = ""
+    canonical_url: str = ""
+    requirements: tuple[str, ...] = ()
 
 
 def _first(item: dict, *keys: str) -> str:
@@ -47,42 +54,101 @@ def _catalog_items(payload: object) -> list[dict]:
     raise RegistryError("The registry response did not contain a recognized mod list.")
 
 
-def fetch_catalog(url: str = DEFAULT_REGISTRY_URL) -> list[CatalogMod]:
-    request = urllib.request.Request(
-        url,
-        headers={"Accept": "application/json", "User-Agent": "Anthem-Mod-Loader/0.1"},
-    )
+def _page_url(url: str, page: int) -> str:
+    parts = urlsplit(url)
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    query.update(kind="all", limit=str(PAGE_LIMIT), page=str(page))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
+
+
+def _request_page(url: str) -> dict:
+    request = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "Anthem-Mod-Loader/0.1"})
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
-            payload = json.loads(response.read(5 * 1024 * 1024 + 1))
+            raw = response.read(16 * 1024 * 1024 + 1)
+            if len(raw) > 16 * 1024 * 1024:
+                raise RegistryError("FH2Mods catalog page exceeded the 16 MiB response limit.")
+            payload = json.loads(raw)
     except urllib.error.HTTPError as error:
-        if error.code == 410:
-            raise RegistryError(
-                "FH2Mods returned HTTP 410: this registry endpoint is no longer available. "
-                "Check the FH2Mods API documentation for its replacement."
-            ) from error
-        raise RegistryError(f"FH2Mods registry returned HTTP {error.code}.") from error
+        try:
+            body = json.loads(error.read(64 * 1024))
+            message = body.get("error", {}).get("message", "")
+        except (json.JSONDecodeError, AttributeError):
+            message = ""
+        if error.code == 429:
+            retry_after = error.headers.get("Retry-After", "")
+            suffix = f" Retry after {retry_after} seconds." if retry_after else " Retry later."
+            raise RegistryError(f"FH2Mods rate-limited the catalog request.{suffix} {message}".strip()) from error
+        raise RegistryError(message or f"FH2Mods registry returned HTTP {error.code}.") from error
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
         raise RegistryError(f"Could not read the FH2Mods registry: {error}") from error
+    if not isinstance(payload, dict):
+        raise RegistryError("FH2Mods returned an invalid catalog response.")
+    return payload
+
+
+def _requirements(item: dict) -> tuple[str, ...]:
+    dependencies = item.get("dependencies", [])
+    if not isinstance(dependencies, list):
+        return ()
+    result = []
+    for dependency in dependencies:
+        if not isinstance(dependency, dict):
+            continue
+        label = _first(dependency, "label", "name", "id")
+        version = _first(dependency, "version")
+        if label:
+            result.append(f"{label} {version}".strip())
+    return tuple(result)
+
+
+def fetch_catalog(url: str = DEFAULT_REGISTRY_URL) -> list[CatalogMod]:
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.hostname not in {"fh2mods.com", "www.fh2mods.com"}:
+        raise RegistryError("The catalog URL must use HTTPS on fh2mods.com.")
 
     catalog: list[CatalogMod] = []
-    for item in _catalog_items(payload):
-        name = _first(item, "name", "title", "display_name")
-        download_url = _first(item, "download_url", "downloadUrl", "download", "asset_url")
-        if not name:
-            continue
-        repository = _first(item, "repository", "repo", "github")
-        parsed_repository = urlparse(repository)
-        if parsed_repository.hostname == "github.com":
-            repository = "/".join(parsed_repository.path.strip("/").split("/")[:2])
-        catalog.append(
-            CatalogMod(
-                name=name,
-                description=_first(item, "description", "summary"),
-                version=_first(item, "version", "latest_version", "tag_name"),
-                download_url=download_url,
-                repository=repository,
-                dll_name=_first(item, "dll", "dll_name", "file"),
+    seen_slugs: set[str] = set()
+    for page in range(1, MAX_PAGES + 1):
+        payload = _request_page(_page_url(url, page))
+        items = _catalog_items(payload)
+        for item in items:
+            name = _first(item, "title", "name", "display_name")
+            if not name:
+                continue
+            slug = _first(item, "slug", "id")
+            if slug and slug.casefold() in seen_slugs:
+                continue
+            if slug:
+                seen_slugs.add(slug.casefold())
+            source_url = _first(item, "sourceUrl", "source_url", "repository", "repo", "github")
+            source = urlsplit(source_url)
+            repository = (
+                "/".join(source.path.strip("/").split("/")[:2])
+                if source.scheme == "https" and source.hostname == "github.com"
+                else ""
             )
-        )
+            catalog.append(
+                CatalogMod(
+                    name=name,
+                    description=_first(item, "summary", "description"),
+                    version=_first(item, "version", "latest_version", "tag_name"),
+                    download_url=_first(item, "downloadUrl", "download_url", "download", "asset_url"),
+                    repository=repository,
+                    dll_name=_first(item, "dll", "dll_name", "dllName", "primaryDll"),
+                    slug=slug,
+                    kind=_first(item, "kind") or "mod",
+                    category=_first(item, "category"),
+                    canonical_url=_first(item, "canonicalUrl", "canonical_url"),
+                    requirements=_requirements(item),
+                )
+            )
+        pagination = payload.get("pagination")
+        if isinstance(pagination, dict):
+            if not pagination.get("hasNext", False):
+                break
+        elif len(items) < PAGE_LIMIT:
+            break
+    else:
+        raise RegistryError(f"FH2Mods catalog exceeded the {MAX_PAGES}-page safety limit.")
     return catalog

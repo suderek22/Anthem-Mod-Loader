@@ -11,15 +11,16 @@ Provide a portable Windows desktop companion for FH2 Mod Platform installations.
 - Toggle a mod using the platform-native `fh2-mods\platform-disabled.txt` list. Changes take effect on the next game start.
 - Edit a selected mod's adjacent `.ini` file in a text editor and save it in place.
 - Read `platform.log` and session logs under `platform-logs`; identify each mod's last logged initialization outcome and expose relevant error/warning lines.
-- Check GitHub releases for installed mods with a repository, and provide an update action when a newer compatible release and downloadable asset are available.
-- Show a Mods Shop tab backed by the requested registry endpoint. Treat registry failures and unknown response shapes as visible errors; do not silently substitute fabricated listings. The API root returned HTTP 410 during initial verification, so live catalog/install support must be conditional on an available endpoint/schema.
-- Uninstall a selected mod only after confirmation, removing its DLL and matching INI while leaving unrelated files and platform metadata untouched.
+- Check GitHub releases for installed mods with a repository, provide per-mod and Update All actions when newer releases have downloadable ZIP assets, preserve existing INI files, and show successful versions immediately.
+- Show a Mods Shop tab backed by `https://fh2mods.com/api/mods/v1?kind=all`. Follow pagination, display catalog details, and treat API failures or unknown response shapes as visible errors.
+- Install shop packages from supported HTTPS FH2Mods or GitHub URLs. Copy all files beneath the package's `fh2-mods` directory, including nested resource folders, while excluding platform metadata and proxy DLLs.
+- Uninstall a selected mod only after confirmation, removing its DLL, matching INI, and package resources recorded in an app-local manifest while leaving unrelated files and platform metadata untouched.
 
 ## Runtime and packaging
 
 - Python 3.12+ and PySide6, matching Car Pack Studio's Qt-for-Python stack.
 - Windows x64 desktop UI; PyInstaller one-folder portable distribution, with no service, installer, or elevation requirement.
-- Persist only application preferences (last Azimuth path and window state) in the user's local application data. Mod state remains in the selected Azimuth installation.
+- Persist application preferences and per-install version/manifest metadata in the user's local application data. Platform enable state remains in the selected Azimuth installation.
 - Reuse Car Pack Studio's dark Fusion/Segoe UI styling and palette; keep this project independent of Car Pack Studio source files.
 
 ## Components
@@ -36,7 +37,7 @@ Provide a portable Windows desktop companion for FH2 Mod Platform installations.
 - `platform-disabled.txt` is the platform's native enable switch: one DLL filename per line, case-insensitive. Preserve unrelated entries and comments when changing it.
 - Do not alter `platform-mods.txt`, loader/proxy DLLs, saves, game assets, or logs during ordinary management.
 - Only install archives after validating every destination remains under the selected Azimuth directory; refuse ambiguous, nested, or unsafe payloads and report failures to the user.
-- Never overwrite a mod's INI during update or uninstall. Uninstall removes only the selected mod's DLL and INI after confirmation.
+- Never overwrite an existing mod INI during update. Track manager-installed package paths per mod so later updates remove stale bundled resources and uninstall removes only the selected mod's tracked files.
 - Log health is based on the most recent available platform session log, not the age of `platform.log` alone; absence of an explicit error is not proof that a mod initialized successfully.
 
 ## Initial acceptance checks
@@ -46,5 +47,5 @@ Provide a portable Windows desktop companion for FH2 Mod Platform installations.
 - Edit/save/reload an INI file.
 - Surface the test installation's per-mod log excerpts and distinguish explicit errors from no recorded failure.
 - Run GitHub release checks for a repository-backed mod and reject an unsafe ZIP path.
-- Show the registry's 410 response as an actionable shop error.
+- Load all pages from the FH2Mods catalog API and install a package containing nested `fh2-mods` resources without replacing an existing INI.
 - Start the GUI offscreen and run focused unit tests for parsing, toggle preservation, log classification, version comparison, and archive path validation.

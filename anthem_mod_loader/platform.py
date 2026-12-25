@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
+import json
 import re
+import stat
 import tempfile
 import zipfile
 from dataclasses import dataclass
@@ -28,6 +30,8 @@ class InstalledMod:
 class InstallResult:
     installed: list[str]
     preserved_ini: list[str]
+    files: list[str]
+    removed_files: list[str]
 
 
 def validate_azimuth(path: str | Path) -> Path:
@@ -145,7 +149,7 @@ def save_ini(path: Path, text: str) -> None:
     _atomic_write(path, text.encode("utf-8"))
 
 
-def uninstall_mod(mods_dir: Path, dll_name: str) -> list[Path]:
+def uninstall_mod(mods_dir: Path, dll_name: str, manifest_dir: Path | None = None) -> list[Path]:
     if Path(dll_name).name != dll_name or not dll_name.casefold().endswith(".dll"):
         raise ValueError("A mod uninstall must use a DLL filename.")
     dll = mods_dir / dll_name
@@ -153,8 +157,8 @@ def uninstall_mod(mods_dir: Path, dll_name: str) -> list[Path]:
         raise FileNotFoundError(dll)
     if (mods_dir / "platform-disabled.txt").exists():
         set_mod_enabled(mods_dir, dll_name, enabled=True)
-    removed = [dll]
-    dll.unlink()
+    owned = _read_asset_manifest(manifest_dir, dll_name) if manifest_dir else set()
+    candidates = {PurePosixPath(dll_name)}
     ini = next(
         (
             item
@@ -165,8 +169,18 @@ def uninstall_mod(mods_dir: Path, dll_name: str) -> list[Path]:
         None,
     )
     if ini:
-        ini.unlink()
-        removed.append(ini)
+        candidates.add(PurePosixPath(ini.name))
+    candidates.update(PurePosixPath(item) for item in owned)
+    removed: list[Path] = []
+    for relative in sorted(candidates, key=lambda item: (len(item.parts), str(item).casefold())):
+        target = _safe_target_path(mods_dir, relative)
+        if target.is_file():
+            target.unlink()
+            removed.append(target)
+        _remove_empty_parents(target.parent, mods_dir)
+    if manifest_dir:
+        manifest = _manifest_path(manifest_dir, dll_name)
+        manifest.unlink(missing_ok=True)
     return removed
 
 
@@ -187,17 +201,164 @@ def _atomic_write(path: Path, contents: bytes) -> None:
         raise
 
 
-def _archive_basename(name: str) -> str | None:
+def _safe_archive_parts(name: str) -> tuple[str, ...]:
     normalized = name.replace("\\", "/")
     path = PurePosixPath(normalized)
     if path.is_absolute() or re.match(r"^[A-Za-z]:", normalized):
         raise ValueError(f"Unsafe absolute path in archive: {name}")
-    if any(part in ("..", ".") for part in path.parts):
+    if any(
+        part in ("..", ".")
+        or ":" in part
+        or part.endswith((" ", "."))
+        for part in path.parts
+    ):
         raise ValueError(f"Unsafe relative path in archive: {name}")
-    basename = path.name
-    if basename.casefold().endswith((".dll", ".ini")):
-        return basename
-    return None
+    return path.parts
+
+
+_PLATFORM_FILES = {
+    "platform-disabled.txt",
+    "platform-online.txt",
+    "platform-mods.txt",
+    "platform-seen.txt",
+    "platform-session.json",
+    "platform.log",
+    "platform-tables.txt",
+    "platform-db.txt",
+    "platform-files.txt",
+    "platform-language.ini",
+}
+_PROXY_DLLS = {"dwrite.dll", "d3dcompiler_47.dll", "winmm.dll"}
+
+
+def _manifest_path(manifest_dir: Path, dll_name: str) -> Path:
+    import hashlib
+
+    digest = hashlib.sha256(dll_name.casefold().encode("utf-8")).hexdigest()
+    return manifest_dir / f"{digest}.json"
+
+
+def _read_asset_manifest(manifest_dir: Path, dll_name: str) -> set[str]:
+    path = _manifest_path(manifest_dir, dll_name)
+    if not path.is_file():
+        return set()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"Could not read the managed-file manifest for {dll_name}: {error}") from error
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("dll"), str)
+        or payload["dll"].casefold() != dll_name.casefold()
+    ):
+        raise ValueError(f"The managed-file manifest for {dll_name} is invalid.")
+    files = payload.get("files")
+    if not isinstance(files, list) or any(not isinstance(item, str) for item in files):
+        raise ValueError(f"The managed-file manifest for {dll_name} is invalid.")
+    result = set()
+    for item in files:
+        parts = _safe_archive_parts(item)
+        if parts:
+            result.add(PurePosixPath(*parts).as_posix())
+    return result
+
+
+def _safe_target_path(mods_dir: Path, relative: PurePosixPath) -> Path:
+    parts = _safe_archive_parts(relative.as_posix())
+    if not parts:
+        raise ValueError("An empty package path is not valid.")
+    root = mods_dir.resolve()
+    target = mods_dir.joinpath(*parts)
+    if not target.resolve(strict=False).is_relative_to(root):
+        raise ValueError(f"Managed file path escapes fh2-mods: {relative}")
+    return target
+
+
+def _remove_empty_parents(start: Path, root: Path) -> None:
+    current = start
+    while current != root and current.is_relative_to(root):
+        try:
+            current.rmdir()
+        except OSError:
+            break
+        current = current.parent
+
+
+def _package_payload(
+    archive: zipfile.ZipFile,
+    required_dll: str | None,
+) -> tuple[dict[str, tuple[zipfile.ZipInfo, PurePosixPath, bool]], str]:
+    files: dict[str, tuple[zipfile.ZipInfo, PurePosixPath, bool]] = {}
+    root_dlls: dict[str, tuple[zipfile.ZipInfo, PurePosixPath, bool]] = {}
+    expanded_size = 0
+    for info in archive.infolist():
+        if info.is_dir():
+            continue
+        expanded_size += info.file_size
+        if info.file_size > 200 * 1024 * 1024 or expanded_size > 200 * 1024 * 1024:
+            raise ValueError("Archive expands beyond the 200 MiB safety limit.")
+        if info.flag_bits & 0x1:
+            raise ValueError("Encrypted mod archives are not supported.")
+        if stat.S_ISLNK(info.external_attr >> 16):
+            raise ValueError(f"Symbolic links are not allowed in mod archives: {info.filename}")
+        parts = _safe_archive_parts(info.filename)
+        if not parts:
+            continue
+        if parts[-1].casefold() in _PROXY_DLLS:
+            continue
+        folded = [part.casefold() for part in parts]
+        if "fh2-mods" in folded:
+            marker = folded.index("fh2-mods")
+            relative_parts = parts[marker + 1 :]
+            if not relative_parts:
+                continue
+            if len(relative_parts) == 1 and relative_parts[0].casefold() in _PLATFORM_FILES:
+                continue
+            relative = PurePosixPath(*relative_parts)
+            is_primary = len(relative_parts) == 1 and relative.suffix.casefold() == ".dll"
+            key = relative.as_posix().casefold()
+            entry = (info, relative, is_primary)
+            if key in files:
+                raise ValueError(f"Archive contains duplicate fh2-mods path: {relative}")
+            files[key] = entry
+            if is_primary:
+                root_dlls[relative.name.casefold()] = entry
+        elif len(parts) <= 2 and Path(parts[-1]).suffix.casefold() in {".dll", ".ini"}:
+            relative = PurePosixPath(parts[-1])
+            is_primary = relative.suffix.casefold() == ".dll"
+            key = relative.as_posix().casefold()
+            entry = (info, relative, is_primary)
+            if key in files:
+                raise ValueError(f"Archive contains duplicate package path: {relative}")
+            files[key] = entry
+            if is_primary:
+                root_dlls[relative.name.casefold()] = entry
+
+    if required_dll:
+        primary_key = required_dll.casefold()
+        if primary_key not in root_dlls:
+            raise ValueError(f"Archive does not contain {required_dll} at the fh2-mods root.")
+    else:
+        if not root_dlls:
+            raise ValueError("Archive does not contain an installable mod DLL.")
+        if len(root_dlls) > 1:
+            raise ValueError("Archive contains multiple mod DLLs; specify the target DLL.")
+        primary_key = next(iter(root_dlls))
+
+    primary = root_dlls[primary_key]
+    primary_stem = Path(primary[1].name).stem.casefold()
+    selected: dict[str, tuple[zipfile.ZipInfo, PurePosixPath, bool]] = {}
+    for key, entry in files.items():
+        info, relative, is_primary = entry
+        is_nested_asset = len(relative.parts) > 1 and "fh2-mods" in [
+            part.casefold() for part in _safe_archive_parts(info.filename)
+        ]
+        is_related_ini = relative.suffix.casefold() == ".ini" and Path(relative.name).stem.casefold() == primary_stem
+        if key == primary_key or is_nested_asset or is_related_ini:
+            selected[key] = entry
+    if primary_key not in selected:
+        selected[primary_key] = primary
+    return selected, primary[1].name
 
 
 def install_mod_archive(
@@ -205,72 +366,74 @@ def install_mod_archive(
     mods_dir: Path,
     required_dll: str | None = None,
     overwrite_dll: bool = False,
+    manifest_dir: Path | None = None,
 ) -> InstallResult:
     if required_dll and (Path(required_dll).name != required_dll or not required_dll.casefold().endswith(".dll")):
         raise ValueError("The requested mod must be a DLL filename.")
     with zipfile.ZipFile(archive_path) as archive:
-        payload: dict[str, tuple[zipfile.ZipInfo, str]] = {}
-        expanded_size = 0
-        for info in archive.infolist():
-            if info.is_dir():
-                continue
-            expanded_size += info.file_size
-            if info.file_size > 200 * 1024 * 1024 or expanded_size > 200 * 1024 * 1024:
-                raise ValueError("Archive expands beyond the 200 MiB safety limit.")
-            basename = _archive_basename(info.filename)
-            if basename is None:
-                continue
-            if basename.casefold() in {"dwrite.dll", "d3dcompiler_47.dll", "winmm.dll"}:
-                continue
-            key = basename.casefold()
-            if key in payload:
-                raise ValueError(f"Archive contains duplicate managed filename: {basename}")
-            payload[key] = (info, basename)
-
-        dlls = {key: item for key, item in payload.items() if item[1].casefold().endswith(".dll")}
-        if required_dll:
-            requested = required_dll.casefold()
-            if requested not in dlls:
-                raise ValueError(f"Archive does not contain {required_dll}.")
-            dlls = {requested: dlls[requested]}
-        if not dlls:
-            raise ValueError("Archive does not contain an installable mod DLL.")
-        if len(dlls) != 1:
-            raise ValueError("Archive contains multiple mod DLLs; select a specific mod package.")
-
-        selected: dict[str, tuple[zipfile.ZipInfo, str]] = dict(dlls)
-        for key, (info, name) in payload.items():
-            if name.casefold().endswith(".ini") and Path(name).stem.casefold() in {
-                Path(item[1]).stem.casefold() for item in dlls.values()
-            }:
-                selected[key] = (info, name)
-        targets = {key: mods_dir / item[1] for key, item in selected.items()}
+        selected, primary_dll = _package_payload(archive, required_dll)
+        previous = _read_asset_manifest(manifest_dir, primary_dll) if manifest_dir else set()
+        targets = {
+            key: _safe_target_path(mods_dir, entry[1])
+            for key, entry in selected.items()
+        }
         for key, target in targets.items():
-            is_dll = key in dlls
-            if target.exists() and is_dll and not overwrite_dll:
-                raise FileExistsError(f"{target.name} is already installed.")
+            if not target.exists() or target.suffix.casefold() == ".ini":
+                continue
+            if not overwrite_dll:
+                raise FileExistsError(f"{target.relative_to(mods_dir)} is already present in fh2-mods.")
         mods_dir.mkdir(parents=True, exist_ok=True)
-        staged: list[tuple[Path, Path, bool]] = []
+        staged: list[tuple[Path, Path, str]] = []
         preserved_ini: list[str] = []
+        owned: set[str] = set()
+        if manifest_dir:
+            for item in previous:
+                if PurePosixPath(item).suffix.casefold() == ".ini":
+                    target = _safe_target_path(mods_dir, PurePosixPath(item))
+                    if target.is_file():
+                        owned.add(item)
         try:
-            for key, (info, _) in selected.items():
+            for key, (info, relative, _) in selected.items():
                 target = targets[key]
                 if target.exists() and target.suffix.casefold() == ".ini":
-                    preserved_ini.append(target.name)
+                    rel_name = relative.as_posix()
+                    preserved_ini.append(rel_name)
+                    if rel_name in previous:
+                        owned.add(rel_name)
                     continue
-                fd, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=mods_dir)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if not target.parent.resolve().is_relative_to(mods_dir.resolve()):
+                    raise ValueError(f"Package destination escapes fh2-mods: {relative}")
+                fd, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
                 temp_path = Path(temp_name)
-                staged.append((temp_path, target, key in dlls))
+                staged.append((temp_path, target, relative.as_posix()))
                 with os.fdopen(fd, "wb") as stream, archive.open(info) as source:
                     while chunk := source.read(1024 * 1024):
                         stream.write(chunk)
+                        if stream.tell() > 200 * 1024 * 1024:
+                            raise ValueError("An archive file expands beyond the 200 MiB safety limit.")
+                owned.add(relative.as_posix())
             for temp_path, target, _ in staged:
                 os.replace(temp_path, target)
+            if manifest_dir:
+                for stale in sorted(previous - owned, key=str.casefold):
+                    target = _safe_target_path(mods_dir, PurePosixPath(stale))
+                    if target.is_file():
+                        target.unlink()
+                    _remove_empty_parents(target.parent, mods_dir)
+                manifest_dir.mkdir(parents=True, exist_ok=True)
+                manifest = {"dll": primary_dll, "files": sorted(owned, key=str.casefold)}
+                _atomic_write(
+                    _manifest_path(manifest_dir, primary_dll),
+                    json.dumps(manifest, indent=2).encode("utf-8"),
+                )
         except Exception:
             for temp_path, _, _ in staged:
                 temp_path.unlink(missing_ok=True)
             raise
         return InstallResult(
-            installed=[target.name for _, target, is_dll in staged if is_dll],
+            installed=[primary_dll],
             preserved_ini=preserved_ini,
+            files=[relative for _, _, relative in staged],
+            removed_files=sorted(previous - owned, key=str.casefold),
         )

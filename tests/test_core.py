@@ -4,6 +4,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from anthem_mod_loader.github import has_newer_version
 from anthem_mod_loader.logs import inspect_mod_health
@@ -14,6 +15,7 @@ from anthem_mod_loader.platform import (
     set_mod_enabled,
     uninstall_mod,
 )
+from anthem_mod_loader.registry import fetch_catalog
 
 
 class PlatformTests(unittest.TestCase):
@@ -111,12 +113,90 @@ class PlatformTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "installable mod DLL"):
             install_mod_archive(archive, self.mods)
 
+    def test_update_tracks_nested_resources_removes_stale_assets_and_preserves_ini(self):
+        manifests = self.root / "appdata" / "manifests"
+        (self.mods / "Sample.ini").unlink()
+        first = self.root / "first.zip"
+        with zipfile.ZipFile(first, "w") as output:
+            output.writestr("release/fh2-mods/Sample.dll", b"new")
+            output.writestr("release/fh2-mods/HonkHonk/old.bank", b"old resource")
+            output.writestr("release/fh2-mods/Sample.ini", b"value=2")
+            output.writestr("release/fh2-mods/platform-mods.txt", b"must not install")
+        installed = install_mod_archive(
+            first,
+            self.mods,
+            "Sample.dll",
+            overwrite_dll=True,
+            manifest_dir=manifests,
+        )
+        self.assertEqual((self.mods / "HonkHonk" / "old.bank").read_bytes(), b"old resource")
+        (self.mods / "Sample.ini").write_text("user_config=customized", encoding="utf-8")
+        self.assertIn(
+            "Sample.dll\tSample Mod",
+            (self.mods / "platform-mods.txt").read_text(encoding="utf-8"),
+        )
+        self.assertIn("HonkHonk/old.bank", installed.files)
+
+        second = self.root / "second.zip"
+        with zipfile.ZipFile(second, "w") as output:
+            output.writestr("release/fh2-mods/Sample.dll", b"newer")
+            output.writestr("release/fh2-mods/HonkHonk/new.bank", b"new resource")
+        updated = install_mod_archive(
+            second,
+            self.mods,
+            "Sample.dll",
+            overwrite_dll=True,
+            manifest_dir=manifests,
+        )
+        self.assertEqual((self.mods / "Sample.dll").read_bytes(), b"newer")
+        self.assertEqual((self.mods / "HonkHonk" / "new.bank").read_bytes(), b"new resource")
+        self.assertFalse((self.mods / "HonkHonk" / "old.bank").exists())
+        self.assertEqual(updated.removed_files, ["HonkHonk/old.bank"])
+        self.assertEqual(
+            (self.mods / "Sample.ini").read_text(encoding="utf-8"),
+            "user_config=customized",
+        )
+
+        removed = uninstall_mod(self.mods, "Sample.dll", manifests)
+        self.assertEqual(
+            {path.relative_to(self.mods).as_posix() for path in removed},
+            {"Sample.dll", "Sample.ini", "HonkHonk/new.bank"},
+        )
+        self.assertFalse((self.mods / "HonkHonk").exists())
+
 
 class ReleaseTests(unittest.TestCase):
     def test_version_comparison_handles_v_prefix_and_zero_padding(self):
         self.assertTrue(has_newer_version("v1.3.0", "1.2"))
         self.assertFalse(has_newer_version("1.2.0", "v1.2"))
         self.assertFalse(has_newer_version("1.1.9", "1.2.0"))
+
+
+class RegistryTests(unittest.TestCase):
+    def test_fetch_catalog_follows_all_pages_and_deduplicates_slugs(self):
+        pages = [
+            {
+                "mods": [
+                    {"title": f"Mod {index}", "slug": f"mod-{index}", "kind": "mod"}
+                    for index in range(100)
+                ],
+                "pagination": {"hasNext": True},
+            },
+            {
+                "mods": [
+                    {"title": f"Mod {index}", "slug": f"mod-{index}", "kind": "mod"}
+                    for index in range(100, 161)
+                ]
+                + [{"title": "Duplicate", "slug": "mod-0", "kind": "mod"}],
+                "pagination": {"hasNext": False},
+            },
+        ]
+        with patch("anthem_mod_loader.registry._request_page", side_effect=pages) as request:
+            catalog = fetch_catalog()
+        self.assertEqual(len(catalog), 161)
+        self.assertEqual([mod.slug for mod in catalog[-2:]], ["mod-159", "mod-160"])
+        self.assertIn("page=1", request.call_args_list[0].args[0])
+        self.assertIn("page=2", request.call_args_list[1].args[0])
 
 
 if __name__ == "__main__":
