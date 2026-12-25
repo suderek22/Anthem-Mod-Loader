@@ -31,6 +31,7 @@ class CatalogMod:
     requirements: tuple[str, ...] = ()
     published_at: str = ""
     cover_url: str = ""
+    author: str = ""
 
 
 def _first(item: dict, *keys: str) -> str:
@@ -152,6 +153,9 @@ def fetch_catalog(url: str = DEFAULT_REGISTRY_URL) -> list[CatalogMod]:
                         ),
                         "",
                     ) if isinstance(item.get("screenshots", []), list) else "",
+                    author=_first(item, "author", "authorName") or (
+                        _first(item["owner"], "name", "username") if isinstance(item.get("owner"), dict) else ""
+                    ),
                 )
             )
         pagination = payload.get("pagination")

@@ -16,6 +16,7 @@ from anthem_mod_loader.platform import (
     list_installed_mods,
     set_mod_enabled,
     uninstall_mod,
+    read_game_info,
 )
 from anthem_mod_loader.registry import fetch_catalog
 
@@ -195,6 +196,26 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual({mod.dll_name for mod in mods}, {"Third.dll", "DINPUT8.dll"})
         self.assertTrue(next(mod for mod in mods if mod.dll_name == "DINPUT8.dll").root_loader)
 
+    def test_game_info_resolves_art_hash_and_fast_furious_from_manifest(self):
+        for title, name, game in [
+            ("1A96545B", "Forza Horizon 2", "Forza Horizon 2"),
+            ("4CE1DFAB", "Forza Horizon 3", "Forza Horizon 3"),
+            ("1234ABCD", "Forza Horizon 2 Presents Fast &amp; Furious", "Forza Horizon 2 F&F"),
+        ]:
+            art = self.root / "data" / "titles" / title / "art" / f"different-hash-{title}"
+            art.mkdir(parents=True)
+            (art / "tile.png").write_bytes(b"tile")
+            (art / "AppxManifest.xml").write_text(
+                f'<Package xmlns="urn:test"><Identity Version="1.2.3.4"/><Properties><DisplayName>{name}</DisplayName></Properties></Package>',
+                encoding="utf-8",
+            )
+            with patch("anthem_mod_loader.platform.file_version", return_value="9.8.7"):
+                info = read_game_info(self.root, game)
+            self.assertEqual(info.cover_path, art / "tile.png")
+            self.assertEqual(info.version, "1.2.3.4")
+            self.assertEqual(info.azimuth_version, "9.8.7")
+            self.assertEqual(info.title_id, title)
+
 
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
@@ -277,6 +298,18 @@ class ReleaseTests(unittest.TestCase):
 
 
 class RegistryTests(unittest.TestCase):
+    def test_catalog_reads_author_and_owner_display_name(self):
+        payload = {
+            "data": [
+                {"title": "One", "slug": "one", "author": "Mod Creator"},
+                {"title": "Two", "slug": "two", "owner": {"name": "Owner Display", "username": "account"}},
+            ],
+            "pagination": {"hasNext": False},
+        }
+        with patch("anthem_mod_loader.registry._request_page", return_value=payload):
+            catalog = fetch_catalog()
+        self.assertEqual([mod.author for mod in catalog], ["Mod Creator", "Owner Display"])
+
     def test_fetch_catalog_follows_all_pages_and_deduplicates_slugs(self):
         pages = [
             {

@@ -20,6 +20,9 @@ Provide a portable Windows desktop companion for FH2 Mod Platform installations.
 - Automatically refresh the shop and check mod/application releases at startup. Show the running application version and any release update link at bottom right; show successfully checked/updated mods as green Latest.
 - Obtain GitHub release tags and ZIP links through public latest-release redirects and asset pages without REST API authentication or a GitHub CLI dependency. Cache successful checks per repository for one hour, allow fresh manual checks, and persist server-specified retry delays without serving expired metadata as current.
 - Display catalog covers above the title, creation dates, and newest/oldest/name sorting; exclude launcher entries and omit the category/type columns.
+- Play GIF covers up to 25 MiB using a retained read-only buffer and QMovie; stop old playback on selection changes, pause outside the shop, and bound the downloaded-cover cache.
+- Display Author immediately after Version in both mod tables. Prefer public catalog author data for matched installed mods, cache it per installation, and use repository-owner metadata only as a fallback.
+- Split Installed Mods into game information, mod list, and details/actions. Read local game art and AppxManifest versions from discovered art folders under the selected Azimuth's data/titles; read Azimuth's version resource. Never bundle game cover images or hardcode machine-specific paths/hash names/version strings.
 
 ## Runtime and packaging
 

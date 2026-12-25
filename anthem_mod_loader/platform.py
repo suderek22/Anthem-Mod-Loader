@@ -6,6 +6,8 @@ import re
 import stat
 import tempfile
 import zipfile
+import ctypes
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -25,6 +27,7 @@ class InstalledMod:
     ini_path: Path | None
     offline_only: bool = False
     root_loader: bool = False
+    author: str = ""
 
 
 GAMES = {
@@ -33,6 +36,81 @@ GAMES = {
     "Forza Horizon 3": ("fh3-mods", "Levilente/FH3_ModPlatform"),
 }
 EXTRA_OPTIONS_REPOSITORY = "RokkuDayo/ForzaHorizon2_ExtraOptions"
+GAME_TITLE_IDS = {"Forza Horizon 2": "1A96545B", "Forza Horizon 3": "4CE1DFAB"}
+
+
+@dataclass
+class GameInfo:
+    version: str
+    azimuth_version: str
+    cover_path: Path | None
+    title_id: str = ""
+
+
+def file_version(path: Path) -> str:
+    if os.name != "nt" or not path.is_file():
+        return ""
+    api = ctypes.WinDLL("version", use_last_error=True)
+    api.GetFileVersionInfoSizeW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p]
+    api.GetFileVersionInfoSizeW.restype = ctypes.c_uint32
+    api.GetFileVersionInfoW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+    api.GetFileVersionInfoW.restype = ctypes.c_int
+    api.VerQueryValueW.argtypes = [
+        ctypes.c_void_p, ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint),
+    ]
+    api.VerQueryValueW.restype = ctypes.c_int
+    size = api.GetFileVersionInfoSizeW(str(path), None)
+    if not size:
+        error = ctypes.get_last_error()
+        if error in (0, 193, 1812, 1813, 1814, 1815):
+            return ""
+        raise ctypes.WinError(error)
+    data = ctypes.create_string_buffer(size)
+    if not api.GetFileVersionInfoW(str(path), 0, size, data):
+        raise ctypes.WinError(ctypes.get_last_error())
+    value, length = ctypes.c_void_p(), ctypes.c_uint()
+    if not api.VerQueryValueW(data, "\\", ctypes.byref(value), ctypes.byref(length)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if length.value < 52:
+        raise ValueError(f"Incomplete file version resource: {path}")
+    info = ctypes.cast(value, ctypes.POINTER(ctypes.c_uint32))
+    if info[0] != 0xFEEF04BD:
+        raise ValueError(f"Invalid file version resource: {path}")
+    return ".".join(str(part) for word in (info[2], info[3]) for part in (word >> 16, word & 0xFFFF))
+
+
+def read_game_info(root: Path, game: str) -> GameInfo:
+    info = GameInfo("", file_version(root / "azimuth.exe"), None, GAME_TITLE_IDS.get(game, ""))
+    titles = root / "data" / "titles"
+    folders = [titles / info.title_id] if info.title_id else sorted(titles.glob("*"))
+    for folder in folders:
+        for art in sorted((folder / "art").glob("*"), key=lambda path: path.stat().st_mtime_ns, reverse=True):
+            if not art.is_dir():
+                continue
+            manifest = art / "AppxManifest.xml"
+            tile = art / "tile.png"
+            if not manifest.is_file() and not tile.is_file():
+                continue
+            version, name = "", ""
+            if manifest.is_file():
+                try:
+                    package = ET.parse(manifest).getroot()
+                except ET.ParseError as error:
+                    raise ValueError(f"Could not read game metadata {manifest}: {error}") from error
+                for element in package.iter():
+                    tag = element.tag.rsplit("}", 1)[-1]
+                    if tag == "Identity":
+                        version = element.get("Version", "")
+                    elif tag == "DisplayName" and element.text:
+                        name = element.text.casefold()
+            if not info.title_id and not ("fast" in name and "furious" in name):
+                continue
+            info.title_id = folder.name
+            info.version = version
+            if tile.is_file():
+                info.cover_path = tile
+            return info
+    return info
 
 
 def loader_definitions(game: str) -> list[tuple[str, str, str]]:
@@ -126,6 +204,7 @@ def list_installed_mods(azimuth_dir: str | Path, game: str = "Forza Horizon 2") 
                 dll.name.casefold() not in disabled,
                 ini_path,
                 offline_only,
+                author=repository.split("/", 1)[0] if repository else "",
             )
         )
     for dll_name, name, repository in loader_definitions(game):
@@ -143,7 +222,7 @@ def list_installed_mods(azimuth_dir: str | Path, game: str = "Forza Horizon 2") 
                 match = re.search(r"FH[23] Mod Platform ([0-9.]+)", log.read_text(encoding="utf-8", errors="replace"))
                 if match:
                     version = match.group(1)
-            result.append(InstalledMod(dll.name, name, version, "Azimuth root loader", repository, True, ini if ini.is_file() else None, root_loader=True))
+            result.append(InstalledMod(dll.name, name, version, "Azimuth root loader", repository, True, ini if ini.is_file() else None, root_loader=True, author=repository.split("/", 1)[0]))
     return result
 
 

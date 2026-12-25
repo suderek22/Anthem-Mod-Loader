@@ -13,9 +13,13 @@ The app uses PySide6 and follows Car Pack Studio's dark Qt look. Mod enable chan
 
 At startup, the app refreshes the FH2 shop, checks installed-mod releases, and checks its own GitHub release version. Its version and update link are displayed in the bottom-right corner. The shop shows mods only, cover photos, and recorded creation dates; use the sort selector or click the Mod/Created headers to sort.
 
+Shop covers support animated GIFs up to 25 MiB. Animation pauses outside the shop and stops when the selection changes; downloaded cover data uses a bounded in-memory cache. Both mod tables show Author after Version. Installed-mod authors use catalog data when matched, retain it locally, and otherwise fall back to the GitHub repository owner when available.
+
 ## Game selection and root loaders
 
 Choose Forza Horizon 2, Forza Horizon 2 F&F, or Forza Horizon 3 on Installed Mods. Paths and cached versions are kept per game. FH2 and F&F use `fh2-mods`; FH3 uses `fh3-mods`. The shop installs only for FH2.
+
+Installed Mods has three panes: game selection/information, installed-mod list, and mod details/actions. The game pane reads the Azimuth executable's version resource and the cached game's AppxManifest version. Game covers are not bundled: they come from `data\titles\<title ID>\art\<discovered folder>\tile.png` beneath the selected Azimuth installation. FH2 uses title `1A96545B`, FH3 uses `4CE1DFAB`, and F&F is identified by its cached manifest display name. Missing local metadata is shown as Unknown rather than assuming an installed game or version.
 
 The manager also discovers root loaders beside `azimuth.exe`: Extra Options (`winmm.dll`), FH2 Mod Platform (`DWrite.dll`), and FH3 Mod Platform (`DINPUT8.dll` in current releases; legacy DWrite installs are recognized when confirmed by the FH3 log). Their downloads and updates go to the Azimuth root, not the mod DLL folder. Use **Install loader** to download a missing platform or Extra Options. Root loaders cannot be toggled through the platform's per-mod disabled list.
 

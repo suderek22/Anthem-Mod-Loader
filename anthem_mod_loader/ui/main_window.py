@@ -11,8 +11,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 from datetime import datetime
 
-from PySide6.QtCore import QObject, QRunnable, QSettings, QStandardPaths, QThreadPool, Qt, QUrl, Signal, QTimer
-from PySide6.QtGui import QColor, QDesktopServices, QPixmap, QIcon
+from PySide6.QtCore import QObject, QRunnable, QSettings, QStandardPaths, QThreadPool, Qt, QUrl, Signal, QTimer, QBuffer, QIODevice, QSize
+from PySide6.QtGui import QColor, QDesktopServices, QPixmap, QIcon, QMovie, QImageReader
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -20,6 +20,8 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QHBoxLayout,
+    QGridLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -48,9 +50,14 @@ from ..platform import (
     validate_azimuth,
     GAMES,
     loader_definitions,
+    read_game_info,
 )
 from ..registry import CatalogMod, DEFAULT_REGISTRY_URL, RegistryError, fetch_catalog
 from .. import theme
+
+
+MAX_COVER_BYTES = 25 * 1024 * 1024
+MAX_COVER_CACHE_BYTES = 64 * 1024 * 1024
 
 
 class WorkerSignals(QObject):
@@ -126,6 +133,8 @@ class MainWindow(QMainWindow):
             self.game = "Forza Horizon 2"
         self._cover_cache: dict[str, bytes] = {}
         self._cover_pending: set[str] = set()
+        self._cover_movie: QMovie | None = None
+        self._cover_buffer: QBuffer | None = None
         self.catalog: list[CatalogMod] = []
         self.version_overrides: dict[str, str] = {}
         self.mod_overrides: dict[str, dict[str, str]] = {}
@@ -168,6 +177,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._shop_page(), "Mods Shop")
         self.tabs.addTab(self._logs_page(), "Platform Log")
         self.tabs.addTab(self._settings_page(), "Settings")
+        self.tabs.currentChanged.connect(self._cover_tab_changed)
         layout.addWidget(self.tabs, 1)
         self.setCentralWidget(root_widget)
         self.statusBar().showMessage("Choose your Azimuth installation to get started.")
@@ -179,11 +189,6 @@ class MainWindow(QMainWindow):
         page = QWidget()
         outer = QVBoxLayout(page)
         toolbar = QHBoxLayout()
-        self.game_select = QComboBox()
-        self.game_select.addItems(list(GAMES))
-        self.game_select.setCurrentText(self.game)
-        self.game_select.currentTextChanged.connect(self._change_game)
-        toolbar.addWidget(self.game_select)
         install_loader = QPushButton("Install loader")
         install_loader.clicked.connect(self.install_loader)
         toolbar.addWidget(install_loader)
@@ -207,13 +212,35 @@ class MainWindow(QMainWindow):
         outer.addWidget(self.update_message)
 
         split = QSplitter(Qt.Horizontal)
-        self.mod_table = QTableWidget(0, 4)
-        self.mod_table.setHorizontalHeaderLabels(["Mod", "Version", "Last run", "Update"])
+        self.installed_split = split
+        game_info = QWidget()
+        game_layout = QVBoxLayout(game_info)
+        game_layout.addWidget(QLabel("Game"))
+        self.game_select = QComboBox()
+        self.game_select.addItems(list(GAMES))
+        self.game_select.setCurrentText(self.game)
+        self.game_select.currentTextChanged.connect(self._change_game)
+        game_layout.addWidget(self.game_select)
+        self.game_cover = QLabel("No installation connected")
+        self.game_cover.setAlignment(Qt.AlignCenter)
+        self.game_cover.setMinimumHeight(200)
+        game_layout.addWidget(self.game_cover)
+        self.game_version = QLabel("")
+        self.azimuth_version = QLabel("")
+        self.game_title_id = QLabel("")
+        for label in (self.game_version, self.azimuth_version, self.game_title_id):
+            label.setWordWrap(True)
+            label.setTextFormat(Qt.PlainText)
+            game_layout.addWidget(label)
+        game_layout.addStretch(1)
+        split.addWidget(game_info)
+        self.mod_table = QTableWidget(0, 5)
+        self.mod_table.setHorizontalHeaderLabels(["Mod", "Version", "Author", "Last run", "Update"])
         self.mod_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.mod_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.mod_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.mod_table.verticalHeader().setVisible(False)
-        self.mod_table.horizontalHeader().setStretchLastSection(True)
+        self.mod_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.mod_table.itemSelectionChanged.connect(self._select_mod)
         split.addWidget(self.mod_table)
 
@@ -221,7 +248,9 @@ class MainWindow(QMainWindow):
         details_layout = QVBoxLayout(details)
         self.mod_title = QLabel("Select a mod")
         self.mod_title.setStyleSheet("font-size: 16pt; font-weight: 600;")
+        self.mod_title.setWordWrap(True)
         self.mod_version = QLabel("")
+        self.mod_version.setWordWrap(True)
         self.mod_desc = QLabel("Installed mods and unmanaged DLLs will be listed here.")
         self.mod_desc.setWordWrap(True)
         self.mod_health = QLabel("")
@@ -229,6 +258,7 @@ class MainWindow(QMainWindow):
         self.mod_health.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.mod_repo = QLabel("")
         self.mod_repo.setOpenExternalLinks(True)
+        self.mod_repo.setWordWrap(True)
         self.update_note = QLabel("")
         self.update_note.setWordWrap(True)
         self.update_note.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -238,7 +268,7 @@ class MainWindow(QMainWindow):
         details_layout.addWidget(self.mod_repo)
         details_layout.addWidget(self.mod_health)
         details_layout.addWidget(self.update_note)
-        actions = QHBoxLayout()
+        actions = QGridLayout()
         self.toggle_button = QPushButton("Disable")
         self.toggle_button.clicked.connect(self.toggle_selected_mod)
         self.ini_button = QPushButton("Edit INI")
@@ -250,13 +280,14 @@ class MainWindow(QMainWindow):
         self.update_button.clicked.connect(self.update_selected_mod)
         self.uninstall_button = QPushButton("Uninstall")
         self.uninstall_button.clicked.connect(self.uninstall_selected_mod)
-        for button in (self.toggle_button, self.ini_button, self.check_button, self.update_button, self.uninstall_button):
+        for index, button in enumerate((self.toggle_button, self.ini_button, self.check_button, self.update_button, self.uninstall_button)):
             button.setEnabled(False)
-            actions.addWidget(button)
+            actions.addWidget(button, index // 2, index % 2)
         details_layout.addLayout(actions)
         details_layout.addStretch(1)
         split.addWidget(details)
-        split.setSizes([430, 700])
+        split.setSizes([230, 530, 370])
+        split.setCollapsible(0, False)
         outer.addWidget(split, 1)
         return page
 
@@ -276,7 +307,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(toolbar)
         layout.addWidget(self.shop_status)
         self.shop_search = QLineEdit()
-        self.shop_search.setPlaceholderText("Search mods, category, or summary…")
+        self.shop_search.setPlaceholderText("Search mods, author, category, or summary…")
         self.shop_search.textChanged.connect(self._filter_shop)
         layout.addWidget(self.shop_search)
         self.shop_sort = QComboBox()
@@ -284,19 +315,19 @@ class MainWindow(QMainWindow):
         self.shop_sort.currentIndexChanged.connect(self._sort_catalog)
         layout.addWidget(self.shop_sort)
         split = QSplitter(Qt.Horizontal)
-        self.shop_table = QTableWidget(0, 3)
-        self.shop_table.setHorizontalHeaderLabels(["Mod", "Version", "Created"])
+        self.shop_table = QTableWidget(0, 4)
+        self.shop_table.setHorizontalHeaderLabels(["Mod", "Version", "Author", "Created"])
         self.shop_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.shop_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.shop_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.shop_table.verticalHeader().setVisible(False)
-        self.shop_table.horizontalHeader().setStretchLastSection(True)
+        self.shop_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.shop_table.itemSelectionChanged.connect(self._select_catalog_mod)
         self.shop_table.horizontalHeader().sectionClicked.connect(
             lambda column: self.shop_sort.setCurrentIndex(
                 (3 if self.shop_sort.currentIndex() == 2 else 2) if column == 0
                 else (1 if self.shop_sort.currentIndex() == 0 else 0)
-            ) if column in (0, 2) else None
+            ) if column in (0, 3) else None
         )
         split.addWidget(self.shop_table)
         info = QWidget()
@@ -513,6 +544,34 @@ class MainWindow(QMainWindow):
     def refresh_all(self):
         self.refresh_mods()
         self.refresh_log()
+        self.refresh_game_info()
+
+    def refresh_game_info(self):
+        self.game_cover.clear()
+        self.game_version.setText("Game version: Unknown")
+        self.azimuth_version.setText("Azimuth version: Unknown")
+        self.game_title_id.setText("")
+        if not self.root:
+            self.game_cover.setText("No installation connected")
+            return
+        try:
+            info = read_game_info(self.root, self.game)
+        except (OSError, ValueError) as error:
+            self.game_cover.setText("Could not read game information")
+            self.statusBar().showMessage(str(error), 12000)
+            return
+        self.game_version.setText(f"Game version: {info.version or 'Unknown'}")
+        self.azimuth_version.setText(f"Azimuth version: {info.azimuth_version or 'Unknown'}")
+        self.game_title_id.setText(f"Title: {info.title_id}" if info.title_id else "")
+        if info.cover_path:
+            pixmap = QPixmap(str(info.cover_path))
+            if pixmap.isNull():
+                self.game_cover.setText("Game cover could not be decoded")
+                self.statusBar().showMessage(f"Could not decode game cover: {info.cover_path}", 10000)
+            else:
+                self.game_cover.setPixmap(pixmap.scaled(220, 260, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        else:
+            self.game_cover.setText("No cached game cover available")
 
     def refresh_mods(self):
         if not self.root:
@@ -536,6 +595,16 @@ class MainWindow(QMainWindow):
             if not mod.repository:
                 mod.repository = cached.get("repository", "")
             mod.version = self.version_overrides.get(key, cached.get("version", mod.version))
+            mod.author = cached.get("author", mod.author)
+            if self.game == "Forza Horizon 2":
+                matches = [
+                    item for item in self.catalog if (
+                        mod.repository and item.repository.casefold() == mod.repository.casefold()
+                    ) or (not mod.repository and item.name.casefold() == mod.name.casefold())
+                ]
+                if len(matches) == 1 and matches[0].author:
+                    mod.author = matches[0].author
+                    self.mod_overrides.setdefault(key, {})["author"] = mod.author
         log_path = latest_platform_log(self._mods_dir())
         self.mod_table.setRowCount(len(self.mods))
         for row, mod in enumerate(self.mods):
@@ -547,9 +616,9 @@ class MainWindow(QMainWindow):
             update_text = f"New {update.version}" if update else (
                 "Latest" if mod.dll_name.casefold() in self.latest_mods else ("Check" if mod.repository else "—")
             )
-            for column, text in enumerate((mod.name, mod.version or "—", state, update_text)):
+            for column, text in enumerate((mod.name, mod.version or "—", mod.author or "—", state, update_text)):
                 item = QTableWidgetItem(text)
-                if column == 2:
+                if column == 3:
                     color = {
                         "OK": theme.GREEN,
                         "WARNING": theme.RED,
@@ -559,14 +628,16 @@ class MainWindow(QMainWindow):
                     }[health.status]
                     item.setForeground(QColor(color))
                     item.setToolTip(health.summary)
-                if column == 3 and update:
+                if column == 4 and update:
                     item.setForeground(QColor(theme.ORANGE))
                     item.setToolTip(f"Version {update.version} is available.")
-                elif column == 3 and update_text == "Latest":
+                elif column == 4 and update_text == "Latest":
                     item.setForeground(QColor(theme.GREEN))
                 self.mod_table.setItem(row, column, item)
             self.mod_table.item(row, 0).setData(Qt.UserRole, mod.dll_name)
         self.mod_table.resizeColumnsToContents()
+        for column, maximum in ((1, 90), (2, 130), (3, 90), (4, 120)):
+            self.mod_table.setColumnWidth(column, min(self.mod_table.columnWidth(column), maximum))
         self.mod_count.setText(f"{len(self.mods)} mod/loader DLL(s) · {self.game}")
         if self.selected_dll:
             match = next((i for i, mod in enumerate(self.mods) if mod.dll_name.casefold() == self.selected_dll.casefold()), None)
@@ -622,7 +693,8 @@ class MainWindow(QMainWindow):
             self.mod_health.setText(f"{health.status}: {detail}")
             self.mod_health.setStyleSheet(f"color: {color};")
             self.toggle_button.setText("Disable" if mod.enabled else "Enable")
-            self.ini_button.setText(f"Edit {mod.ini_path.name}" if mod.ini_path else "No INI")
+            self.ini_button.setText("Edit INI" if mod.ini_path else "No INI")
+            self.ini_button.setToolTip(str(mod.ini_path) if mod.ini_path else "")
             if update:
                 self.update_note.setText(f"Version {update.version} is available ({update.asset_name}).")
             else:
@@ -632,6 +704,7 @@ class MainWindow(QMainWindow):
             self.mod_health.setStyleSheet("")
             self.toggle_button.setText("Disable")
             self.ini_button.setText("Edit INI")
+            self.ini_button.setToolTip("")
             self.update_note.setText("")
 
     def toggle_selected_mod(self):
@@ -940,6 +1013,9 @@ class MainWindow(QMainWindow):
                 self.install_button.setEnabled(False)
                 return
             self.catalog = [mod for mod in result if mod.kind == "mod"]
+            self.refresh_mods()
+            if self.root and self.game == "Forza Horizon 2":
+                self._save_install_state()
             self._sort_catalog()
             self.shop_status.setText(f"Loaded {len(self.catalog)} FH2 mods.")
             self.shop_status.setStyleSheet(f"color: {theme.GREEN};")
@@ -972,11 +1048,13 @@ class MainWindow(QMainWindow):
         self.shop_table.blockSignals(True)
         self.shop_table.setRowCount(len(self.catalog))
         for row, mod in enumerate(self.catalog):
-            for column, value in enumerate((mod.name, mod.version or "—", mod.published_at[:10] or "Unknown")):
+            for column, value in enumerate((mod.name, mod.version or "—", mod.author or "—", mod.published_at[:10] or "Unknown")):
                 self.shop_table.setItem(row, column, QTableWidgetItem(value))
-            self.shop_table.item(row, 2).setToolTip(mod.published_at or "Creation date not recorded by FH2Mods.")
+            self.shop_table.item(row, 3).setToolTip(mod.published_at or "Creation date not recorded by FH2Mods.")
         self.shop_table.blockSignals(False)
         self.shop_table.resizeColumnsToContents()
+        for column, maximum in ((1, 90), (2, 140), (3, 110)):
+            self.shop_table.setColumnWidth(column, min(self.shop_table.columnWidth(column), maximum))
         self._filter_shop(self.shop_search.text())
         row = next((i for i, mod in enumerate(self.catalog) if mod.slug == selected and not self.shop_table.isRowHidden(i)), None)
         if row is None:
@@ -991,7 +1069,7 @@ class MainWindow(QMainWindow):
         self.shop_title.setText(mod.name if mod else "Select a catalog mod")
         self.shop_title.setTextFormat(Qt.PlainText)
         self.shop_created.setText(f"Created: {mod.published_at[:10] or 'Unknown'}" if mod else "")
-        self.shop_cover.clear()
+        self._stop_cover()
         if mod and mod.cover_url:
             self._load_cover(mod.cover_url)
         else:
@@ -1009,15 +1087,69 @@ class MainWindow(QMainWindow):
             bool(mod and (mod.download_url or mod.repository) and self.root and self.game == "Forza Horizon 2")
         )
 
-    def _load_cover(self, url: str):
-        def show(data):
+    def _stop_cover(self):
+        self.shop_cover.clear()
+        if self._cover_movie:
+            self._cover_movie.stop()
+            self._cover_movie.deleteLater()
+            self._cover_movie = None
+        if self._cover_buffer:
+            self._cover_buffer.close()
+            self._cover_buffer.deleteLater()
+            self._cover_buffer = None
+
+    def _cover_tab_changed(self, index: int):
+        if self._cover_movie:
+            self._cover_movie.setPaused(index != 1)
+
+    def _show_cover(self, data: bytes):
+        self._stop_cover()
+        if data.startswith((b"GIF87a", b"GIF89a")):
+            buffer = QBuffer(self)
+            buffer.setData(data)
+            if not buffer.open(QIODevice.ReadOnly):
+                buffer.deleteLater()
+                self.shop_cover.setText("Cover animation buffer could not be opened.")
+                return
+            movie = QMovie(buffer, b"gif", self)
+            self._cover_buffer = buffer
+            self._cover_movie = movie
+            if not movie.isValid() or not movie.jumpToFrame(0):
+                self._stop_cover()
+                self.shop_cover.setText("GIF cover could not be decoded.")
+                return
+            movie.setScaledSize(movie.frameRect().size().scaled(QSize(520, 250), Qt.KeepAspectRatio))
+            def failed(error):
+                if self._cover_movie is movie:
+                    # Qt's GIF reader can emit UnknownError at normal end-of-loop before rewinding.
+                    if (
+                        error == QImageReader.UnknownError and movie.frameCount() > 0
+                        and movie.currentFrameNumber() == movie.frameCount() - 1
+                    ):
+                        return
+                    message = movie.lastErrorString()
+                    self._stop_cover()
+                    self.shop_cover.setText(f"GIF cover playback failed: {message}")
+            movie.error.connect(failed)
+            self.shop_cover.setMovie(movie)
+            movie.start()
+            movie.setPaused(self.tabs.currentIndex() != 1)
+        else:
             pixmap = QPixmap()
             if not pixmap.loadFromData(data):
                 self.shop_cover.setText("Cover image could not be decoded.")
                 return
             self.shop_cover.setPixmap(pixmap.scaled(520, 250, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def closeEvent(self, event):
+        self._stop_cover()
+        super().closeEvent(event)
+
+    def _load_cover(self, url: str):
         if url in self._cover_cache:
-            show(self._cover_cache[url])
+            data = self._cover_cache.pop(url)
+            self._cover_cache[url] = data
+            self._show_cover(data)
             return
         self.shop_cover.setText("Loading cover…")
         if url in self._cover_pending:
@@ -1034,9 +1166,9 @@ class MainWindow(QMainWindow):
                     final = urlparse(response.geturl())
                     if final.scheme != "https" or final.hostname not in allowed:
                         raise RegistryError("Cover redirected to an unsupported image host.")
-                    data = response.read(8 * 1024 * 1024 + 1)
-                    if len(data) > 8 * 1024 * 1024:
-                        raise RegistryError("Cover exceeds the 8 MiB limit.")
+                    data = response.read(MAX_COVER_BYTES + 1)
+                    if len(data) > MAX_COVER_BYTES:
+                        raise RegistryError("Cover exceeds the 25 MiB limit.")
                     return data
             except (urllib.error.URLError, TimeoutError) as error:
                 raise RegistryError(f"Could not download cover: {error}") from error
@@ -1049,14 +1181,16 @@ class MainWindow(QMainWindow):
                     self.shop_cover.setText(str(error))
             else:
                 self._cover_cache[url] = data
+                while sum(len(item) for item in self._cover_cache.values()) > MAX_COVER_CACHE_BYTES:
+                    del self._cover_cache[next(iter(self._cover_cache))]
                 if current == url:
-                    show(data)
+                    self._show_cover(data)
         self._start_worker(download, complete, "Loading mod cover…", context_bound=False)
 
     def _filter_shop(self, query: str):
         needle = query.strip().casefold()
         for row, mod in enumerate(self.catalog):
-            haystack = " ".join((mod.name, mod.category, mod.description, *mod.requirements)).casefold()
+            haystack = " ".join((mod.name, mod.author, mod.category, mod.description, *mod.requirements)).casefold()
             self.shop_table.setRowHidden(row, needle not in haystack)
 
     def open_catalog_page(self):
@@ -1137,6 +1271,7 @@ class MainWindow(QMainWindow):
                 "description": mod.description,
                 "repository": mod.repository,
                 "version": mod.version,
+                "author": mod.author,
             }
             if mod.version:
                 self.version_overrides[key] = mod.version
