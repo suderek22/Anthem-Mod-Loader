@@ -36,6 +36,9 @@ class WindowTests(unittest.TestCase):
         settings_patch = patch("anthem_mod_loader.ui.main_window.QSettings", return_value=settings)
         settings_patch.start()
         self.addCleanup(settings_patch.stop)
+        self.requirements_patch = patch.object(MainWindow, "_ensure_requirements")
+        self.requirements_patch.start()
+        self.addCleanup(self.requirements_patch.stop)
         (self.root / "azimuth.exe").touch()
         (self.root / "fh2-mods").mkdir()
         (self.root / "fh2-mods" / "Sample.dll").write_bytes(b"old")
@@ -196,6 +199,55 @@ class WindowTests(unittest.TestCase):
         with patch("anthem_mod_loader.ui.main_window.QDesktopServices.openUrl", return_value=True) as browser:
             self.window.open_requirement("requirement:azimuth")
         self.assertEqual(browser.call_args.args[0].toString(), "https://fh2mods.com/mods/azimuth")
+
+    def test_website_requirements_fill_empty_api_and_are_cached_until_refresh(self):
+        self.requirements_patch.stop()
+        mod = CatalogMod("FH2 ANNA EngineControl", "", "", "", "", "Sample.dll", slug="fh2-anna-enginecontrol")
+        requirements = (
+            ModRequirement("fh2-mod-platform", "fh2 mod platform", "2.9.3"),
+            ModRequirement("fh2-anna", "FH2 ANNA", "1.2.6"),
+            ModRequirement("fh2-nitrosystem", "FH2 NitroSystem", "2.0.2", False),
+        )
+        self.window.catalog = [mod]
+        with patch.object(self.window, "_start_worker", side_effect=self.run_worker), patch(
+            "anthem_mod_loader.ui.main_window.fetch_website_requirements", return_value=requirements
+        ) as fetch:
+            self.window._sort_catalog()
+            self.window._select_catalog_mod()
+            self.window._show_mod(self.window.mods[0])
+            fetch.assert_called_once_with("fh2-anna-enginecontrol")
+            self.assertEqual(mod.requirements, requirements)
+            self.assertIn("minimum 2.9.3", self.window.shop_requirements.text())
+            self.assertIn("minimum 1.2.6", self.window.mod_requirements.text())
+            self.assertIn("[optional]", self.window.shop_requirements.text())
+            with patch("anthem_mod_loader.ui.main_window.fetch_catalog", return_value=[mod]):
+                self.window.refresh_catalog()
+            self.assertEqual(fetch.call_count, 2)
+
+    def test_pending_and_failed_website_check_never_claim_no_requirements(self):
+        self.requirements_patch.stop()
+        mod = CatalogMod("Engine", "", "", "", "", "", slug="engine")
+        self.window.catalog = [mod]
+        callbacks = []
+        with patch.object(self.window, "_start_worker", side_effect=lambda function, callback, *args, **kwargs: callbacks.append(callback)):
+            self.window._sort_catalog()
+        self.assertIn("checking", self.window.shop_requirements.text())
+        self.assertNotIn("none listed", self.window.shop_requirements.text())
+        callbacks[0](None, RuntimeError("offline"))
+        self.assertIn("offline", self.window.shop_requirements.text())
+        self.assertIn("could not be verified", self.window.shop_requirements.text())
+        self.assertNotIn("none listed", self.window.shop_requirements.text())
+
+    def test_stale_website_check_does_not_replace_refreshed_catalog(self):
+        self.requirements_patch.stop()
+        mod = CatalogMod("Engine", "", "", "", "", "", slug="engine")
+        self.window.catalog = [mod]
+        callbacks = []
+        with patch.object(self.window, "_start_worker", side_effect=lambda function, callback, *args, **kwargs: callbacks.append(callback)):
+            self.window._sort_catalog()
+        self.window._catalog_revision += 1
+        callbacks[0]((ModRequirement("old", "Old"),), None)
+        self.assertEqual(mod.requirements, ())
 
     def test_extra_options_file_version_replaces_bad_cached_tag_and_shows_latest(self):
         (self.root / "winmm.dll").write_bytes(b"loader")

@@ -19,7 +19,7 @@ from anthem_mod_loader.platform import (
     read_game_info,
     archive_conflicts,
 )
-from anthem_mod_loader.registry import fetch_catalog
+from anthem_mod_loader.registry import fetch_catalog, fetch_website_requirements, RegistryError
 
 
 class PlatformTests(unittest.TestCase):
@@ -338,6 +338,56 @@ class ReleaseTests(unittest.TestCase):
 
 
 class RegistryTests(unittest.TestCase):
+    def website_response(self, body: str, url="https://fh2mods.com/mods/engine?tab=requirements"):
+        response = io.BytesIO(body.encode("utf-8"))
+        response.geturl = lambda: url
+        return response
+
+    def test_website_requirements_use_visible_rows_not_related_mods_or_scripts(self):
+        page = (
+            '<nav><a href="/mods/unrelated">Unrelated</a></nav>'
+            '<section><h2>Requirements</h2><div>'
+            '<div><a href="/mods/fh2-mod-platform">fh2 mod platform</a><span>Required</span>'
+            '<p>Version <!-- -->2.9.3 or newer</p></div>'
+            '<div><a href="/mods/fh2-anna">FH2 ANNA</a><span>Required</span>'
+            '<p>Version <!-- -->1.2.6 or newer</p></div>'
+            '<div><a href="/mods/fh2-nitrosystem">FH2 NitroSystem</a><span>Optional</span>'
+            '<p>Version 2.0.2</p></div></div>'
+            '<h3>Game and runtime compatibility</h3><p>Azimuth 1.0.4</p></section>'
+            '<aside><h2>More mods</h2><a href="/mods/other">Other</a></aside>'
+            '<script>Requirements <a href="/mods/script">Script</a>Required Version 99.0</script>'
+        )
+        with patch("anthem_mod_loader.registry.urllib.request.urlopen", return_value=self.website_response(page)):
+            requirements = fetch_website_requirements("engine")
+        self.assertEqual([item.key for item in requirements], ["fh2-mod-platform", "fh2-anna", "fh2-nitrosystem"])
+        self.assertEqual([item.version for item in requirements], ["2.9.3", "1.2.6", "2.0.2"])
+        self.assertEqual([item.required for item in requirements], [True, True, False])
+
+    def test_website_requirements_confirm_empty_and_report_missing_or_invalid_sections(self):
+        empty = "<section><h2>Requirements</h2><p>No requirements listed for this mod.</p></section>"
+        with patch("anthem_mod_loader.registry.urllib.request.urlopen", return_value=self.website_response(empty)):
+            self.assertEqual(fetch_website_requirements("engine"), ())
+        for body in (
+            "<h2>Sign in</h2>",
+            "<section><h2>Requirements</h2><p>Unavailable</p></section>",
+            '<section><h2>Requirements</h2><a href="/mods/anna">ANNA</a><p>Required Version unknown</p></section>',
+        ):
+            with self.subTest(body=body), patch(
+                "anthem_mod_loader.registry.urllib.request.urlopen", return_value=self.website_response(body)
+            ), self.assertRaises(RegistryError):
+                fetch_website_requirements("engine")
+
+    def test_website_requirement_lookup_refuses_unsafe_slug_and_redirect(self):
+        with patch("anthem_mod_loader.registry.urllib.request.urlopen") as request:
+            with self.assertRaises(RegistryError):
+                fetch_website_requirements("../engine")
+            request.assert_not_called()
+        with patch(
+            "anthem_mod_loader.registry.urllib.request.urlopen",
+            return_value=self.website_response("", "https://example.org/mods/engine"),
+        ), self.assertRaisesRegex(RegistryError, "redirected"):
+            fetch_website_requirements("engine")
+
     def test_requirements_merge_labels_minimum_versions_and_dependency_ids(self):
         payload = {"mods": [{
             "title": "Sample",

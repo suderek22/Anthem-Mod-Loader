@@ -60,7 +60,7 @@ from ..platform import (
     file_version,
     EXTRA_OPTIONS_REPOSITORY,
 )
-from ..registry import CatalogMod, ModRequirement, DEFAULT_REGISTRY_URL, RegistryError, fetch_catalog
+from ..registry import CatalogMod, ModRequirement, DEFAULT_REGISTRY_URL, RegistryError, fetch_catalog, fetch_website_requirements
 from .. import theme
 from ..protocol import parse_mod_link, register_protocol
 
@@ -141,6 +141,10 @@ class MainWindow(QMainWindow):
         self._pending_mod_slug: str | None = None
         self._handling_mod_link = False
         self._catalog_loading = False
+        self._catalog_revision = 0
+        self._requirements_pending: set[str] = set()
+        self._requirements_checked: set[str] = set()
+        self._requirements_errors: dict[str, str] = {}
         self.game = self.settings.value("game", "Forza Horizon 2", type=str)
         if self.game not in GAMES:
             self.game = "Forza Horizon 2"
@@ -878,10 +882,55 @@ class MainWindow(QMainWindow):
             self.ini_button.setToolTip("")
             self.update_note.setText("")
         catalog_mod = self._catalog_for_installed(mod) if mod else None
+        if catalog_mod:
+            self._ensure_requirements(catalog_mod)
         self.mod_requirements.setText(
-            self._requirements_html(catalog_mod.requirements) if catalog_mod
+            self._catalog_requirements_html(catalog_mod) if catalog_mod
             else ("Requirements: no catalog metadata available." if mod else "")
         )
+
+    def _ensure_requirements(self, mod: CatalogMod):
+        if not mod.slug or mod.slug in self._requirements_pending or mod.slug in self._requirements_checked:
+            return
+        self._requirements_pending.add(mod.slug)
+        revision = self._catalog_revision
+
+        def complete(requirements, error):
+            if revision != self._catalog_revision:
+                return
+            self._requirements_pending.discard(mod.slug)
+            self._requirements_checked.add(mod.slug)
+            if error:
+                self._requirements_errors[mod.slug] = str(error)
+                self.statusBar().showMessage(f"{mod.name}: {error}", 12000)
+            else:
+                for requirement in requirements:
+                    if not requirement.key:
+                        keys = {item.key for item in mod.requirements if item.label.casefold() == requirement.label.casefold() and item.key}
+                        keys.update(item.slug for item in self.catalog if item.name.casefold() == requirement.label.casefold() and item.slug)
+                        if len(keys) == 1:
+                            requirement.key = next(iter(keys))
+                mod.requirements = requirements
+            self._refresh_requirements()
+            self._show_mod(self._selected_mod())
+
+        self._start_worker(
+            lambda: fetch_website_requirements(mod.slug), complete,
+            f"Checking {mod.name} requirements on FH2Mods…", context_bound=False,
+        )
+
+    def _catalog_requirements_html(self, mod: CatalogMod) -> str:
+        error = self._requirements_errors.get(mod.slug)
+        pending = mod.slug in self._requirements_pending
+        if not mod.requirements and (error or pending):
+            text = "Requirements: checking the FH2Mods website…" if pending else "Requirements could not be verified."
+        else:
+            text = self._requirements_html(mod.requirements)
+        if error:
+            text += f'<br><span style="color: {theme.ORANGE};">{escape(error)} API requirements may be incomplete. Refresh the catalog to retry.</span>'
+        elif pending and mod.requirements:
+            text += "<br>Checking the FH2Mods website; API requirements may be incomplete."
+        return text
 
     def _catalog_for_installed(self, mod: InstalledMod) -> CatalogMod | None:
         slug = self.mod_overrides.get(mod.dll_name.casefold(), {}).get("slug", "")
@@ -958,7 +1007,7 @@ class MainWindow(QMainWindow):
     def _refresh_requirements(self):
         row = self.shop_table.currentRow()
         if 0 <= row < len(self.catalog):
-            self.shop_requirements.setText(self._requirements_html(self.catalog[row].requirements))
+            self.shop_requirements.setText(self._catalog_requirements_html(self.catalog[row]))
 
     def open_requirement(self, link: str):
         if not link.startswith("requirement:"):
@@ -1280,6 +1329,10 @@ class MainWindow(QMainWindow):
                     self._show_error("Could not open FH2Mods link", error)
                 return
             self.catalog = [mod for mod in result if mod.kind == "mod"]
+            self._catalog_revision += 1
+            self._requirements_pending.clear()
+            self._requirements_checked.clear()
+            self._requirements_errors.clear()
             self.refresh_mods()
             if self.root and self.game == "Forza Horizon 2":
                 self._save_install_state()
@@ -1358,7 +1411,9 @@ class MainWindow(QMainWindow):
             self.shop_repository.setText("Source: " + theme.link(source_url, source_url.removeprefix("https://")))
         else:
             self.shop_repository.setText("Source: not listed")
-        self.shop_requirements.setText(self._requirements_html(mod.requirements) if mod else "")
+        if mod:
+            self._ensure_requirements(mod)
+        self.shop_requirements.setText(self._catalog_requirements_html(mod) if mod else "")
         self.shop_open_button.setEnabled(bool(mod and mod.canonical_url))
         self.install_button.setEnabled(
             bool(mod and (mod.download_url or mod.repository) and self.root and self.game == "Forza Horizon 2")

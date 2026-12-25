@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import re
+from html.parser import HTMLParser
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -124,6 +126,110 @@ def _requirements(item: dict) -> tuple[ModRequirement, ...]:
                 continue
             result[identity] = ModRequirement(key, label, version, dependency.get("required") is not False)
     return tuple(result.values())
+
+
+class _WebsiteRequirements(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.found = False
+        self.active = False
+        self.heading: list[str] | None = None
+        self.label: list[str] | None = None
+        self.key = ""
+        self.row: list[str] = []
+        self.text: list[str] = []
+        self.requirements: list[ModRequirement] = []
+        self.in_link = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
+        if tag in {"h2", "h3"}:
+            if self.active:
+                self._finish_row()
+                self.active = False
+            self.heading = [] if tag == "h2" else None
+        elif tag == "a" and self.active:
+            self._finish_row()
+            href = dict(attrs).get("href") or ""
+            parts = urlsplit(href)
+            if parts.netloc and parts.hostname not in {"fh2mods.com", "www.fh2mods.com"}:
+                self.key = ""
+            else:
+                match = re.fullmatch(r"/mods/([a-z0-9]+(?:-[a-z0-9]+)*)", parts.path)
+                self.key = match.group(1) if match else ""
+            self.label = []
+            self.in_link = True
+
+    def handle_endtag(self, tag: str):
+        if tag == "h2" and self.heading is not None:
+            if "".join(self.heading).strip().casefold() == "requirements":
+                self.found = True
+                self.active = True
+            self.heading = None
+        elif tag == "a":
+            self.in_link = False
+        elif tag == "section" and self.active:
+            self._finish_row()
+            self.active = False
+
+    def handle_data(self, data: str):
+        if self.heading is not None:
+            self.heading.append(data)
+        elif self.active:
+            self.text.append(data)
+            if self.in_link and self.label is not None:
+                self.label.append(data)
+            elif self.label is not None:
+                self.row.append(data)
+
+    def _finish_row(self):
+        if self.label is None:
+            return
+        label = "".join(self.label).strip()
+        text = " ".join(self.row)
+        status = re.search(r"\b(Required|Optional)\b", text, re.IGNORECASE)
+        if not label or not status:
+            raise RegistryError("FH2Mods returned an unrecognized website requirement row.")
+        version = ""
+        if re.search(r"\bVersion\b", text, re.IGNORECASE):
+            match = re.search(r"\bVersion\s+([vV]?\d+(?:\.\d+)*)(?:\s+or newer|\+)?", text, re.IGNORECASE)
+            if not match:
+                raise RegistryError(f"Could not read the website version requirement for {label}.")
+            version = match.group(1)
+        self.requirements.append(ModRequirement(self.key, label, version, status.group(1).casefold() == "required"))
+        self.label = None
+        self.row = []
+
+    def result(self) -> tuple[ModRequirement, ...]:
+        self._finish_row()
+        if not self.found:
+            raise RegistryError("FH2Mods did not return its website Requirements section.")
+        if not self.requirements and not re.search(r"\bno requirements\b", " ".join(self.text), re.IGNORECASE):
+            raise RegistryError("Could not confirm whether the FH2Mods website lists any requirements.")
+        return tuple(self.requirements)
+
+
+def fetch_website_requirements(slug: str) -> tuple[ModRequirement, ...]:
+    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug):
+        raise RegistryError("The website requirement lookup needs a valid catalog slug.")
+    url = f"https://fh2mods.com/mods/{slug}?tab=requirements"
+    request = urllib.request.Request(url, headers={"Accept": "text/html", "User-Agent": "Anthem-Mod-Loader"})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            final = urlsplit(response.geturl())
+            if final.scheme != "https" or final.hostname not in {"fh2mods.com", "www.fh2mods.com"} or final.path != f"/mods/{slug}":
+                raise RegistryError("The website requirements lookup redirected outside the selected FH2Mods page.")
+            raw = response.read(5 * 1024 * 1024 + 1)
+            if len(raw) > 5 * 1024 * 1024:
+                raise RegistryError("The website requirements page exceeded the 5 MiB response limit.")
+    except urllib.error.HTTPError as error:
+        retry = error.headers.get("Retry-After", "")
+        suffix = f" Retry after {retry} seconds." if retry else ""
+        raise RegistryError(f"FH2Mods website requirements returned HTTP {error.code}.{suffix}") from error
+    except (urllib.error.URLError, TimeoutError) as error:
+        raise RegistryError(f"Could not read FH2Mods website requirements: {error}") from error
+    parser = _WebsiteRequirements()
+    parser.feed(raw.decode("utf-8", errors="replace"))
+    return parser.result()
 
 
 def fetch_catalog(url: str = DEFAULT_REGISTRY_URL) -> list[CatalogMod]:

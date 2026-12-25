@@ -31,6 +31,7 @@ Provide a portable Windows desktop companion for FH2 Mod Platform installations.
 - Preserve structured catalog requirements (dependency key, label, minimum version, required/optional), merging requirement details with dependency IDs. Show live dependency checks in shop and matched installed-mod details, including Azimuth's executable version, missing/disabled/old/unknown states. Requirement links select catalog rows or fall back to the corresponding FH2Mods page. Keep growing detail panels scrollable.
 - Show shop Author and Latest version beside Created; render source links in the pink underlined theme and allow only HTTP(S) source links.
 - Use DLL file properties when platform versions are unavailable. Extra Options' actual mod version comes from its versioned release ZIP name, not its Azimuth compatibility tag; its installed winmm version supersedes stale cached tag values.
+- Verify selected shop/matched installed-mod requirements against the public website Requirements tab, since API snapshots can omit or lag behind website dependencies. Parse only visible requirement rows, preserve required/optional status and versions, reuse checks until catalog refresh, and discard obsolete callbacks. Bound HTTPS page downloads, validate slug/redirects, and report loading/failure instead of claiming an unverified empty list.
 
 ## Runtime and packaging
 
