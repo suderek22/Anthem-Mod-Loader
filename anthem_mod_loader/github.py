@@ -15,7 +15,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote, unquote, urljoin, urlparse
 
-from .platform import _atomic_write
+from .platform import _atomic_write, EXTRA_OPTIONS_REPOSITORY
 
 
 RELEASE_CACHE_SECONDS = 60 * 60
@@ -195,13 +195,22 @@ def latest_release(repository: str, installed_version: str | None, force_refresh
     if not tag:
         raise GitHubError("The latest release has no version tag.")
     version = tag.lstrip("vV")
-    if installed_version is not None and not has_newer_version(version, installed_version):
+    extra_options = repository.casefold() == EXTRA_OPTIONS_REPOSITORY.casefold()
+    if not extra_options and installed_version is not None and not has_newer_version(version, installed_version):
         return None
     assets = release.get("assets", [])
     for asset in assets:
         name = str(asset.get("name", ""))
         url = str(asset.get("browser_download_url", ""))
         if name.lower().endswith(".zip") and url.startswith("https://github.com/"):
+            version = tag.lstrip("vV")
+            if extra_options:
+                match = re.search(r"Extra[_ -]Options[_ -](\d+(?:\.\d+)+)", name, re.IGNORECASE)
+                if not match:
+                    continue
+                version = match.group(1)
+            if installed_version is not None and not has_newer_version(version, installed_version):
+                return None
             return ReleaseUpdate(repository, tag, version, url, name)
     raise GitHubError(f"Release {tag} has no downloadable ZIP asset.")
 

@@ -15,6 +15,8 @@ At startup, the app refreshes the FH2 shop, checks installed-mod releases, and f
 
 Shop covers support animated GIFs up to 25 MiB. Animation pauses outside the shop and stops when the selection changes; downloaded cover data uses a bounded in-memory cache. Both mod tables show Author after Version. Installed-mod authors use catalog data when matched, retain it locally, and otherwise fall back to the GitHub repository owner when available.
 
+Shop details show Author and Latest version beside Created, with clickable pink, underlined source links. Requirements at the bottom include minimum versions and checks against the connected installation: OK, missing, disabled, too old, or version unknown. These checks also appear in the selected installed mod's details when it is matched to a catalog entry. Click a requirement to select its shop entry (clearing the search filter), or open its FH2Mods page if it is not available in the shop. Azimuth requirements use the executable's file version; unsupported version constraints are reported as unverified, not satisfied.
+
 ## Game selection and root loaders
 
 Choose Forza Horizon 2, Forza Horizon 2 F&F, or Forza Horizon 3 on Installed Mods. Paths and cached versions are kept per game. FH2 and F&F use `fh2-mods`; FH3 uses `fh3-mods`. The shop installs only for FH2.
@@ -58,10 +60,13 @@ Development commits are pushed to `release_v1-dev`, not `main`. Build portable d
 - The selected Azimuth directory is the only install managed by the app.
 - Uninstall removes the selected mod DLL, its matching INI, and resources tracked from its installed packages.
 - Updates preserve existing INI files, replace the selected mod DLL, synchronize package resources, and immediately update the displayed version. Update All checks repository-backed mods and installs selected available releases together.
+- Shop installation checks the downloaded package before changing files. If any non-INI package files already exist, a warning lists them and offers **Continue** to replace them or **Cancel** to leave them untouched. This includes nested resources such as HonkHonk sound banks. **Update now** runs directly without another confirmation; updates overwrite package files without conflict warnings. Existing INIs remain preserved in both cases.
 - Shop packages can include any files beneath their `fh2-mods` directory, including nested resource folders; platform metadata and proxy DLLs are excluded. The manager tracks these files so updates remove stale package assets and uninstall cleans up those resources.
 - Archive paths are checked before installation. The app does not elevate, change game assets, alter saves, or distribute Azimuth or the game.
 
 The shop reads `https://fh2mods.com/api/mods/v1?kind=all`, follows the API's pagination, and reports catalog failures directly. Package download and installation are limited to HTTPS URLs from FH2Mods or supported GitHub release hosts.
+
+Installed DLL versions fall back to Windows file properties when platform metadata does not provide a version. Extra Options uses its `winmm.dll` file version rather than stale cached release tags. Its GitHub tag `Azimuth_v1.0.4` describes the supported launcher, not the mod: update checks extract the actual Extra Options version (for example `0.6.1`) from the release package name.
 
 ## Tests
 

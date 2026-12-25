@@ -27,6 +27,10 @@ Provide a portable Windows desktop companion for FH2 Mod Platform installations.
 - Add Play below game information: start the selected Azimuth executable with `--game=fh2 --skip-launcher` or `--game=fh3 --skip-launcher`, using its directory as the working directory. F&F Play remains disabled. A grey Open Azimuth button starts the launcher without arguments.
 - Provide a How to? tab with simple usage instructions; always use the official catalog endpoint without a Settings override.
 - Offer explicit current-user Windows registration for `fh2mods://fh2mods.com/mods/<slug>`. Resolve links through the FH2 catalog and reuse the confirmed, validated package installation flow. Forward links to the existing app using user-restricted local IPC and a process lock. Reject untrusted hosts, arbitrary paths, parameters, oversized input, and concurrent mod requests. Website buttons are out of scope until the website is updated.
+- Preflight shop archives for all existing non-INI package destinations before writing files. Show Continue/Cancel with the complete conflict list; Continue overwrites DLLs and resources, Cancel changes nothing. Updates overwrite without conflict prompts; Update now starts directly. Preserve existing INIs.
+- Preserve structured catalog requirements (dependency key, label, minimum version, required/optional), merging requirement details with dependency IDs. Show live dependency checks in shop and matched installed-mod details, including Azimuth's executable version, missing/disabled/old/unknown states. Requirement links select catalog rows or fall back to the corresponding FH2Mods page. Keep growing detail panels scrollable.
+- Show shop Author and Latest version beside Created; render source links in the pink underlined theme and allow only HTTP(S) source links.
+- Use DLL file properties when platform versions are unavailable. Extra Options' actual mod version comes from its versioned release ZIP name, not its Azimuth compatibility tag; its installed winmm version supersedes stale cached tag values.
 
 ## Runtime and packaging
 

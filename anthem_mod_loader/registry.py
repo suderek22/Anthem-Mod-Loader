@@ -17,6 +17,17 @@ class RegistryError(RuntimeError):
 
 
 @dataclass
+class ModRequirement:
+    key: str
+    label: str
+    version: str = ""
+    required: bool = True
+
+    def __str__(self) -> str:
+        return f"{self.label} {self.version}".strip()
+
+
+@dataclass
 class CatalogMod:
     name: str
     description: str
@@ -28,10 +39,11 @@ class CatalogMod:
     kind: str = "mod"
     category: str = ""
     canonical_url: str = ""
-    requirements: tuple[str, ...] = ()
+    requirements: tuple[ModRequirement, ...] = ()
     published_at: str = ""
     cover_url: str = ""
     author: str = ""
+    source_url: str = ""
 
 
 def _first(item: dict, *keys: str) -> str:
@@ -90,19 +102,28 @@ def _request_page(url: str) -> dict:
     return payload
 
 
-def _requirements(item: dict) -> tuple[str, ...]:
-    dependencies = item.get("dependencies", [])
-    if not isinstance(dependencies, list):
-        return ()
-    result = []
-    for dependency in dependencies:
-        if not isinstance(dependency, dict):
+def _requirements(item: dict) -> tuple[ModRequirement, ...]:
+    result: dict[str, ModRequirement] = {}
+    for field in ("requirements", "dependencies"):
+        values = item.get(field, [])
+        if not isinstance(values, list):
             continue
-        label = _first(dependency, "label", "name", "id")
-        version = _first(dependency, "version")
-        if label:
-            result.append(f"{label} {version}".strip())
-    return tuple(result)
+        for dependency in values:
+            if not isinstance(dependency, dict):
+                continue
+            key = _first(dependency, "key", "id", "slug")
+            label = _first(dependency, "label", "name") or key
+            if not label:
+                continue
+            identity = (key or label).casefold()
+            existing = result.get(identity)
+            version = _first(dependency, "version", "minimumVersion", "minVersion")
+            if existing:
+                if not existing.version:
+                    existing.version = version
+                continue
+            result[identity] = ModRequirement(key, label, version, dependency.get("required") is not False)
+    return tuple(result.values())
 
 
 def fetch_catalog(url: str = DEFAULT_REGISTRY_URL) -> list[CatalogMod]:
@@ -156,6 +177,7 @@ def fetch_catalog(url: str = DEFAULT_REGISTRY_URL) -> list[CatalogMod]:
                     author=_first(item, "author", "authorName") or (
                         _first(item["owner"], "name", "username") if isinstance(item.get("owner"), dict) else ""
                     ),
+                    source_url=source_url,
                 )
             )
         pagination = payload.get("pagination")

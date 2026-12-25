@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import re
+from html import escape
 import json
 import os
 import subprocess
@@ -9,7 +11,7 @@ import zipfile
 import urllib.error
 import urllib.request
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, quote, unquote
 from datetime import datetime
 
 from PySide6.QtCore import QObject, QRunnable, QSettings, QStandardPaths, QThreadPool, Qt, QUrl, Signal, QTimer, QBuffer, QIODevice, QSize
@@ -29,6 +31,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSplitter,
     QTabWidget,
     QTableWidget,
@@ -39,7 +42,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import APP_NAME, APP_VERSION
-from ..github import GitHubError, ReleaseUpdate, clear_release_cache, download_release, latest_release
+from ..github import GitHubError, ReleaseUpdate, clear_release_cache, download_release, latest_release, has_newer_version
 from ..logs import inspect_mod_health, latest_platform_log, read_log_excerpt
 from ..platform import (
     InstallationError,
@@ -53,8 +56,11 @@ from ..platform import (
     GAMES,
     loader_definitions,
     read_game_info,
+    archive_conflicts,
+    file_version,
+    EXTRA_OPTIONS_REPOSITORY,
 )
-from ..registry import CatalogMod, DEFAULT_REGISTRY_URL, RegistryError, fetch_catalog
+from ..registry import CatalogMod, ModRequirement, DEFAULT_REGISTRY_URL, RegistryError, fetch_catalog
 from .. import theme
 from ..protocol import parse_mod_link, register_protocol
 
@@ -302,7 +308,14 @@ class MainWindow(QMainWindow):
             actions.addWidget(button, index // 2, index % 2)
         details_layout.addLayout(actions)
         details_layout.addStretch(1)
-        split.addWidget(details)
+        self.mod_requirements = QLabel("")
+        self.mod_requirements.setWordWrap(True)
+        self.mod_requirements.linkActivated.connect(self.open_requirement)
+        details_layout.addWidget(self.mod_requirements)
+        details_scroll = QScrollArea()
+        details_scroll.setWidgetResizable(True)
+        details_scroll.setWidget(details)
+        split.addWidget(details_scroll)
         split.setSizes([230, 530, 370])
         split.setCollapsible(0, False)
         outer.addWidget(split, 1)
@@ -360,9 +373,11 @@ class MainWindow(QMainWindow):
         self.shop_description.setWordWrap(True)
         self.shop_description.setTextFormat(Qt.PlainText)
         self.shop_repository = QLabel("")
-        self.shop_repository.setTextFormat(Qt.PlainText)
+        self.shop_repository.setOpenExternalLinks(True)
+        self.shop_repository.setTextFormat(Qt.RichText)
         self.shop_requirements = QLabel("")
         self.shop_requirements.setWordWrap(True)
+        self.shop_requirements.linkActivated.connect(self.open_requirement)
         self.shop_open_button = QPushButton("View on FH2Mods")
         self.shop_open_button.clicked.connect(self.open_catalog_page)
         self.install_button = QPushButton("Download and install")
@@ -374,11 +389,14 @@ class MainWindow(QMainWindow):
         info_layout.addWidget(self.shop_created)
         info_layout.addWidget(self.shop_description)
         info_layout.addWidget(self.shop_repository)
-        info_layout.addWidget(self.shop_requirements)
         info_layout.addWidget(self.shop_open_button)
         info_layout.addWidget(self.install_button)
         info_layout.addStretch(1)
-        split.addWidget(info)
+        info_layout.addWidget(self.shop_requirements)
+        info_scroll = QScrollArea()
+        info_scroll.setWidgetResizable(True)
+        info_scroll.setWidget(info)
+        split.addWidget(info_scroll)
         split.setSizes([480, 650])
         layout.addWidget(split, 1)
         return page
@@ -448,7 +466,11 @@ class MainWindow(QMainWindow):
             "Use Install loader if the platform is missing, and Update all for available mod updates.</p>"
             "<h3>3. Download mods</h3>"
             "<p>Mods Shop is for FH2 only. Search or sort the catalog, select a mod, and click "
-            "Download and install. Review the destination and confirm. Close the game before replacing mod files.</p>"
+            "Download and install. Review the destination and confirm. If package files already exist, "
+            "Continue replaces them; Cancel leaves them untouched. INIs are preserved. Update now replaces "
+            "files without an extra overwrite prompt. Close the game before replacing mod files.</p>"
+            "<p>Requirements at the bottom show installed, missing, disabled, or outdated dependencies "
+            "and their minimum versions. Click a requirement to select it in the shop or open its FH2Mods page.</p>"
             "<h3>4. Open website links</h3>"
             "<p>In Settings, click Register FH2Mods links once for this Windows user. A link such as "
             "fh2mods://fh2mods.com/mods/tire-smoke-color opens this app, selects FH2, and asks you to "
@@ -721,10 +743,11 @@ class MainWindow(QMainWindow):
             self.mod_table.setRowCount(0)
             self.mod_count.setText("No installation connected")
             self._show_mod(None)
+            self._refresh_requirements()
             return
         try:
             self.mods = list_installed_mods(self.root, self.game)
-        except (InstallationError, OSError) as error:
+        except (InstallationError, OSError, ValueError) as error:
             self.statusBar().showMessage(str(error), 8000)
             return
         for mod in self.mods:
@@ -736,7 +759,11 @@ class MainWindow(QMainWindow):
                 mod.description = cached.get("description", "")
             if not mod.repository:
                 mod.repository = cached.get("repository", "")
-            mod.version = self.version_overrides.get(key, cached.get("version", mod.version))
+            if mod.repository.casefold() == EXTRA_OPTIONS_REPOSITORY.casefold() and mod.version:
+                self.version_overrides.pop(key, None)
+                cached["version"] = mod.version
+            else:
+                mod.version = self.version_overrides.get(key, cached.get("version") or mod.version)
             mod.author = cached.get("author", mod.author)
             if self.game == "Forza Horizon 2":
                 matches = [
@@ -747,6 +774,7 @@ class MainWindow(QMainWindow):
                 if len(matches) == 1 and matches[0].author:
                     mod.author = matches[0].author
                     self.mod_overrides.setdefault(key, {})["author"] = mod.author
+        self._refresh_requirements()
         log_path = latest_platform_log(self._mods_dir())
         self.mod_table.setRowCount(len(self.mods))
         for row, mod in enumerate(self.mods):
@@ -785,6 +813,7 @@ class MainWindow(QMainWindow):
             match = next((i for i, mod in enumerate(self.mods) if mod.dll_name.casefold() == self.selected_dll.casefold()), None)
             if match is not None:
                 self.mod_table.selectRow(match)
+                self._show_mod(self.mods[match])
                 return
         if self.mods:
             self.mod_table.selectRow(0)
@@ -821,7 +850,7 @@ class MainWindow(QMainWindow):
         self.mod_desc.setTextFormat(Qt.PlainText)
         if mod and mod.repository:
             self.mod_repo.setText(
-                f'<a href="https://github.com/{mod.repository}">github.com/{mod.repository}</a>'
+                theme.link(f"https://github.com/{mod.repository}", f"github.com/{mod.repository}")
             )
         else:
             self.mod_repo.setText("")
@@ -848,6 +877,106 @@ class MainWindow(QMainWindow):
             self.ini_button.setText("Edit INI")
             self.ini_button.setToolTip("")
             self.update_note.setText("")
+        catalog_mod = self._catalog_for_installed(mod) if mod else None
+        self.mod_requirements.setText(
+            self._requirements_html(catalog_mod.requirements) if catalog_mod
+            else ("Requirements: no catalog metadata available." if mod else "")
+        )
+
+    def _catalog_for_installed(self, mod: InstalledMod) -> CatalogMod | None:
+        slug = self.mod_overrides.get(mod.dll_name.casefold(), {}).get("slug", "")
+        for match in (
+            lambda item: bool(slug and item.slug == slug),
+            lambda item: bool(mod.repository and item.repository.casefold() == mod.repository.casefold()),
+            lambda item: bool(item.dll_name and item.dll_name.casefold() == mod.dll_name.casefold()),
+            lambda item: item.name.casefold() == mod.name.casefold(),
+        ):
+            candidates = [item for item in self.catalog if match(item)]
+            if len(candidates) == 1:
+                return candidates[0]
+        return None
+
+    def _requirement_status(self, requirement: ModRequirement) -> tuple[str, str]:
+        if not self.root:
+            return "Not checked: connect your Azimuth installation", theme.FG_DIM
+        version = ""
+        if requirement.key.casefold() == "azimuth":
+            try:
+                version = file_version(self.root / "azimuth.exe")
+            except (OSError, ValueError) as error:
+                self.statusBar().showMessage(str(error), 12000)
+                return f"Could not read version: {error}", theme.ORANGE
+        else:
+            target = next((item for item in self.catalog if item.slug == requirement.key), None)
+            repository = target.repository if target else {
+                "extra-options": EXTRA_OPTIONS_REPOSITORY,
+                "fh2-mod-platform": GAMES["Forza Horizon 2"][1],
+                "fh3-mod-platform": GAMES["Forza Horizon 3"][1],
+            }.get(requirement.key.casefold(), "")
+            matches = [
+                mod for mod in self.mods
+                if (repository and mod.repository.casefold() == repository.casefold())
+                or (target and target.dll_name and mod.dll_name.casefold() == target.dll_name.casefold())
+                or (bool(requirement.key) and self.mod_overrides.get(mod.dll_name.casefold(), {}).get("slug") == requirement.key)
+                or mod.name.casefold() == (target.name if target else requirement.label).casefold()
+            ]
+            if len(matches) != 1:
+                if not matches and not requirement.required:
+                    return "Optional: not installed", theme.FG_DIM
+                return ("Missing" if not matches else "Cannot identify installed dependency"), theme.ORANGE
+            installed = matches[0]
+            version = self._installed_version(installed)
+            if not installed.enabled:
+                return "Disabled: enable this dependency before playing", theme.ORANGE
+        if requirement.version:
+            minimum = re.fullmatch(r"(?:>=\s*|[vV])?(\d+(?:\.\d+)*)(?:\+)?", requirement.version.strip())
+            if not minimum:
+                return f"Cannot verify version constraint '{requirement.version}'", theme.ORANGE
+            if not re.fullmatch(r"[vV]?\d+(?:\.\d+)*", version):
+                return "Installed version unknown", theme.ORANGE
+            if has_newer_version(minimum.group(1), version):
+                return f"Too old: installed {version}; minimum {minimum.group(1)}", theme.ORANGE
+        if not version and requirement.key.casefold() == "azimuth":
+            return "Installed version unknown", theme.ORANGE
+        return f"OK: installed {version or 'version unknown'}", theme.GREEN
+
+    def _requirements_html(self, requirements: tuple[ModRequirement, ...]) -> str:
+        if not requirements:
+            return "Requirements: none listed."
+        lines = ["<b>Requirements</b>"]
+        for requirement in requirements:
+            text = requirement.label
+            if requirement.version:
+                text += f" (minimum {requirement.version})"
+            if not requirement.required:
+                text += " [optional]"
+            status, color = self._requirement_status(requirement)
+            label = theme.link(f"requirement:{quote(requirement.key, safe='')}", text) if requirement.key else escape(text)
+            lines.append(f'{label}<br><span style="color: {color};">{escape(status)}</span>')
+        return "<br>".join(lines)
+
+    def _refresh_requirements(self):
+        row = self.shop_table.currentRow()
+        if 0 <= row < len(self.catalog):
+            self.shop_requirements.setText(self._requirements_html(self.catalog[row].requirements))
+
+    def open_requirement(self, link: str):
+        if not link.startswith("requirement:"):
+            return
+        key = unquote(link.removeprefix("requirement:"))
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]+", key):
+            QMessageBox.warning(self, "Invalid requirement", "The catalog dependency does not have a valid mod slug.")
+            return
+        row = next((index for index, mod in enumerate(self.catalog) if mod.slug == key), None)
+        if row is not None and self.game == "Forza Horizon 2":
+            self.tabs.setTabEnabled(1, True)
+            self.tabs.setCurrentIndex(1)
+            self.shop_search.clear()
+            self.shop_table.selectRow(row)
+            self.shop_table.scrollToItem(self.shop_table.item(row, 0))
+        else:
+            if not QDesktopServices.openUrl(QUrl(f"https://fh2mods.com/mods/{quote(key, safe='')}")):
+                QMessageBox.warning(self, "Could not open requirement", "Windows could not open the FH2Mods dependency page.")
 
     def toggle_selected_mod(self):
         mod = self._selected_mod()
@@ -997,16 +1126,6 @@ class MainWindow(QMainWindow):
         mod = self._selected_mod()
         update = self.updates.get(mod.dll_name.casefold()) if mod else None
         if not mod or not update or not self.root:
-            return
-        answer = QMessageBox.question(
-            self,
-            "Install mod update",
-            f"Download {update.tag} and replace {mod.dll_name}?\n"
-            "The existing INI is preserved. This mod's bundled fh2-mods resources will also be updated.",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
-        )
-        if answer != QMessageBox.Yes:
             return
         self._run_updates([(mod, update)])
 
@@ -1219,6 +1338,13 @@ class MainWindow(QMainWindow):
         self.shop_title.setText(mod.name if mod else "Select a catalog mod")
         self.shop_title.setTextFormat(Qt.PlainText)
         self.shop_created.setText(f"Created: {mod.published_at[:10] or 'Unknown'}" if mod else "")
+        if mod:
+            self.shop_created.setText(
+                f"Created: {mod.published_at[:10] or 'Unknown'}  ·  "
+                f"Author: {mod.author or 'Unknown'}  ·  Latest version: {mod.version or 'Unknown'}"
+            )
+        self.shop_created.setTextFormat(Qt.PlainText)
+        self.shop_created.setWordWrap(True)
         self._stop_cover()
         if mod and mod.cover_url:
             self._load_cover(mod.cover_url)
@@ -1226,12 +1352,13 @@ class MainWindow(QMainWindow):
             self.shop_cover.setText("No cover available")
         self.shop_description.setText(mod.description if mod else "")
         self.shop_description.setTextFormat(Qt.PlainText)
-        self.shop_repository.setText(
-            f"Source: github.com/{mod.repository}" if mod and mod.repository else "Source: not listed"
-        )
-        self.shop_requirements.setText(
-            "Requirements: " + ", ".join(mod.requirements) if mod and mod.requirements else ""
-        )
+        source_url = (mod.source_url or (f"https://github.com/{mod.repository}" if mod.repository else "")) if mod else ""
+        parsed = urlparse(source_url)
+        if parsed.scheme in {"https", "http"} and parsed.hostname and not parsed.username and not parsed.password:
+            self.shop_repository.setText("Source: " + theme.link(source_url, source_url.removeprefix("https://")))
+        else:
+            self.shop_repository.setText("Source: not listed")
+        self.shop_requirements.setText(self._requirements_html(mod.requirements) if mod else "")
         self.shop_open_button.setEnabled(bool(mod and mod.canonical_url))
         self.install_button.setEnabled(
             bool(mod and (mod.download_url or mod.repository) and self.root and self.game == "Forza Horizon 2")
@@ -1292,6 +1419,10 @@ class MainWindow(QMainWindow):
             self.shop_cover.setPixmap(pixmap.scaled(520, 250, Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     def closeEvent(self, event):
+        if getattr(self, "_installing", False):
+            QMessageBox.warning(self, "Install in progress", "Wait for the current installation to finish before closing the app.")
+            event.ignore()
+            return
         self._stop_cover()
         super().closeEvent(event)
 
@@ -1340,7 +1471,7 @@ class MainWindow(QMainWindow):
     def _filter_shop(self, query: str):
         needle = query.strip().casefold()
         for row, mod in enumerate(self.catalog):
-            haystack = " ".join((mod.name, mod.author, mod.category, mod.description, *mod.requirements)).casefold()
+            haystack = " ".join((mod.name, mod.author, mod.category, mod.description, *(str(item) for item in mod.requirements))).casefold()
             self.shop_table.setRowHidden(row, needle not in haystack)
 
     def open_catalog_page(self):
@@ -1385,7 +1516,7 @@ class MainWindow(QMainWindow):
             return
         self._installing = True
 
-        def install():
+        def prepare():
             fd, archive_name = tempfile.mkstemp(prefix="anthem-mod-shop-", suffix=".zip")
             os.close(fd)
             archive = Path(archive_name)
@@ -1399,16 +1530,16 @@ class MainWindow(QMainWindow):
                     download_release(release, archive)
                 else:
                     raise RegistryError("This catalog entry has no usable package or GitHub repository.")
-                return install_mod_archive(
+                conflicts = archive_conflicts(
                     archive,
                     root if loader else mods_dir,
                     loader[0] if loader else mod.dll_name or None,
-                    overwrite_dll=False,
-                    manifest_dir=manifest_dir / "loaders" if loader else manifest_dir,
                     root_loader=bool(loader),
                 )
-            finally:
+                return archive, conflicts
+            except Exception:
                 archive.unlink(missing_ok=True)
+                raise
 
         def complete(result, error):
             self._installing = False
@@ -1422,6 +1553,7 @@ class MainWindow(QMainWindow):
                 "repository": mod.repository,
                 "version": mod.version,
                 "author": mod.author,
+                "slug": mod.slug,
             }
             if mod.version:
                 self.version_overrides[key] = mod.version
@@ -1432,7 +1564,48 @@ class MainWindow(QMainWindow):
                 9000,
             )
 
-        self._start_worker(install, complete, f"Downloading {mod.name}…")
+        def prepared(result, error):
+            if error:
+                self._installing = False
+                self._show_error("Could not prepare catalog mod", error)
+                return
+            archive, conflicts = result
+            if conflicts and not self._confirm_overwrite(mod.name, conflicts):
+                archive.unlink(missing_ok=True)
+                self._installing = False
+                self.statusBar().showMessage("Installation cancelled; existing files were not changed.", 6000)
+                return
+
+            def install():
+                try:
+                    return install_mod_archive(
+                        archive,
+                        root if loader else mods_dir,
+                        loader[0] if loader else mod.dll_name or None,
+                        overwrite_dll=True,
+                        manifest_dir=manifest_dir / "loaders" if loader else manifest_dir,
+                        root_loader=bool(loader),
+                    )
+                finally:
+                    archive.unlink(missing_ok=True)
+
+            self._start_worker(install, complete, f"Installing {mod.name}…")
+
+        self._start_worker(prepare, prepared, f"Downloading {mod.name}…")
+
+    def _confirm_overwrite(self, name: str, conflicts: list[str]) -> bool:
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Mod files already exist")
+        dialog.setIcon(QMessageBox.Warning)
+        dialog.setText(f"{len(conflicts)} package file(s) for {name} already exist.")
+        dialog.setInformativeText("Continue to overwrite these files? Existing INI files will be preserved.")
+        dialog.setDetailedText("\n".join(conflicts))
+        proceed = dialog.addButton("Continue", QMessageBox.AcceptRole)
+        cancel = dialog.addButton(QMessageBox.Cancel)
+        dialog.setDefaultButton(cancel)
+        dialog.setEscapeButton(cancel)
+        dialog.exec()
+        return dialog.clickedButton() == proceed
 
     @staticmethod
     def _safe_catalog_url(url: str) -> bool:

@@ -11,14 +11,15 @@ from unittest.mock import patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QSettings, QTimer, Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
 from PySide6.QtGui import QImage
 from PySide6.QtGui import QMovie
 from PySide6.QtTest import QTest
 
 from anthem_mod_loader.github import ReleaseUpdate
-from anthem_mod_loader.registry import CatalogMod
+from anthem_mod_loader.registry import CatalogMod, ModRequirement
+from anthem_mod_loader.platform import InstalledMod
 from anthem_mod_loader.ui.main_window import MainWindow, MAX_COVER_BYTES
 
 
@@ -81,6 +82,137 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(self.window.mod_table.item(0, 4).text(), "Latest")
         self.assertIn("Update successful", self.window.update_message.text())
         self.assertEqual((self.root / "fh2-mods" / "Sample.dll").read_bytes(), b"updated")
+
+    def test_catalog_existing_resources_require_continue_and_preserve_ini(self):
+        mod = CatalogMod("Sample", "", "2.0", "https://fh2mods.com/api/mods/sample/download", "", "Sample.dll", slug="sample")
+        self.window.catalog = [mod]
+        self.window._sort_catalog()
+        bank = self.root / "fh2-mods" / "HonkHonk" / "sound.bank"
+        bank.parent.mkdir()
+        bank.write_bytes(b"old bank")
+        ini = self.root / "fh2-mods" / "Sample.ini"
+        ini.write_text("custom=1")
+        downloads = []
+        def download(url, destination):
+            downloads.append(destination)
+            with zipfile.ZipFile(destination, "w") as output:
+                output.writestr("fh2-mods/Sample.dll", b"new dll")
+                output.writestr("fh2-mods/Sample.ini", b"default")
+                output.writestr("fh2-mods/HonkHonk/sound.bank", b"new bank")
+        for proceed in (False, True):
+            with self.subTest(proceed=proceed), patch.object(
+                self.window, "_start_worker", side_effect=self.run_worker
+            ), patch.object(self.window, "_download_catalog_asset", side_effect=download), patch(
+                "anthem_mod_loader.ui.main_window.QMessageBox.question", return_value=QMessageBox.Yes
+            ), patch.object(self.window, "_confirm_overwrite", return_value=proceed) as confirm:
+                self.window.install_catalog_selection()
+            self.assertEqual(set(confirm.call_args.args[1]), {"Sample.dll", "HonkHonk/sound.bank"})
+            self.assertEqual(bank.read_bytes(), b"new bank" if proceed else b"old bank")
+            self.assertEqual((self.root / "fh2-mods" / "Sample.dll").read_bytes(), b"new dll" if proceed else b"old")
+            self.assertEqual(ini.read_text(), "custom=1")
+            self.assertFalse(downloads[-1].exists())
+            self.assertFalse(self.window._installing)
+
+    def test_overwrite_warning_has_continue_and_cancel_default(self):
+        observed = []
+        def click_continue():
+            dialog = self.app.activeModalWidget()
+            observed.append(dialog.defaultButton().text())
+            next(button for button in dialog.buttons() if button.text() == "Continue").click()
+        QTimer.singleShot(0, click_continue)
+        self.assertTrue(self.window._confirm_overwrite("Sample", ["Sample.dll"]))
+        self.assertEqual(observed, ["Cancel"])
+
+    def test_update_now_overwrites_without_confirmation(self):
+        mod = self.window.mods[0]
+        self.window.updates[mod.dll_name.casefold()] = ReleaseUpdate("owner/repo", "v2.0", "2.0", "", "")
+        with patch.object(self.window, "_run_updates") as update, patch(
+            "anthem_mod_loader.ui.main_window.QMessageBox.question"
+        ) as prompt, patch.object(self.window, "_confirm_overwrite") as overwrite:
+            self.window.update_selected_mod()
+        update.assert_called_once()
+        prompt.assert_not_called()
+        overwrite.assert_not_called()
+
+    def test_window_cannot_close_between_package_preflight_and_install(self):
+        self.window.show()
+        self.window._installing = True
+        try:
+            with patch("anthem_mod_loader.ui.main_window.QMessageBox.warning") as warning:
+                self.assertFalse(self.window.close())
+            warning.assert_called_once()
+        finally:
+            self.window._installing = False
+        self.assertTrue(self.window.close())
+
+    def test_shop_details_show_metadata_and_clickable_themed_source(self):
+        mod = CatalogMod("Radio", "", "0.3.2", "", "owner/radio", "", published_at="2026-12-17",
+                         author="Creator <One>", source_url="https://github.com/owner/radio")
+        self.window.catalog = [mod]
+        self.window._sort_catalog()
+        self.assertIn("Created: 2026-12-17", self.window.shop_created.text())
+        self.assertIn("Author: Creator <One>", self.window.shop_created.text())
+        self.assertIn("Latest version: 0.3.2", self.window.shop_created.text())
+        self.assertEqual(self.window.shop_created.textFormat(), Qt.PlainText)
+        self.assertEqual(self.window.shop_repository.textFormat(), Qt.RichText)
+        self.assertTrue(self.window.shop_repository.openExternalLinks())
+        self.assertIn('href="https://github.com/owner/radio"', self.window.shop_repository.text())
+        self.assertIn("#ff007d", self.window.shop_repository.text())
+
+    def test_requirement_checks_missing_old_satisfied_disabled_and_unknown(self):
+        target = CatalogMod("Dependency", "", "2.0", "", "owner/dependency", "Dependency.dll", slug="dependency")
+        self.window.catalog = [target]
+        requirement = ModRequirement("dependency", "Dependency", "2.0+")
+        self.assertIn("Missing", self.window._requirement_status(requirement)[0])
+        dependency = InstalledMod("Dependency.dll", "Dependency", "1.9", "", "owner/dependency", True, None)
+        self.window.mods.append(dependency)
+        self.assertIn("Too old", self.window._requirement_status(requirement)[0])
+        dependency.version = "2.0.0"
+        self.assertIn("OK", self.window._requirement_status(requirement)[0])
+        dependency.enabled = False
+        self.assertIn("Disabled", self.window._requirement_status(requirement)[0])
+        dependency.enabled = True
+        dependency.version = ""
+        self.assertIn("unknown", self.window._requirement_status(requirement)[0])
+        self.window.root = None
+        self.assertIn("Not checked", self.window._requirement_status(requirement)[0])
+
+    def test_requirements_display_for_installed_mod_and_navigate_or_fallback(self):
+        requirements = (ModRequirement("dependency", "Dependency", "2.0"), ModRequirement("azimuth", "Azimuth", "1.0.4"))
+        mod = CatalogMod("Sample", "", "", "", "", "Sample.dll", slug="sample", requirements=requirements)
+        target = CatalogMod("Dependency", "", "", "", "", "Dependency.dll", slug="dependency")
+        self.window.catalog = [mod, target]
+        self.window._sort_catalog()
+        with patch("anthem_mod_loader.ui.main_window.file_version", return_value="1.0.4.0"):
+            self.window._show_mod(self.window.mods[0])
+        self.assertIn("minimum 2.0", self.window.mod_requirements.text())
+        self.assertIn("Missing", self.window.mod_requirements.text())
+        self.assertIn("OK: installed 1.0.4.0", self.window.mod_requirements.text())
+        self.window.shop_search.setText("Sample")
+        self.window.mod_requirements.linkActivated.emit("requirement:dependency")
+        self.assertEqual(self.window.tabs.currentIndex(), 1)
+        self.assertEqual(self.window.catalog[self.window.shop_table.currentRow()].slug, "dependency")
+        self.assertEqual(self.window.shop_search.text(), "")
+        with patch("anthem_mod_loader.ui.main_window.QDesktopServices.openUrl", return_value=True) as browser:
+            self.window.open_requirement("requirement:azimuth")
+        self.assertEqual(browser.call_args.args[0].toString(), "https://fh2mods.com/mods/azimuth")
+
+    def test_extra_options_file_version_replaces_bad_cached_tag_and_shows_latest(self):
+        (self.root / "winmm.dll").write_bytes(b"loader")
+        self.window.version_overrides["winmm.dll"] = "Azimuth_v1.0.4"
+        self.window.mod_overrides["winmm.dll"] = {"version": "Azimuth_v1.0.4"}
+        with patch("anthem_mod_loader.platform.file_version", return_value="0.6.1.0"):
+            self.window.refresh_mods()
+        extra = next(mod for mod in self.window.mods if mod.dll_name == "winmm.dll")
+        self.assertEqual(extra.version, "0.6.1")
+        with patch.object(self.window, "_start_worker", side_effect=self.run_worker), patch(
+            "anthem_mod_loader.ui.main_window.latest_release", return_value=None
+        ) as latest, patch("anthem_mod_loader.platform.file_version", return_value="0.6.1.0"):
+            self.window.check_all_updates()
+        self.assertTrue(any(call.args[1] == "0.6.1" for call in latest.call_args_list))
+        row = next(index for index, mod in enumerate(self.window.mods) if mod.dll_name == "winmm.dll")
+        self.assertEqual(self.window.mod_table.item(row, 1).text(), "0.6.1")
+        self.assertEqual(self.window.mod_table.item(row, 4).text(), "Latest")
 
     def test_startup_runs_all_three_checks(self):
         with patch.object(self.window, "refresh_catalog") as catalog, patch.object(

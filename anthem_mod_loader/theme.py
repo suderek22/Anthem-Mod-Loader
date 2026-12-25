@@ -1,3 +1,5 @@
+from html import escape
+
 from PySide6.QtGui import QColor, QPalette, QFont
 from PySide6.QtWidgets import QApplication
 
@@ -12,6 +14,11 @@ SELECT = "#2E436E"
 GREEN = "#5FAD65"
 RED = "#F75464"
 ORANGE = "#E0A030"
+
+
+def link(url: str, label: str) -> str:
+    return f'<a href="{escape(url, quote=True)}" style="color: {ACCENT}; text-decoration: underline;">{escape(label)}</a>'
+
 
 STYLE = f"""
 * {{ font-family: "Segoe UI"; font-size: 9pt; color: {FG}; }}
