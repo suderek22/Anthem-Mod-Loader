@@ -124,6 +124,138 @@ class WindowTests(unittest.TestCase):
         prompt.assert_not_called()
         self.assertIn("Latest", self.window.app_version_label.text())
 
+    def test_play_uses_selected_game_arguments_and_launcher_has_none(self):
+        for game, identifier in (("Forza Horizon 2", "fh2"), ("Forza Horizon 3", "fh3")):
+            with self.subTest(game=game):
+                self.window.game = game
+                self.window.refresh_game_info()
+                self.assertTrue(self.window.play_button.isEnabled())
+                with patch("anthem_mod_loader.ui.main_window.subprocess.Popen") as launch:
+                    self.window.play_button.click()
+                    launch.assert_called_once_with(
+                        [str(self.root / "azimuth.exe"), f"--game={identifier}", "--skip-launcher"],
+                        cwd=str(self.root),
+                    )
+        with patch("anthem_mod_loader.ui.main_window.subprocess.Popen") as launch:
+            self.window.azimuth_button.click()
+        launch.assert_called_once_with([str(self.root / "azimuth.exe")], cwd=str(self.root))
+        self.window.game = "Forza Horizon 2 F&F"
+        self.window.refresh_game_info()
+        self.assertFalse(self.window.play_button.isEnabled())
+        self.assertTrue(self.window.azimuth_button.isEnabled())
+        self.window.root = None
+        self.window.refresh_game_info()
+        self.assertFalse(self.window.play_button.isEnabled())
+        self.assertFalse(self.window.azimuth_button.isEnabled())
+
+    def test_launch_failure_is_reported(self):
+        with patch("anthem_mod_loader.ui.main_window.subprocess.Popen", side_effect=OSError("blocked")), patch(
+            "anthem_mod_loader.ui.main_window.QMessageBox.warning"
+        ) as warning:
+            self.window.play_game()
+        self.assertIn("blocked", warning.call_args.args[2])
+
+    def test_settings_ignore_old_endpoint_and_help_tab_exists(self):
+        self.window.settings.setValue("registry_url", "https://fh2mods.com/api/registry/v1")
+        with patch.object(self.window, "_start_worker", side_effect=self.run_worker), patch(
+            "anthem_mod_loader.ui.main_window.fetch_catalog", return_value=[]
+        ) as fetch:
+            self.window.refresh_catalog()
+        fetch.assert_called_once_with("https://fh2mods.com/api/mods/v1?kind=all")
+        self.assertFalse(hasattr(self.window, "registry_edit"))
+        self.assertEqual(self.window.tabs.tabText(4), "How to?")
+
+    def test_mod_link_installs_matching_catalog_package_and_resources(self):
+        self.window.catalog = [
+            CatalogMod("Other", "", "", "", "", "", slug="other"),
+            CatalogMod("Tire Smoke Color", "", "1.2", "https://fh2mods.com/api/mods/tire-smoke-color/download",
+                       "", "Smoke.dll", slug="tire-smoke-color"),
+        ]
+        self.window._sort_catalog()
+        def download(url, destination):
+            with zipfile.ZipFile(destination, "w") as archive:
+                archive.writestr("fh2-mods/Smoke.dll", b"smoke")
+                archive.writestr("fh2-mods/smoke/colors.json", b'{"color":"pink"}')
+        with patch.object(self.window, "_start_worker", side_effect=self.run_worker), patch.object(
+            self.window, "_download_catalog_asset", side_effect=download
+        ), patch("anthem_mod_loader.ui.main_window.QMessageBox.question", return_value=QMessageBox.Yes) as prompt:
+            self.window.handle_mod_link("fh2mods://fh2mods.com/mods/tire-smoke-color")
+        prompt.assert_called_once()
+        self.assertIn("Tire Smoke Color", prompt.call_args.args[2])
+        self.assertEqual((self.root / "fh2-mods" / "Smoke.dll").read_bytes(), b"smoke")
+        self.assertTrue((self.root / "fh2-mods" / "smoke" / "colors.json").exists())
+        self.assertIsNone(self.window._pending_mod_slug)
+        self.assertEqual(self.window.tabs.currentIndex(), 1)
+
+    def test_mod_link_waits_for_catalog_and_blocks_game_change(self):
+        callbacks = []
+        with patch.object(self.window, "_start_worker", side_effect=lambda function, callback, *args, **kwargs: callbacks.append(callback)):
+            self.window.refresh_catalog()
+            self.window.handle_mod_link("fh2mods://fh2mods.com/mods/tire-smoke-color")
+        with patch("anthem_mod_loader.ui.main_window.QMessageBox.warning") as warning:
+            self.window.game_select.setCurrentText("Forza Horizon 3")
+        warning.assert_called_once()
+        self.assertEqual(self.window.game, "Forza Horizon 2")
+        mod = CatalogMod("Smoke", "", "", "", "", "", slug="tire-smoke-color")
+        with patch.object(self.window, "install_catalog_selection") as install:
+            callbacks[0]([mod], None)
+        install.assert_called_once()
+        self.assertIsNone(self.window._pending_mod_slug)
+        self.assertFalse(self.window._catalog_loading)
+
+    def test_mod_link_rejects_unknown_slug_and_catalog_failure(self):
+        self.window.catalog = [CatalogMod("Other", "", "", "", "", "", slug="other")]
+        self.window._sort_catalog()
+        with patch.object(self.window, "install_catalog_selection") as install, patch(
+            "anthem_mod_loader.ui.main_window.QMessageBox.warning"
+        ) as warning:
+            self.window.handle_mod_link("fh2mods://fh2mods.com/mods/missing")
+            self.assertIn("missing", warning.call_args.args[2])
+            self.window.catalog = []
+            with patch.object(self.window, "_start_worker", side_effect=self.run_worker), patch(
+                "anthem_mod_loader.ui.main_window.fetch_catalog", side_effect=RuntimeError("offline")
+            ):
+                self.window.handle_mod_link("fh2mods://fh2mods.com/mods/missing")
+            self.assertIn("offline", warning.call_args.args[2])
+        install.assert_not_called()
+        self.assertIsNone(self.window._pending_mod_slug)
+
+    def test_mod_link_does_not_download_when_confirmation_declined(self):
+        self.window.catalog = [CatalogMod("Smoke", "", "", "", "owner/repo", "", slug="smoke")]
+        self.window._sort_catalog()
+        with patch("anthem_mod_loader.ui.main_window.QMessageBox.question", return_value=QMessageBox.No), patch.object(
+            self.window, "_start_worker"
+        ) as worker:
+            self.window.handle_mod_link("fh2mods://fh2mods.com/mods/smoke")
+        worker.assert_not_called()
+        self.assertFalse(self.window._handling_mod_link)
+
+    def test_mod_link_switches_from_fh3_and_uses_fh2_installation(self):
+        self.window.game = "Forza Horizon 3"
+        self.window.game_select.blockSignals(True)
+        self.window.game_select.setCurrentText(self.window.game)
+        self.window.game_select.blockSignals(False)
+        self.window.settings.setValue("azimuth_dir/Forza Horizon 2", str(self.root))
+        self.window.catalog = [CatalogMod("Smoke", "", "", "", "", "", slug="smoke")]
+        self.window._sort_catalog()
+        with patch.object(self.window, "check_all_updates"), patch.object(self.window, "install_catalog_selection") as install:
+            self.window.handle_mod_link("fh2mods://fh2mods.com/mods/smoke")
+        self.assertEqual(self.window.game, "Forza Horizon 2")
+        self.assertEqual(self.window.root, self.root)
+        install.assert_called_once()
+
+    def test_invalid_link_and_missing_installation_are_reported(self):
+        with patch.object(self.window, "install_catalog_selection") as install, patch(
+            "anthem_mod_loader.ui.main_window.QMessageBox.warning"
+        ) as warning:
+            self.window.handle_mod_link("fh2mods://evil.com/mods/smoke")
+            self.assertEqual(warning.call_args.args[1], "Invalid FH2Mods link")
+            self.window.root = None
+            with patch.object(self.window, "choose_installation"):
+                self.window.handle_mod_link("fh2mods://fh2mods.com/mods/smoke")
+            self.assertEqual(warning.call_args.args[1], "Installation required")
+        install.assert_not_called()
+
     def test_cover_is_downloaded_decoded_and_cached(self):
         image = QImage(40, 20, QImage.Format_RGB32)
         image.fill(0xFF007D)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import tempfile
 import zipfile
 import urllib.error
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -54,6 +56,7 @@ from ..platform import (
 )
 from ..registry import CatalogMod, DEFAULT_REGISTRY_URL, RegistryError, fetch_catalog
 from .. import theme
+from ..protocol import parse_mod_link, register_protocol
 
 
 MAX_COVER_BYTES = 25 * 1024 * 1024
@@ -129,6 +132,9 @@ class MainWindow(QMainWindow):
         self.updates: dict[str, ReleaseUpdate] = {}
         self.latest_mods: set[str] = set()
         self._notified_app_version: str | None = None
+        self._pending_mod_slug: str | None = None
+        self._handling_mod_link = False
+        self._catalog_loading = False
         self.game = self.settings.value("game", "Forza Horizon 2", type=str)
         if self.game not in GAMES:
             self.game = "Forza Horizon 2"
@@ -178,6 +184,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._shop_page(), "Mods Shop")
         self.tabs.addTab(self._logs_page(), "Platform Log")
         self.tabs.addTab(self._settings_page(), "Settings")
+        self.tabs.addTab(self._help_page(), "How to?")
         self.tabs.currentChanged.connect(self._cover_tab_changed)
         layout.addWidget(self.tabs, 1)
         self.setCentralWidget(root_widget)
@@ -233,6 +240,15 @@ class MainWindow(QMainWindow):
             label.setWordWrap(True)
             label.setTextFormat(Qt.PlainText)
             game_layout.addWidget(label)
+        self.play_button = QPushButton("Play")
+        self.play_button.setObjectName("primary")
+        self.play_button.setEnabled(False)
+        self.play_button.clicked.connect(self.play_game)
+        game_layout.addWidget(self.play_button)
+        self.azimuth_button = QPushButton("Open Azimuth")
+        self.azimuth_button.setEnabled(False)
+        self.azimuth_button.clicked.connect(self.open_azimuth)
+        game_layout.addWidget(self.azimuth_button)
         game_layout.addStretch(1)
         split.addWidget(game_info)
         self.mod_table = QTableWidget(0, 5)
@@ -386,17 +402,19 @@ class MainWindow(QMainWindow):
     def _settings_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.addWidget(QLabel("FH2Mods registry endpoint"))
-        self.registry_edit = QLineEdit(
-            self._configured_registry_url()
+        protocol_note = QLabel(
+            "Register fh2mods:// links for this Windows user to open mods in this app. "
+            "No administrator rights are needed. Register again if you move the portable app. "
+            "Website download buttons will be added later."
         )
-        layout.addWidget(self.registry_edit)
-        save = QPushButton("Save settings")
-        save.clicked.connect(self.save_preferences)
-        layout.addWidget(save, 0, Qt.AlignLeft)
+        protocol_note.setWordWrap(True)
+        layout.addWidget(protocol_note)
+        register = QPushButton("Register FH2Mods links")
+        register.clicked.connect(self.register_mod_links)
+        layout.addWidget(register, 0, Qt.AlignLeft)
         cache_note = QLabel(
             "GitHub updates use public release pages: no token or GitHub CLI is needed. "
-            "Startup checks reuse release data for one hour. Check updates fetches fresh data."
+            "Mod startup checks reuse release data for one hour. Manual checks and the app's startup check fetch fresh data."
         )
         cache_note.setWordWrap(True)
         layout.addWidget(cache_note)
@@ -406,17 +424,125 @@ class MainWindow(QMainWindow):
         notes = QLabel(
             "The manager reads the platform's native platform-disabled.txt switch list. "
             "Enable/disable changes apply at the next game launch. INI edits are saved directly to fh2-mods. "
-            "Uninstall removes only the selected mod DLL and its matching INI."
+            "Uninstall removes the selected mod DLL, its matching INI, and tracked package resources."
         )
         notes.setWordWrap(True)
         layout.addWidget(notes)
         layout.addStretch(1)
         return page
 
+    def _help_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        help_text = QTextBrowser()
+        help_text.setHtml(
+            "<h2>How to use Anthem Mod Loader</h2>"
+            "<h3>1. Connect your game</h3>"
+            "<p>Choose your game on Installed Mods. Browse to the folder containing azimuth.exe, "
+            "then click Connect. Each game remembers its own folder.</p>"
+            "<p><b>Play</b> starts FH2 or FH3 directly, skipping the launcher. F&amp;F Play support "
+            "is coming later. <b>Open Azimuth</b> opens the launcher without game arguments.</p>"
+            "<h3>2. Manage installed mods</h3>"
+            "<p>Select a mod to enable/disable it, edit its INI, check updates, or uninstall it. "
+            "Changes apply on the next game launch. Existing INIs are preserved during updates. "
+            "Use Install loader if the platform is missing, and Update all for available mod updates.</p>"
+            "<h3>3. Download mods</h3>"
+            "<p>Mods Shop is for FH2 only. Search or sort the catalog, select a mod, and click "
+            "Download and install. Review the destination and confirm. Close the game before replacing mod files.</p>"
+            "<h3>4. Open website links</h3>"
+            "<p>In Settings, click Register FH2Mods links once for this Windows user. A link such as "
+            "fh2mods://fh2mods.com/mods/tire-smoke-color opens this app, selects FH2, and asks you to "
+            "confirm installation from the catalog. Website buttons will be delivered later. "
+            "Keep the complete portable app folder; register again after moving it.</p>"
+            "<h3>5. Troubleshooting and updates</h3>"
+            "<p>Last run indicates a mod's logged status. Select it for warning/error excerpts, or read "
+            "Platform Log for more details. Startup refreshes the shop and checks mod/app updates. "
+            "The app version is at bottom right; a newer app release offers to open its download page. "
+            "GitHub checks need no account or CLI. Settings can clear cached checks, but server retry delays still apply.</p>"
+        )
+        layout.addWidget(help_text)
+        return page
+
+    def register_mod_links(self):
+        try:
+            register_protocol()
+        except OSError as error:
+            self._show_error("Could not register FH2Mods links", error)
+            return
+        QMessageBox.information(self, "FH2Mods links registered", "FH2Mods links will open this app. Register again if you move it.")
+
+    def _launch_azimuth(self, arguments: list[str]):
+        try:
+            if not self.root:
+                raise InstallationError("Select an Azimuth installation first.")
+            root = validate_azimuth(self.root)
+            subprocess.Popen([str(root / "azimuth.exe"), *arguments], cwd=str(root))
+        except (OSError, InstallationError) as error:
+            self._show_error("Could not start Azimuth", error)
+            return
+        self.statusBar().showMessage("Azimuth started.", 5000)
+
+    def play_game(self):
+        game_id = {"Forza Horizon 2": "fh2", "Forza Horizon 3": "fh3"}.get(self.game)
+        if not game_id:
+            QMessageBox.information(self, "Play unavailable", "Direct Play support for F&F will be delivered later. Use Open Azimuth.")
+            return
+        if getattr(self, "_installing", False):
+            QMessageBox.warning(self, "Install in progress", "Wait for the current installation to finish before playing.")
+            return
+        self._launch_azimuth([f"--game={game_id}", "--skip-launcher"])
+
+    def open_azimuth(self):
+        self._launch_azimuth([])
+
+    def handle_mod_link(self, url: str):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        if not url:
+            return
+        try:
+            slug = parse_mod_link(url)
+        except ValueError as error:
+            self._show_error("Invalid FH2Mods link", error)
+            return
+        if getattr(self, "_installing", False) or self._pending_mod_slug or self._handling_mod_link:
+            QMessageBox.warning(self, "Request in progress", "Wait for the current mod request to finish, then open the link again.")
+            return
+        self.game_select.setCurrentText("Forza Horizon 2")
+        if not self.root:
+            self.choose_installation()
+        if not self.root:
+            QMessageBox.warning(self, "Installation required", "Connect your FH2 Azimuth folder, then open the link again.")
+            return
+        self.tabs.setTabEnabled(1, True)
+        self.tabs.setCurrentIndex(1)
+        self._pending_mod_slug = slug
+        if self._catalog_loading:
+            return
+        if self.catalog:
+            self._install_pending_link()
+        else:
+            self.refresh_catalog()
+
+    def _install_pending_link(self):
+        slug = self._pending_mod_slug
+        self._pending_mod_slug = None
+        row = next((index for index, mod in enumerate(self.catalog) if mod.slug == slug), None)
+        if row is None:
+            QMessageBox.warning(self, "Mod not found", f"The FH2 catalog does not contain '{slug}'.")
+            return
+        self.shop_search.clear()
+        self.shop_table.selectRow(row)
+        self._handling_mod_link = True
+        try:
+            self.install_catalog_selection()
+        finally:
+            self._handling_mod_link = False
+
     def _load_preferences(self, install_dir: str | Path | None):
         value = str(install_dir or self.settings.value(f"azimuth_dir/{self.game}", self.settings.value("azimuth_dir", "", type=str), type=str)).strip()
         self.path_edit.setText(value)
-        self.registry_edit.setText(self._configured_registry_url())
         if value:
             try:
                 self.root = validate_azimuth(value)
@@ -454,11 +580,11 @@ class MainWindow(QMainWindow):
         return self.root / GAMES[self.game][0]
 
     def _change_game(self, game: str):
-        if getattr(self, "_installing", False):
+        if getattr(self, "_installing", False) or self._pending_mod_slug or self._handling_mod_link:
             self.game_select.blockSignals(True)
             self.game_select.setCurrentText(self.game)
             self.game_select.blockSignals(False)
-            QMessageBox.warning(self, "Install in progress", "Wait for the current installation to finish.")
+            QMessageBox.warning(self, "Request in progress", "Wait for the current mod request or installation to finish.")
             return
         self.game = game
         self.settings.setValue("game", game)
@@ -537,8 +663,8 @@ class MainWindow(QMainWindow):
         self._start_worker(lambda: latest_release(repository, None), complete, f"Finding {name} release…")
 
     def apply_installation(self):
-        if getattr(self, "_installing", False):
-            QMessageBox.warning(self, "Install in progress", "Wait for the current installation to finish.")
+        if getattr(self, "_installing", False) or self._pending_mod_slug or self._handling_mod_link:
+            QMessageBox.warning(self, "Request in progress", "Wait for the current mod request or installation to finish.")
             return
         try:
             self.root = validate_azimuth(self.path_edit.text())
@@ -560,6 +686,9 @@ class MainWindow(QMainWindow):
         self.refresh_game_info()
 
     def refresh_game_info(self):
+        self.play_button.setEnabled(bool(self.root) and self.game != "Forza Horizon 2 F&F")
+        self.play_button.setToolTip("F&F Play support is coming later." if self.game == "Forza Horizon 2 F&F" else "")
+        self.azimuth_button.setEnabled(bool(self.root))
         self.game_cover.clear()
         self.game_version.setText("Game version: Unknown")
         self.azimuth_version.setText("Azimuth version: Unknown")
@@ -1015,15 +1144,21 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Removed {', '.join(path.name for path in removed)}.", 7000)
 
     def refresh_catalog(self):
-        url = self.registry_edit.text().strip() or DEFAULT_REGISTRY_URL
+        if self._catalog_loading:
+            return
+        self._catalog_loading = True
 
         def complete(result, error):
+            self._catalog_loading = False
             if error:
                 self.catalog = []
                 self.shop_table.setRowCount(0)
                 self.shop_status.setText(str(error))
                 self.shop_status.setStyleSheet(f"color: {theme.ORANGE};")
                 self.install_button.setEnabled(False)
+                if self._pending_mod_slug:
+                    self._pending_mod_slug = None
+                    self._show_error("Could not open FH2Mods link", error)
                 return
             self.catalog = [mod for mod in result if mod.kind == "mod"]
             self.refresh_mods()
@@ -1040,8 +1175,10 @@ class MainWindow(QMainWindow):
                 )
                 if first_visible is not None:
                     self.shop_table.selectRow(first_visible)
+            if self._pending_mod_slug:
+                self._install_pending_link()
 
-        self._start_worker(lambda: fetch_catalog(url), complete, "Contacting FH2Mods registry…")
+        self._start_worker(lambda: fetch_catalog(DEFAULT_REGISTRY_URL), complete, "Contacting FH2Mods registry…", context_bound=False)
 
     def _sort_catalog(self):
         selected = self.catalog[self.shop_table.currentRow()].slug if 0 <= self.shop_table.currentRow() < len(self.catalog) else ""
@@ -1360,13 +1497,6 @@ class MainWindow(QMainWindow):
         path = (str(self.root).casefold() + ("" if self.game == "Forza Horizon 2" else "|" + self.game)).encode("utf-8")
         return hashlib.sha256(path).hexdigest()[:24]
 
-    def _configured_registry_url(self) -> str:
-        configured = self.settings.value("registry_url", DEFAULT_REGISTRY_URL, type=str)
-        if configured.rstrip("/") == "https://fh2mods.com/api/registry/v1":
-            configured = DEFAULT_REGISTRY_URL
-            self.settings.setValue("registry_url", configured)
-        return configured
-
     def _load_install_state(self):
         if not self.root:
             self.version_overrides = {}
@@ -1421,13 +1551,6 @@ class MainWindow(QMainWindow):
 
     def _installed_version(self, mod: InstalledMod) -> str:
         return self.version_overrides.get(mod.dll_name.casefold(), mod.version)
-
-    def save_preferences(self):
-        self.settings.setValue("registry_url", self.registry_edit.text().strip() or DEFAULT_REGISTRY_URL)
-        if self.root:
-            self.settings.setValue("azimuth_dir", str(self.root))
-        self.settings.sync()
-        self.statusBar().showMessage("Settings saved.", 5000)
 
     def _clear_release_cache(self):
         def complete(result, error):

@@ -24,6 +24,9 @@ Provide a portable Windows desktop companion for FH2 Mod Platform installations.
 - Play GIF covers up to 25 MiB using a retained read-only buffer and QMovie; stop old playback on selection changes, pause outside the shop, and bound the downloaded-cover cache.
 - Display Author immediately after Version in both mod tables. Prefer public catalog author data for matched installed mods, cache it per installation, and use repository-owner metadata only as a fallback.
 - Split Installed Mods into game information, mod list, and details/actions. Read local game art and AppxManifest versions from discovered art folders under the selected Azimuth's data/titles; read Azimuth's version resource. Never bundle game cover images or hardcode machine-specific paths/hash names/version strings.
+- Add Play below game information: start the selected Azimuth executable with `--game=fh2 --skip-launcher` or `--game=fh3 --skip-launcher`, using its directory as the working directory. F&F Play remains disabled. A grey Open Azimuth button starts the launcher without arguments.
+- Provide a How to? tab with simple usage instructions; always use the official catalog endpoint without a Settings override.
+- Offer explicit current-user Windows registration for `fh2mods://fh2mods.com/mods/<slug>`. Resolve links through the FH2 catalog and reuse the confirmed, validated package installation flow. Forward links to the existing app using user-restricted local IPC and a process lock. Reject untrusted hosts, arbitrary paths, parameters, oversized input, and concurrent mod requests. Website buttons are out of scope until the website is updated.
 
 ## Runtime and packaging
 
@@ -38,6 +41,7 @@ Provide a portable Windows desktop companion for FH2 Mod Platform installations.
 - `anthem_mod_loader/logs.py`: session-log selection, per-mod outcome/error extraction, and useful excerpts.
 - `anthem_mod_loader/github.py`: release lookup, semantic version comparison, safe archive validation, and update installation.
 - `anthem_mod_loader/registry.py`: HTTP catalog client and explicit schema/error handling for the FH2Mods registry.
+- `anthem_mod_loader/protocol.py`: strict mod-link parsing, portable/current-user Windows registration, and single-instance link forwarding.
 - `anthem_mod_loader/ui/`: main window, installed-mods view, shop, log viewer, and INI editor.
 
 ## Data and safety invariants

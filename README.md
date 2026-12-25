@@ -25,6 +25,18 @@ The manager also discovers root loaders beside `azimuth.exe`: Extra Options (`wi
 
 The generated application icon is used by the portable executable, main window, and dialogs; a matching favicon is bundled with the app assets.
 
+Under game information, **Play** starts the selected installation's `azimuth.exe` with `--game=fh2 --skip-launcher` or `--game=fh3 --skip-launcher`. F&F direct Play is disabled pending future support. The grey **Open Azimuth** button opens the same executable without arguments. Launches use the selected installation as their working directory; no machine-specific paths are assumed.
+
+The **How to?** tab provides instructions for connecting games, managing mods, downloading packages, reading logs, and checking updates. Settings no longer offers a registry endpoint override; the shop always uses the official catalog.
+
+## FH2Mods website links
+
+In Settings, click **Register FH2Mods links** to register the `fh2mods` URL protocol for the current Windows user (no elevation). Keep the complete portable app folder and register again after moving it. Source registration points to the current Python executable and this checkout's `run.py`; portable registration points to the running EXE.
+
+The future website button should link to `fh2mods://fh2mods.com/mods/<catalog-slug>`, for example `fh2mods://fh2mods.com/mods/tire-smoke-color`. No website changes are included here.
+
+Opening a link starts the app or forwards it to the already-running instance, selects FH2, loads the catalog if needed, and selects the matching mod. Connect an FH2 Azimuth folder if prompted, then confirm the existing download/install dialog. The URL cannot supply a download address, installation path, or executable command: only an official catalog slug is accepted. Normal package validation, INI preservation, and resource tracking apply. Missing mods, catalog failures, and concurrent requests are reported explicitly; downloads do not begin if confirmation is declined.
+
 ## Portable Windows build
 
 Run `python build.py`. The folder `dist\<version>\Anthem Mod Loader` contains the standalone `Anthem Mod Loader.exe` and its bundled runtime. The build also creates a portable ZIP and SHA-256 checksum in `dist`. Copy the complete folder to another location to use the app.
