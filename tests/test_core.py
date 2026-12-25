@@ -17,8 +17,9 @@ from anthem_mod_loader.platform import (
     set_mod_enabled,
     uninstall_mod,
     read_game_info,
+    archive_conflicts,
 )
-from anthem_mod_loader.registry import fetch_catalog
+from anthem_mod_loader.registry import fetch_catalog, fetch_website_requirements, RegistryError
 
 
 class PlatformTests(unittest.TestCase):
@@ -93,6 +94,31 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(result.preserved_ini, ["Sample.ini"])
         self.assertEqual((self.mods / "Sample.dll").read_bytes(), b"new")
         self.assertIn("value=1", (self.mods / "Sample.ini").read_text(encoding="utf-8"))
+
+    def test_archive_preflight_reports_all_conflicts_without_changing_files(self):
+        bank = self.mods / "HonkHonk" / "sound.bank"
+        bank.parent.mkdir()
+        bank.write_bytes(b"old bank")
+        archive = self.root / "sample.zip"
+        with zipfile.ZipFile(archive, "w") as output:
+            output.writestr("fh2-mods/Sample.dll", b"new")
+            output.writestr("fh2-mods/Sample.ini", b"default")
+            output.writestr("fh2-mods/HonkHonk/sound.bank", b"new bank")
+        self.assertEqual(set(archive_conflicts(archive, self.mods)), {"Sample.dll", "HonkHonk/sound.bank"})
+        self.assertEqual((self.mods / "Sample.dll").read_bytes(), b"old")
+        self.assertEqual(bank.read_bytes(), b"old bank")
+        with self.assertRaises(FileExistsError):
+            install_mod_archive(archive, self.mods)
+        install_mod_archive(archive, self.mods, overwrite_dll=True)
+        self.assertEqual(bank.read_bytes(), b"new bank")
+        self.assertIn("value=1", (self.mods / "Sample.ini").read_text())
+
+    def test_dll_properties_fill_missing_versions_but_do_not_replace_metadata(self):
+        (self.root / "winmm.dll").write_bytes(b"loader")
+        with patch("anthem_mod_loader.platform.file_version", return_value="0.6.1.0"):
+            mods = list_installed_mods(self.root)
+        self.assertEqual(next(mod for mod in mods if mod.dll_name == "winmm.dll").version, "0.6.1")
+        self.assertEqual(next(mod for mod in mods if mod.dll_name == "Sample.dll").version, "1.2.0")
 
     def test_archive_path_traversal_and_ambiguous_dlls_are_rejected(self):
         traversal = self.root / "traversal.zip"
@@ -231,6 +257,20 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(has_newer_version("1.2.0", "v1.2"))
         self.assertFalse(has_newer_version("1.1.9", "1.2.0"))
 
+    def test_extra_options_uses_package_version_not_azimuth_release_tag(self):
+        release = {
+            "tag_name": "Azimuth_v1.0.4",
+            "assets": [{
+                "name": "Forza_XB1_Extra_Options_0.6.1-Azimuth.zip",
+                "browser_download_url": "https://github.com/RokkuDayo/ForzaHorizon2_ExtraOptions/releases/download/Azimuth_v1.0.4/mod.zip",
+            }],
+        }
+        with patch("anthem_mod_loader.github._release_metadata", return_value=release):
+            self.assertIsNone(latest_release("RokkuDayo/ForzaHorizon2_ExtraOptions", "0.6.1"))
+            update = latest_release("RokkuDayo/ForzaHorizon2_ExtraOptions", "0.6.0")
+        self.assertEqual(update.version, "0.6.1")
+        self.assertEqual(update.tag, "Azimuth_v1.0.4")
+
     def public_responses(self, version="1.2"):
         return [
             (f"https://github.com/owner/repo/releases/tag/v{version}", b""),
@@ -298,6 +338,75 @@ class ReleaseTests(unittest.TestCase):
 
 
 class RegistryTests(unittest.TestCase):
+    def website_response(self, body: str, url="https://fh2mods.com/mods/engine?tab=requirements"):
+        response = io.BytesIO(body.encode("utf-8"))
+        response.geturl = lambda: url
+        return response
+
+    def test_website_requirements_use_visible_rows_not_related_mods_or_scripts(self):
+        page = (
+            '<nav><a href="/mods/unrelated">Unrelated</a></nav>'
+            '<section><h2>Requirements</h2><div>'
+            '<div><a href="/mods/fh2-mod-platform">fh2 mod platform</a><span>Required</span>'
+            '<p>Version <!-- -->2.9.3 or newer</p></div>'
+            '<div><a href="/mods/fh2-anna">FH2 ANNA</a><span>Required</span>'
+            '<p>Version <!-- -->1.2.6 or newer</p></div>'
+            '<div><a href="/mods/fh2-nitrosystem">FH2 NitroSystem</a><span>Optional</span>'
+            '<p>Version 2.0.2</p></div></div>'
+            '<h3>Game and runtime compatibility</h3><p>Azimuth 1.0.4</p></section>'
+            '<aside><h2>More mods</h2><a href="/mods/other">Other</a></aside>'
+            '<script>Requirements <a href="/mods/script">Script</a>Required Version 99.0</script>'
+        )
+        with patch("anthem_mod_loader.registry.urllib.request.urlopen", return_value=self.website_response(page)):
+            requirements = fetch_website_requirements("engine")
+        self.assertEqual([item.key for item in requirements], ["fh2-mod-platform", "fh2-anna", "fh2-nitrosystem"])
+        self.assertEqual([item.version for item in requirements], ["2.9.3", "1.2.6", "2.0.2"])
+        self.assertEqual([item.required for item in requirements], [True, True, False])
+
+    def test_website_requirements_confirm_empty_and_report_missing_or_invalid_sections(self):
+        empty = "<section><h2>Requirements</h2><p>No requirements listed for this mod.</p></section>"
+        with patch("anthem_mod_loader.registry.urllib.request.urlopen", return_value=self.website_response(empty)):
+            self.assertEqual(fetch_website_requirements("engine"), ())
+        for body in (
+            "<h2>Sign in</h2>",
+            "<section><h2>Requirements</h2><p>Unavailable</p></section>",
+            '<section><h2>Requirements</h2><a href="/mods/anna">ANNA</a><p>Required Version unknown</p></section>',
+        ):
+            with self.subTest(body=body), patch(
+                "anthem_mod_loader.registry.urllib.request.urlopen", return_value=self.website_response(body)
+            ), self.assertRaises(RegistryError):
+                fetch_website_requirements("engine")
+
+    def test_website_requirement_lookup_refuses_unsafe_slug_and_redirect(self):
+        with patch("anthem_mod_loader.registry.urllib.request.urlopen") as request:
+            with self.assertRaises(RegistryError):
+                fetch_website_requirements("../engine")
+            request.assert_not_called()
+        with patch(
+            "anthem_mod_loader.registry.urllib.request.urlopen",
+            return_value=self.website_response("", "https://example.org/mods/engine"),
+        ), self.assertRaisesRegex(RegistryError, "redirected"):
+            fetch_website_requirements("engine")
+
+    def test_requirements_merge_labels_minimum_versions_and_dependency_ids(self):
+        payload = {"mods": [{
+            "title": "Sample",
+            "sourceUrl": "https://example.org/source",
+            "requirements": [{"key": "extra-options", "label": "Extra Options", "version": "0.6.0+"}],
+            "dependencies": [
+                {"id": "extra-options", "version": "0.6.0+"},
+                {"id": "fh2-mod-platform", "version": "2.8.0", "required": False},
+            ],
+        }]}
+        with patch("anthem_mod_loader.registry._request_page", return_value=payload):
+            mod = fetch_catalog()[0]
+        self.assertEqual(len(mod.requirements), 2)
+        self.assertEqual(mod.requirements[0].label, "Extra Options")
+        self.assertEqual(mod.requirements[0].version, "0.6.0+")
+        self.assertEqual(mod.requirements[1].key, "fh2-mod-platform")
+        self.assertFalse(mod.requirements[1].required)
+        self.assertEqual(mod.source_url, "https://example.org/source")
+
     def test_catalog_reads_author_and_owner_display_name(self):
         payload = {
             "data": [

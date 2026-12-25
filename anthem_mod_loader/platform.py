@@ -185,6 +185,10 @@ def list_installed_mods(azimuth_dir: str | Path, game: str = "Forza Horizon 2") 
             name, version, description, repository, offline_only = values
         else:
             name, version, description, repository, offline_only = dll.stem, "", "", "", False
+        if not version:
+            version = file_version(dll)
+            if version.count(".") == 3:
+                version = version.removesuffix(".0")
         ini_path = next(
             (
                 item
@@ -222,6 +226,10 @@ def list_installed_mods(azimuth_dir: str | Path, game: str = "Forza Horizon 2") 
                 match = re.search(r"FH[23] Mod Platform ([0-9.]+)", log.read_text(encoding="utf-8", errors="replace"))
                 if match:
                     version = match.group(1)
+            if not version:
+                version = file_version(dll)
+                if version.count(".") == 3:
+                    version = version.removesuffix(".0")
             result.append(InstalledMod(dll.name, name, version, "Azimuth root loader", repository, True, ini if ini.is_file() else None, root_loader=True, author=repository.split("/", 1)[0]))
     return result
 
@@ -497,6 +505,23 @@ def _package_payload(
     if primary_key not in selected:
         selected[primary_key] = primary
     return selected, primary[1].name
+
+
+def archive_conflicts(
+    archive_path: Path,
+    mods_dir: Path,
+    required_dll: str | None = None,
+    root_loader: bool = False,
+    mod_folder: str = "fh2-mods",
+) -> list[str]:
+    with zipfile.ZipFile(archive_path) as archive:
+        selected, _ = _package_payload(archive, required_dll, root_loader, mod_folder)
+        return [
+            relative.as_posix()
+            for _, relative, _ in selected.values()
+            if (target := _safe_target_path(mods_dir, relative)).exists()
+            and target.suffix.casefold() != ".ini"
+        ]
 
 
 def install_mod_archive(

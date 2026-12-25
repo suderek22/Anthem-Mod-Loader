@@ -18,16 +18,30 @@ Provide a portable Windows desktop companion for FH2 Mod Platform installations.
 - Select FH2, FH2 F&F, or FH3 with independent per-game paths/version state. FH3 uses `fh3-mods` and its own platform repository; the shop is FH2-only.
 - Discover/install/update root loaders next to Azimuth: FH2 platform DWrite, FH3 platform DINPUT8 (legacy DWrite when confirmed by the FH3 log), and Extra Options winmm. Preserve root INI files and synchronize bundled loader resources without applying the mod disabled-list mechanism to root loaders.
 - Automatically refresh the shop and check mod/application releases at startup. Show the running application version and any release update link at bottom right; show successfully checked/updated mods as green Latest.
+- A newer application release triggers a session-scoped popup offering to open its release page. The app's own startup check fetches fresh release metadata, while still respecting any server retry delay.
 - Obtain GitHub release tags and ZIP links through public latest-release redirects and asset pages without REST API authentication or a GitHub CLI dependency. Cache successful checks per repository for one hour, allow fresh manual checks, and persist server-specified retry delays without serving expired metadata as current.
 - Display catalog covers above the title, creation dates, and newest/oldest/name sorting; exclude launcher entries and omit the category/type columns.
 - Play GIF covers up to 25 MiB using a retained read-only buffer and QMovie; stop old playback on selection changes, pause outside the shop, and bound the downloaded-cover cache.
 - Display Author immediately after Version in both mod tables. Prefer public catalog author data for matched installed mods, cache it per installation, and use repository-owner metadata only as a fallback.
 - Split Installed Mods into game information, mod list, and details/actions. Read local game art and AppxManifest versions from discovered art folders under the selected Azimuth's data/titles; read Azimuth's version resource. Never bundle game cover images or hardcode machine-specific paths/hash names/version strings.
+- Add Play below game information: start the selected Azimuth executable with `--game=fh2 --skip-launcher` or `--game=fh3 --skip-launcher`, using its directory as the working directory. F&F Play remains disabled. A grey Open Azimuth button starts the launcher without arguments.
+- Provide a How to? tab with simple usage instructions; always use the official catalog endpoint without a Settings override.
+- Offer explicit current-user Windows registration for `fh2mods://fh2mods.com/mods/<slug>`. Resolve links through the FH2 catalog and reuse the confirmed, validated package installation flow. Forward links to the existing app using user-restricted local IPC and a process lock. Reject untrusted hosts, arbitrary paths, parameters, oversized input, and concurrent mod requests. Website buttons are out of scope until the website is updated.
+- Preflight shop archives for all existing non-INI package destinations before writing files. Show Continue/Cancel with the complete conflict list; Continue overwrites DLLs and resources, Cancel changes nothing. Updates overwrite without conflict prompts; Update now starts directly. Preserve existing INIs.
+- Preserve structured catalog requirements (dependency key, label, minimum version, required/optional), merging requirement details with dependency IDs. Show live dependency checks in shop and matched installed-mod details, including Azimuth's executable version, missing/disabled/old/unknown states. Requirement links select catalog rows or fall back to the corresponding FH2Mods page. Keep growing detail panels scrollable.
+- Show shop Author and Latest version beside Created; render source links in the pink underlined theme and allow only HTTP(S) source links.
+- Use DLL file properties when platform versions are unavailable. Extra Options' actual mod version comes from its versioned release ZIP name, not its Azimuth compatibility tag; its installed winmm version supersedes stale cached tag values.
+- Verify selected shop/matched installed-mod requirements against the public website Requirements tab, since API snapshots can omit or lag behind website dependencies. Parse only visible requirement rows, preserve required/optional status and versions, reuse checks until catalog refresh, and discard obsolete callbacks. Bound HTTPS page downloads, validate slug/redirects, and report loading/failure instead of claiming an unverified empty list.
+- Mark shop entries matching installed FH2 mods with a green checkmark/title, including disabled mods. Reuse catalog identity matching and refresh markers on installation, removal, catalog refresh, and game changes.
+- Split Settings into left-side General, Appearance, Integrations, and Updates topics. Persist stable language/theme identifiers in Windows-user QSettings; report save failures and require restart to apply changes.
+- Bundle English-fallback interface localization for English, Polish, French, German, Spanish, and Chinese, including standard confirmation buttons and How to? instructions. Validate translated format placeholders. Leave mod metadata, logs, and upstream diagnostics unchanged.
+- Use the supported system language when no language preference exists, falling back to English for other locales. Once saved, a language preference always overrides the system locale, including an explicit English selection.
+- Default new installations to FH2Mods, using the website's midnight/pink palette, rounded surfaces, and outlined controls. Rename the original theme to Classic while retaining its existing `default` settings identifier so saved choices survive upgrades. Apply saved colors before constructing widgets so dynamic links and status indicators use the same palette.
 
 ## Runtime and packaging
 
-- Python 3.12+ and PySide6, matching Car Pack Studio's Qt-for-Python stack.
-- Windows x64 desktop UI; PyInstaller one-folder portable distribution, with no service, installer, or elevation requirement.
+- Source development requires Python 3.12+ and dependencies from `documents/requirements.txt`, matching Car Pack Studio's Qt-for-Python stack. The portable EXE bundles Python, Qt, and supporting runtimes; end users do not install Python, PySide6, .NET, or GitHub CLI.
+- Windows 10/11 x64 desktop UI; PyInstaller one-folder portable distribution, with no service, installer, or elevation requirement. Extract the complete folder, including `_internal`. Online features require outbound HTTPS; managing a game requires a working Azimuth installation and write access to the managed files.
 - Persist application preferences and per-install version/manifest metadata in the user's local application data. Platform enable state remains in the selected Azimuth installation.
 - Reuse Car Pack Studio's dark Fusion/Segoe UI styling and palette; keep this project independent of Car Pack Studio source files.
 
@@ -37,6 +51,9 @@ Provide a portable Windows desktop companion for FH2 Mod Platform installations.
 - `anthem_mod_loader/logs.py`: session-log selection, per-mod outcome/error extraction, and useful excerpts.
 - `anthem_mod_loader/github.py`: release lookup, semantic version comparison, safe archive validation, and update installation.
 - `anthem_mod_loader/registry.py`: HTTP catalog client and explicit schema/error handling for the FH2Mods registry.
+- `anthem_mod_loader/protocol.py`: strict mod-link parsing, portable/current-user Windows registration, and single-instance link forwarding.
+- `anthem_mod_loader/i18n.py` and bundled `assets/translations.json`: language selection, validated translations, English fallback, and Qt confirmation-button translation.
+- `anthem_mod_loader/theme.py`: shared Classic/FH2Mods palettes, native Qt styling, and themed links.
 - `anthem_mod_loader/ui/`: main window, installed-mods view, shop, log viewer, and INI editor.
 
 ## Data and safety invariants
