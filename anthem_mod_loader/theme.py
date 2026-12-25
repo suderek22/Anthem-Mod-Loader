@@ -58,9 +58,9 @@ QSplitter::handle {{ background: {BORDER}; }}
 """
 
 
-def apply(app: QApplication, name: str = "default") -> None:
+def apply(app: QApplication, name: str = "fh2mods") -> None:
     global BG, EDITOR_BG, PANEL, BORDER, FG, FG_DIM, ACCENT, SELECT, GREEN, RED, ORANGE
-    name = name if name in THEMES else "default"
+    name = name if name in THEMES else "fh2mods"
     if app.property("anthemTheme") == name:
         return
     colors = _FH2MODS_COLORS if name == "fh2mods" else _DEFAULT_COLORS

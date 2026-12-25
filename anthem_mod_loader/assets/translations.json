@@ -48,7 +48,7 @@
   "Updates": ["Aktualizacje", "Mises à jour", "Updates", "Actualizaciones", "更新"],
   "Language": ["Język", "Langue", "Sprache", "Idioma", "语言"],
   "Theme": ["Motyw", "Thème", "Design", "Tema", "主题"],
-  "Default": ["Domyślny", "Par défaut", "Standard", "Predeterminado", "默认"],
+  "Classic": ["Klasyczny", "Classique", "Klassisch", "Clásico", "经典"],
   "Save preferences": ["Zapisz preferencje", "Enregistrer les préférences", "Einstellungen speichern", "Guardar preferencias", "保存偏好设置"],
   "Preferences saved": ["Preferencje zapisane", "Préférences enregistrées", "Einstellungen gespeichert", "Preferencias guardadas", "偏好设置已保存"],
   "Could not save preferences": ["Nie można zapisać preferencji", "Impossible d’enregistrer les préférences", "Einstellungen konnten nicht gespeichert werden", "No se pudieron guardar las preferencias", "无法保存偏好设置"],

@@ -42,6 +42,7 @@ def main() -> int:
         check=True,
     )
     shutil.copy2(ROOT / "README.md", RELEASE / "README.md")
+    shutil.copytree(ROOT / "documents", RELEASE / "documents", dirs_exist_ok=True)
 
     with zipfile.ZipFile(ARCHIVE, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as bundle:
         for path in sorted(RELEASE.rglob("*")):

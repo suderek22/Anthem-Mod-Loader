@@ -65,7 +65,7 @@ from ..platform import (
 from ..registry import CatalogMod, ModRequirement, DEFAULT_REGISTRY_URL, RegistryError, fetch_catalog, fetch_website_requirements
 from .. import theme
 from ..protocol import parse_mod_link, register_protocol
-from ..i18n import LANGUAGES, set_language, tr
+from ..i18n import LANGUAGES, preferred_language, set_language, tr
 
 
 MAX_COVER_BYTES = 25 * 1024 * 1024
@@ -134,8 +134,12 @@ class MainWindow(QMainWindow):
     def __init__(self, install_dir: str | Path | None = None, prompt_for_install: bool = True, automatic_checks: bool = True):
         super().__init__()
         self.settings = QSettings("suderek22", "AnthemModLoader")
-        set_language(self.settings.value("language", "en", type=str))
-        theme.apply(QApplication.instance(), self.settings.value("theme", "default", type=str))
+        self.language = preferred_language(self.settings)
+        set_language(self.language)
+        self.theme_name = self.settings.value("theme", "fh2mods", type=str)
+        if self.theme_name not in theme.THEMES:
+            self.theme_name = "fh2mods"
+        theme.apply(QApplication.instance(), self.theme_name)
         self.pool = QThreadPool.globalInstance()
         self.root: Path | None = None
         self.mods: list[InstalledMod] = []
@@ -444,7 +448,7 @@ class MainWindow(QMainWindow):
         self.language_select = QComboBox()
         for code, label in LANGUAGES.items():
             self.language_select.addItem(label, code)
-        self.language_select.setCurrentIndex(max(0, self.language_select.findData(self.settings.value("language", "en", type=str))))
+        self.language_select.setCurrentIndex(self.language_select.findData(self.language))
         general_layout.addWidget(self.language_select)
         general_layout.addWidget(QLabel(tr("English is always used when a translation is unavailable.")))
         notes = QLabel(
@@ -458,9 +462,9 @@ class MainWindow(QMainWindow):
         appearance_layout = QVBoxLayout(appearance)
         appearance_layout.addWidget(QLabel(tr("Theme")))
         self.theme_select = QComboBox()
-        self.theme_select.addItem(tr("Default"), "default")
+        self.theme_select.addItem(tr("Classic"), "default")
         self.theme_select.addItem("FH2Mods", "fh2mods")
-        self.theme_select.setCurrentIndex(max(0, self.theme_select.findData(self.settings.value("theme", "default", type=str))))
+        self.theme_select.setCurrentIndex(self.theme_select.findData(self.theme_name))
         appearance_layout.addWidget(self.theme_select)
         theme_note = QLabel(tr("FH2Mods uses the website's midnight surfaces, pink accents, rounded panels and outlined controls."))
         theme_note.setWordWrap(True)

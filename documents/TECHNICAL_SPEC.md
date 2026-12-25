@@ -35,12 +35,13 @@ Provide a portable Windows desktop companion for FH2 Mod Platform installations.
 - Mark shop entries matching installed FH2 mods with a green checkmark/title, including disabled mods. Reuse catalog identity matching and refresh markers on installation, removal, catalog refresh, and game changes.
 - Split Settings into left-side General, Appearance, Integrations, and Updates topics. Persist stable language/theme identifiers in Windows-user QSettings; report save failures and require restart to apply changes.
 - Bundle English-fallback interface localization for English, Polish, French, German, Spanish, and Chinese, including standard confirmation buttons and How to? instructions. Validate translated format placeholders. Leave mod metadata, logs, and upstream diagnostics unchanged.
-- Retain the original Default theme and offer a bundled FH2Mods theme using the website's midnight/pink palette, rounded surfaces, and outlined controls. Apply saved colors before constructing widgets so dynamic links and status indicators use the same palette.
+- Use the supported system language when no language preference exists, falling back to English for other locales. Once saved, a language preference always overrides the system locale, including an explicit English selection.
+- Default new installations to FH2Mods, using the website's midnight/pink palette, rounded surfaces, and outlined controls. Rename the original theme to Classic while retaining its existing `default` settings identifier so saved choices survive upgrades. Apply saved colors before constructing widgets so dynamic links and status indicators use the same palette.
 
 ## Runtime and packaging
 
-- Python 3.12+ and PySide6, matching Car Pack Studio's Qt-for-Python stack.
-- Windows x64 desktop UI; PyInstaller one-folder portable distribution, with no service, installer, or elevation requirement.
+- Source development requires Python 3.12+ and dependencies from `documents/requirements.txt`, matching Car Pack Studio's Qt-for-Python stack. The portable EXE bundles Python, Qt, and supporting runtimes; end users do not install Python, PySide6, .NET, or GitHub CLI.
+- Windows 10/11 x64 desktop UI; PyInstaller one-folder portable distribution, with no service, installer, or elevation requirement. Extract the complete folder, including `_internal`. Online features require outbound HTTPS; managing a game requires a working Azimuth installation and write access to the managed files.
 - Persist application preferences and per-install version/manifest metadata in the user's local application data. Platform enable state remains in the selected Azimuth installation.
 - Reuse Car Pack Studio's dark Fusion/Segoe UI styling and palette; keep this project independent of Car Pack Studio source files.
 
@@ -52,7 +53,7 @@ Provide a portable Windows desktop companion for FH2 Mod Platform installations.
 - `anthem_mod_loader/registry.py`: HTTP catalog client and explicit schema/error handling for the FH2Mods registry.
 - `anthem_mod_loader/protocol.py`: strict mod-link parsing, portable/current-user Windows registration, and single-instance link forwarding.
 - `anthem_mod_loader/i18n.py` and bundled `assets/translations.json`: language selection, validated translations, English fallback, and Qt confirmation-button translation.
-- `anthem_mod_loader/theme.py`: shared Default/FH2Mods palettes, native Qt styling, and themed links.
+- `anthem_mod_loader/theme.py`: shared Classic/FH2Mods palettes, native Qt styling, and themed links.
 - `anthem_mod_loader/ui/`: main window, installed-mods view, shop, log viewer, and INI editor.
 
 ## Data and safety invariants

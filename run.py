@@ -11,7 +11,7 @@ from anthem_mod_loader import APP_NAME
 from anthem_mod_loader import theme
 from anthem_mod_loader.ui.main_window import MainWindow
 from anthem_mod_loader.protocol import LinkReceiver, parse_mod_link
-from anthem_mod_loader.i18n import set_language, tr
+from anthem_mod_loader.i18n import preferred_language, set_language, tr
 
 
 def main() -> int:
@@ -25,11 +25,11 @@ def main() -> int:
     app.setWindowIcon(QIcon(str(Path(__file__).resolve().parent / "anthem_mod_loader" / "assets" / "anthem.ico")))
     settings = QSettings("suderek22", "AnthemModLoader")
     try:
-        set_language(settings.value("language", "en", type=str))
+        set_language(preferred_language(settings))
     except (OSError, ValueError) as error:
         QMessageBox.critical(None, "Could not load application translations", str(error))
         return 1
-    theme.apply(app, settings.value("theme", "default", type=str))
+    theme.apply(app, settings.value("theme", "fh2mods", type=str))
     links = [argument for argument in sys.argv[1:] if argument.casefold().startswith("fh2mods:")]
     receiver = None
     queued_links: list[str] = []

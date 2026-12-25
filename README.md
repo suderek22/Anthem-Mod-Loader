@@ -1,85 +1,126 @@
 # Anthem Mod Loader
 
-A portable desktop companion for FH2 Mod Platform installations. It can list installed mods, manage the platform's native enable switches, edit adjacent mod INI files, inspect platform logs, check GitHub releases, and browse/install catalog ZIP packages when the FH2Mods registry is available.
+I built Anthem Mod Loader as a portable companion for Azimuth and the Forza mod platforms. It puts installed mods, updates, INI settings, logs, and the FH2Mods shop in one place, so you do not have to manage every DLL by hand.
 
-## Run from source
+This is a standalone Windows app, not a replacement for Azimuth or an in-game mod. It does not include Azimuth, game files, or downloaded mods.
 
-1. Install Python 3.12 or later.
-2. Run `python -m pip install -r requirements.txt`.
-3. Run `python run.py`.
-4. Select the Azimuth folder containing `azimuth.exe` and choose your game.
+## What it does
 
-The app uses PySide6 and follows Car Pack Studio's dark Qt look. Mod enable changes are written to `fh2-mods\platform-disabled.txt` and take effect the next time the game starts. INI edits update the existing file in place.
+- Lists installed mods, their versions, authors, and last-run initialization status.
+- Enables or disables mods using the platform's native switch list.
+- Edits mod INI files directly and uninstalls mods with their tracked resources.
+- Checks GitHub releases, updates individual mods, or updates all available mods together.
+- Browses the FH2Mods catalog with search, sorting, covers, and animated GIFs up to 25 MiB.
+- Marks already-installed shop mods with a green checkmark.
+- Shows dependency requirements and checks for missing, disabled, or outdated dependencies.
+- Reads platform logs and shows relevant warnings/errors for the selected mod.
+- Launches FH2 or FH3 directly, or opens the Azimuth launcher.
 
-At startup, the app refreshes the FH2 shop, checks installed-mod releases, and freshly checks its own GitHub release version. A newer app version triggers a popup offering to open its release page, once per detected version during that app session. Its version and update link are also displayed in the bottom-right corner. The shop shows mods only, cover photos, and recorded creation dates; use the sort selector or click the Mod/Created headers to sort.
+## Requirements for the portable EXE
 
-Shop covers support animated GIFs up to 25 MiB. Animation pauses outside the shop and stops when the selection changes; downloaded cover data uses a bounded in-memory cache. Both mod tables show Author after Version. Installed-mod authors use catalog data when matched, retain it locally, and otherwise fall back to the GitHub repository owner when available.
+- **Windows 10 or Windows 11, 64-bit (x64).** The current build is tested on Windows 11; it is not a Linux, macOS, or native ARM64 build.
+- The **complete extracted portable folder**, including `_internal`, not just the EXE.
+- Write access to your selected Azimuth/mod folders and your Windows user's application-data/settings locations.
+- Enough disk space for the extracted app, downloaded ZIPs, and installed mod resources.
+- An internet connection with outbound HTTPS for the shop, downloads, and update checks. Local mod/INI/log management can be used offline.
+- Your own working Azimuth installation and compatible game data to manage or launch a game.
 
-Already-installed FH2 mods have a green checkmark/title in the shop. This reflects the connected installation, including disabled mods, and refreshes after installation or removal.
+**You do not need to install Python, PySide6, .NET, GitHub CLI, or sign in to GitHub.** The portable build includes its Python, Qt, and supporting runtimes. Administrator rights are not required for normal use.
+
+If Windows reports a missing runtime DLL, first re-extract the complete release and check that `_internal` was not removed or quarantined. If a Microsoft runtime is still missing, install Microsoft's Visual C++ Redistributable for x64. Use releases you trust; the app is not currently code-signed.
+
+The mod manager's requirements are separate from Azimuth's and the game's hardware/runtime requirements.
+
+## Download and install
+
+1. Open [Releases](https://github.com/suderek22/Anthem-Mod-Loader/releases/latest).
+2. Download `AnthemModLoader-<version>-win64.zip`, not GitHub's source-code archive.
+3. Extract the ZIP to a writable folder. Keep the complete `Anthem Mod Loader` folder together.
+4. Run `Anthem Mod Loader.exe`.
+5. Choose your game, browse to the folder containing `azimuth.exe`, and click **Connect**.
+
+There is no installer, and you do not need to copy this app into `fh2-mods`. To update the manager, close it and extract the new release into your app location, keeping the complete new portable folder. Language, theme, and per-game paths are stored for your Windows user.
+
+## Games and loaders
+
+| Game | Installed-mod folder | Shop | Direct Play |
+| --- | --- | --- | --- |
+| Forza Horizon 2 | `fh2-mods` | Yes | Yes |
+| Forza Horizon 2 F&F | `fh2-mods` | No | Not yet; use Open Azimuth |
+| Forza Horizon 3 | `fh3-mods` | No | Yes |
+
+Each game keeps its own selected installation and cached mod state. **Play** starts Azimuth with `--game=fh2 --skip-launcher` or `--game=fh3 --skip-launcher`. **Open Azimuth** opens the launcher without those arguments.
+
+Use **Install loader** if the platform or Extra Options is missing. Root loaders are installed beside `azimuth.exe`, not inside the mod folder:
+
+- [FH2 Mod Platform](https://github.com/Trinculo54/fh2-mod-platform): `DWrite.dll`.
+- [Extra Options](https://github.com/RokkuDayo/ForzaHorizon2_ExtraOptions): `winmm.dll`.
+- [FH3 Mod Platform](https://github.com/Levilente/FH3_ModPlatform): `DINPUT8.dll` in current releases. Legacy DWrite installations are recognized when confirmed by the FH3 log.
+
+Root loaders cannot be disabled through the platform's per-mod switch list. Game covers and version information are read from your local Azimuth data; no game art is bundled.
+
+## Managing mods
+
+Select a mod on **Installed Mods** to enable/disable it, edit its INI, check for updates, or uninstall it. Enable/disable changes apply on the next game launch. INI edits save directly to the existing file.
+
+Updates preserve existing INIs, replace the selected DLL, and synchronize bundled resources, including nested folders such as HonkHonk sound banks. A successful update immediately refreshes the displayed version and shows **Latest**.
+
+Close the game before installing, updating, or uninstalling mods. When a new shop installation would overwrite existing package files, the app lists the conflicts: **Continue** replaces them; **Cancel** changes nothing. Updates overwrite package files without that warning, while preserving INIs. Uninstall removes the selected DLL, matching INI, and resources tracked by the manager, not unrelated files.
+
+Downloads and archive destinations are validated. The manager does not edit saves or distribute game data. Back up anything important before changing your installation.
+
+## Mods Shop and requirements
+
+The shop is for FH2 only and reads the official [FH2Mods](https://fh2mods.com/) catalog. Search or sort by name/creation date, select a mod, inspect its version, author, source, and requirements, then click **Download and install**.
+
+Requirement checks also appear for matched installed mods. Click a dependency to select its shop entry or open its FH2Mods page. Missing, disabled, outdated, and unknown versions are shown separately; an unknown version is not treated as compatible.
+
+Because the API can omit dependencies, the app verifies the selected mod's public Requirements page in the background. Results are reused until catalog refresh. Loading/failure messages are shown instead of incorrectly claiming that an unverified mod has no requirements.
 
 ## Language and appearance
 
-Settings has a left-side topic selector: **General**, **Appearance**, **Integrations**, and **Updates**. General offers English, Polish, French, German, Spanish, and Chinese. Interface text and confirmation buttons use bundled AI-generated translations; missing translations fall back to English. Mod names, descriptions, logs, and upstream diagnostic details are not machine-translated.
+Without a saved language preference, the app starts in your supported system language: English, Polish, French, German, Spanish, or Chinese. Other system languages fall back to English. Once you save a language, it always takes priority over the system language.
 
-Appearance offers **Default** (the original Car Pack Studio-inspired style) and **FH2Mods** (the website's midnight surfaces, pink accents, rounded panels, and outlined controls). The native Qt theme follows the website's palette and styling without downloading website assets.
+**FH2Mods** is the default theme. **Classic** is the original Car Pack Studio-inspired look; existing saved choices are preserved.
 
-Choose your language/theme, click **Save preferences**, then restart the app. Both preferences are saved for the current Windows user and restored at startup.
+Open **Settings**, select **General** for language or **Appearance** for theme, click **Save preferences**, and restart. Settings also has **Integrations** and **Updates** sections. Missing translations fall back to English; mod descriptions, names, logs, and upstream diagnostic details are kept as provided.
 
-Shop details show Author and Latest version beside Created, with clickable pink, underlined source links. Requirements at the bottom include minimum versions and checks against the connected installation: OK, missing, disabled, too old, or version unknown. These checks also appear in the selected installed mod's details when it is matched to a catalog entry. Click a requirement to select its shop entry (clearing the search filter), or open its FH2Mods page if it is not available in the shop. Azimuth requirements use the executable's file version; unsupported version constraints are reported as unverified, not satisfied.
+## Update checks and troubleshooting
 
-The public API can lag behind the website and omit dependencies (including EngineControl's). On selecting a shop entry or a matched installed mod, the app verifies its public FH2Mods Requirements tab in the background, using the visible requirement rows rather than compatibility notes or suggested mods. These results retain minimum versions and required/optional flags and are reused until the catalog is refreshed. Loading and lookup failures are shown explicitly: an unavailable lookup is never treated as proof that the mod has no requirements. Catalog refresh allows another attempt.
+Startup refreshes the shop, checks installed-mod updates, and checks for a new version of this app. A newer app release offers to open its download page. The current version is shown at bottom right.
 
-## Game selection and root loaders
+GitHub checks use public release pages, not the anonymous REST API release quota, and need no account or CLI. Successful mod checks are cached for one hour; manual checks and the application's own startup check fetch fresh metadata. GitHub can still throttle public requests: the app shows the retry time and respects it across restarts.
 
-Choose Forza Horizon 2, Forza Horizon 2 F&F, or Forza Horizon 3 on Installed Mods. Paths and cached versions are kept per game. FH2 and F&F use `fh2-mods`; FH3 uses `fh3-mods`. The shop installs only for FH2.
-
-Installed Mods has three panes: game selection/information, installed-mod list, and mod details/actions. The game pane reads the Azimuth executable's version resource and the cached game's AppxManifest version. Game covers are not bundled: they come from `data\titles\<title ID>\art\<discovered folder>\tile.png` beneath the selected Azimuth installation. FH2 uses title `1A96545B`, FH3 uses `4CE1DFAB`, and F&F is identified by its cached manifest display name. Missing local metadata is shown as Unknown rather than assuming an installed game or version.
-
-The manager also discovers root loaders beside `azimuth.exe`: Extra Options (`winmm.dll`), FH2 Mod Platform (`DWrite.dll`), and FH3 Mod Platform (`DINPUT8.dll` in current releases; legacy DWrite installs are recognized when confirmed by the FH3 log). Their downloads and updates go to the Azimuth root, not the mod DLL folder. Use **Install loader** to download a missing platform or Extra Options. Root loaders cannot be toggled through the platform's per-mod disabled list.
-
-The generated application icon is used by the portable executable, main window, and dialogs; a matching favicon is bundled with the app assets.
-
-Under game information, **Play** starts the selected installation's `azimuth.exe` with `--game=fh2 --skip-launcher` or `--game=fh3 --skip-launcher`. F&F direct Play is disabled pending future support. The grey **Open Azimuth** button opens the same executable without arguments. Launches use the selected installation as their working directory; no machine-specific paths are assumed.
-
-The **How to?** tab provides instructions for connecting games, managing mods, downloading packages, reading logs, and checking updates. Settings no longer offers a registry endpoint override; the shop always uses the official catalog.
+Use **Settings > Updates > Clear cached GitHub checks** for unwanted or invalid release metadata. This does not remove GitHub's retry delay. **Platform Log**, last-run status, and **How to?** provide more troubleshooting information. A missing log is not proof that a mod initialized successfully.
 
 ## FH2Mods website links
 
-In Settings, click **Register FH2Mods links** to register the `fh2mods` URL protocol for the current Windows user (no elevation). Keep the complete portable app folder and register again after moving it. Source registration points to the current Python executable and this checkout's `run.py`; portable registration points to the running EXE.
+In **Settings > Integrations**, click **Register FH2Mods links** to register the protocol for your Windows user. A link such as `fh2mods://fh2mods.com/mods/tire-smoke-color` opens the app, selects FH2, and asks you to confirm installation. Links are forwarded to the existing instance if it is already running.
 
-The future website button should link to `fh2mods://fh2mods.com/mods/<catalog-slug>`, for example `fh2mods://fh2mods.com/mods/tire-smoke-color`. No website changes are included here.
+Keep the complete portable folder and register again after moving it. Only official catalog slugs are accepted; links cannot supply arbitrary commands, paths, or download URLs. Website download-button integration is planned separately.
 
-Opening a link starts the app or forwards it to the already-running instance, selects FH2, loads the catalog if needed, and selects the matching mod. Connect an FH2 Azimuth folder if prompted, then confirm the existing download/install dialog. The URL cannot supply a download address, installation path, or executable command: only an official catalog slug is accepted. Normal package validation, INI preservation, and resource tracking apply. Missing mods, catalog failures, and concurrent requests are reported explicitly; downloads do not begin if confirmation is declined.
+## Run from source and build
 
-## Portable Windows build
+Source development needs Python 3.12 or later on Windows. From the repository root:
 
-Run `python build.py`. The folder `dist\<version>\Anthem Mod Loader` contains the standalone `Anthem Mod Loader.exe` and its bundled runtime. The build also creates a portable ZIP and SHA-256 checksum in `dist`. Copy the complete folder to another location to use the app.
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r documents\requirements.txt
+python run.py
+```
 
-## GitHub update checks
+Run tests and build the portable app:
 
-Updates use GitHub's public latest-release redirect and release asset pages, not the REST API's 60-request/hour anonymous quota. No GitHub CLI, account, token, or bundled credentials are needed.
+```powershell
+python -m unittest discover -s tests -v
+python build.py
+```
 
-Successful release checks are cached locally for one hour and shared across mods from the same repository. Startup and Update All reuse this cache; manual **Check updates** and **Check all updates** fetch fresh data. Settings includes **Clear cached GitHub checks**. GitHub can still temporarily limit public website requests; the app reports the retry time and respects it across restarts rather than repeatedly requesting blocked resources. Cache data is never presented as a fresh check after it expires.
+Build output is in `dist\<version>\Anthem Mod Loader`, with a ZIP and SHA-256 checksum in `dist`. Distribute the full portable folder, not just its EXE. Build output is not committed.
 
-The application's own startup version check bypasses the one-hour release cache so a newly published update can trigger its notification immediately. Server retry delays are still respected.
+## Contributing
 
-## Development workflow
+See [contribution.md](documents/contribution.md) for branch names, PR expectations, tests, and release workflow. **Every PR needs at least one approving review from a different person before merging.**
 
-Development commits are pushed to `release_v1-dev`, not `main`. Build portable distributions locally with `python build.py`. The maintainer manually creates pull requests, merges them, and publishes GitHub releases.
-
-## Mod management and safety
-
-- The selected Azimuth directory is the only install managed by the app.
-- Uninstall removes the selected mod DLL, its matching INI, and resources tracked from its installed packages.
-- Updates preserve existing INI files, replace the selected mod DLL, synchronize package resources, and immediately update the displayed version. Update All checks repository-backed mods and installs selected available releases together.
-- Shop installation checks the downloaded package before changing files. If any non-INI package files already exist, a warning lists them and offers **Continue** to replace them or **Cancel** to leave them untouched. This includes nested resources such as HonkHonk sound banks. **Update now** runs directly without another confirmation; updates overwrite package files without conflict warnings. Existing INIs remain preserved in both cases.
-- Shop packages can include any files beneath their `fh2-mods` directory, including nested resource folders; platform metadata and proxy DLLs are excluded. The manager tracks these files so updates remove stale package assets and uninstall cleans up those resources.
-- Archive paths are checked before installation. The app does not elevate, change game assets, alter saves, or distribute Azimuth or the game.
-
-The shop reads `https://fh2mods.com/api/mods/v1?kind=all`, follows the API's pagination, and reports catalog failures directly. Package download and installation are limited to HTTPS URLs from FH2Mods or supported GitHub release hosts.
-
-Installed DLL versions fall back to Windows file properties when platform metadata does not provide a version. Extra Options uses its `winmm.dll` file version rather than stale cached release tags. Its GitHub tag `Azimuth_v1.0.4` describes the supported launcher, not the mod: update checks extract the actual Extra Options version (for example `0.6.1`) from the release package name.
-
-## Tests
-
-Run `python -m unittest discover -s tests -v`.
+Technical details are in [TECHNICAL_SPEC.md](documents/TECHNICAL_SPEC.md); source/build dependencies are in [requirements.txt](documents/requirements.txt).

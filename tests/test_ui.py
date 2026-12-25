@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-from PySide6.QtCore import QSettings, QTimer, Qt
+from PySide6.QtCore import QLocale, QSettings, QTimer, Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
 from PySide6.QtGui import QImage
 from PySide6.QtGui import QMovie
@@ -35,6 +35,8 @@ class WindowTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         settings = QSettings(str(self.root / "settings.ini"), QSettings.IniFormat)
+        settings.setValue("language", "en")
+        settings.setValue("theme", "default")
         settings_patch = patch("anthem_mod_loader.ui.main_window.QSettings", return_value=settings)
         settings_constructor = settings_patch.start()
         settings_constructor.NoError = QSettings.NoError
@@ -109,6 +111,25 @@ class WindowTests(unittest.TestCase):
         theme.apply(self.app, "default")
         self.assertEqual(theme.BG, "#2B2D30")
         self.assertEqual(theme.ACCENT, "#ff007d")
+        self.assertEqual(self.window.theme_select.itemText(0), "Classic")
+
+    def test_initial_defaults_use_system_language_and_fh2mods(self):
+        self.window.settings.remove("language")
+        self.window.settings.remove("theme")
+        with patch("anthem_mod_loader.i18n.QLocale.system", return_value=QLocale("pl_PL")):
+            fresh = MainWindow(self.root, prompt_for_install=False, automatic_checks=False)
+        self.addCleanup(fresh.close)
+        self.assertEqual(fresh.tabs.tabText(0), "Zainstalowane mody")
+        self.assertEqual(fresh.language_select.currentData(), "pl")
+        self.assertEqual(fresh.theme_select.currentData(), "fh2mods")
+        self.assertEqual(theme.ACCENT, "#f40072")
+        with patch("anthem_mod_loader.ui.main_window.QMessageBox.information"):
+            fresh.save_preferences()
+        with patch("anthem_mod_loader.i18n.QLocale.system", return_value=QLocale("de_DE")):
+            restarted = MainWindow(self.root, prompt_for_install=False, automatic_checks=False)
+        self.addCleanup(restarted.close)
+        self.assertEqual(restarted.language_select.currentData(), "pl")
+        self.assertEqual(restarted.tabs.tabText(0), "Zainstalowane mody")
 
     def test_supported_languages_translate_ui_and_dialog_buttons(self):
         expected = {
