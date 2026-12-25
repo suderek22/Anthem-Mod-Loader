@@ -13,23 +13,22 @@ This is a standalone Windows app, not a replacement for Azimuth or an in-game mo
 - Browses the FH2Mods catalog with search, sorting, covers, and animated GIFs up to 25 MiB.
 - Marks already-installed shop mods with a green checkmark.
 - Shows dependency requirements and checks for missing, disabled, or outdated dependencies.
-- Reads platform logs and shows relevant warnings/errors for the selected mod.
+- Reads platform logs and shows relevant warnings/errors for the selected mod. The Platform Log tab can copy the entire selected log to the clipboard.
 - Launches FH2 or FH3 directly, or opens the Azimuth launcher.
 
 ## Requirements for the portable EXE
 
 - **Windows 10 or Windows 11, 64-bit (x64).** The current build is tested on Windows 11; it is not a Linux, macOS, or native ARM64 build.
-- A writable Windows temporary directory with enough free space to unpack the bundled runtime at startup.
 - Write access to your selected Azimuth/mod folders and your Windows user's application-data/settings locations.
-- Enough disk space for the extracted app, downloaded ZIPs, and installed mod resources.
+- Enough disk space for downloaded ZIPs and installed mod resources.
 - An internet connection with outbound HTTPS for the shop, downloads, and update checks. Local mod/INI/log management can be used offline.
 - Your own working Azimuth installation and compatible game data to manage or launch a game.
 
-**You do not need to install Python, PySide6, .NET, GitHub CLI, or sign in to GitHub.** The portable build includes its Python, Qt, and supporting runtimes. Administrator rights are not required for normal use.
+**You do not need to install Python, PySide6, .NET, GitHub CLI, or sign in to GitHub.** The app is built in Rust and uses Windows' native graphics and system APIs. Administrator rights are not required for normal use.
 
-From 0.4.0, the app is a **single self-contained EXE**: no `_internal` folder needs to be kept beside it. At startup, PyInstaller unpacks the embedded runtime/assets into a temporary folder and normally removes it on exit. This can make the first launch slower. Preferences and caches still use your Windows user's application-data/settings locations.
+From 0.5.0, the app is a native Rust **single EXE**: it does not unpack a runtime or require Python, Qt, .NET, or the Visual C++ redistributable. Preferences and caches use your Windows user's application-data folders.
 
-If startup fails, check free space and permissions in your Windows temporary directory and whether security software quarantined the downloaded EXE. Use releases you trust; the app is not currently code-signed.
+Use releases you trust; the app is not currently code-signed.
 
 The mod manager's requirements are separate from Azimuth's and the game's hardware/runtime requirements.
 
@@ -41,14 +40,14 @@ The mod manager's requirements are separate from Azimuth's and the game's hardwa
 4. Run `Anthem Mod Loader.exe`.
 5. Choose your game, browse to the folder containing `azimuth.exe`, and click **Connect**.
 
-There is no installer, and you do not need to copy this app into `fh2-mods`. The EXE can run by itself; README and LICENSE are included as documentation. To update the manager, close it and replace it with the new release. Language, theme, and per-game paths are stored for your Windows user. If upgrading from 0.3.x, extracting 0.4.0 into a new folder avoids keeping the old `_internal` folder, which 0.4.0 does not use.
+There is no installer, and you do not need to copy this app into `fh2-mods`. The EXE can run by itself; README and LICENSE are included as documentation. To update the manager, close it and replace it with the new release. On first launch, version 0.5.0 migrates existing language, theme, game, installation paths, and per-install mod metadata from the previous Windows-user settings.
 
 ## Games and loaders
 
 | Game | Installed-mod folder | Shop | Direct Play |
 | --- | --- | --- | --- |
 | Forza Horizon 2 | `fh2-mods` | Yes | Yes |
-| Forza Horizon 2 F&F | `fh2-mods` | No | Not yet; use Open Azimuth |
+| Forza Horizon 2 F&F | `fh2ff-mods` | No | Not yet; use Open Azimuth |
 | Forza Horizon 3 | `fh3-mods` | No | Yes |
 
 Each game keeps its own selected installation and cached mod state. **Play** starts Azimuth with `--game=fh2 --skip-launcher` or `--game=fh3 --skip-launcher`. **Open Azimuth** opens the launcher without those arguments.
@@ -64,6 +63,8 @@ Root loaders cannot be disabled through the platform's per-mod switch list. Game
 ## Managing mods
 
 Select a mod on **Installed Mods** to enable/disable it, edit its INI, check for updates, or uninstall it. Enable/disable changes apply on the next game launch. INI edits save directly to the existing file.
+
+Drag a local `.dll` or `.zip` onto the Installed Mods list to install it into the selected game's mod folder. Drop one file at a time. ZIPs must contain one installable mod DLL; bundled matching INIs and resources are handled like shop packages. Existing files are listed before replacement, and existing INIs are preserved. The original dropped file is never moved or deleted.
 
 Updates preserve existing INIs, replace the selected DLL, and synchronize bundled resources, including nested folders such as HonkHonk sound banks. A successful update immediately refreshes the displayed version and shows **Latest**.
 
@@ -81,11 +82,11 @@ Because the API can omit dependencies, the app verifies the selected mod's publi
 
 ## Language and appearance
 
-Without a saved language preference, the app starts in your supported system language: English, Polish, French, German, Spanish, or Chinese. Other system languages fall back to English. Once you save a language, it always takes priority over the system language.
+Without a saved language preference, the app starts in your supported system language: English, Polish, French, German, Spanish, Chinese, Portuguese, Russian, or Ukrainian. Other system languages fall back to English. Once you save a language, it always takes priority over the system language.
 
-**FH2Mods** is the default theme. **Classic** is the original Car Pack Studio-inspired look; existing saved choices are preserved.
+**FH2Mods** is the default theme. **Classic** is the original Car Pack Studio-inspired look, and **Rusty** uses dark neutral surfaces with red accents; existing saved choices are preserved.
 
-Open **Settings**, select **General** for language or **Appearance** for theme, click **Save preferences**, and restart. Settings also has **Integrations** and **Updates** sections. Missing translations fall back to English; mod descriptions, names, logs, and upstream diagnostic details are kept as provided.
+Open **Settings**, select **General** for language or **Appearance** for theme, and click **Save preferences** to keep your choices. Language and theme changes apply immediately. Settings also has **Integrations** and **Updates** sections. Missing translations fall back to English; mod descriptions, names, logs, and upstream diagnostic details are kept as provided.
 
 ## Update checks and troubleshooting
 
@@ -99,30 +100,27 @@ Use **Settings > Updates > Clear cached GitHub checks** for unwanted or invalid 
 
 In **Settings > Integrations**, click **Register FH2Mods links** to register the protocol for your Windows user. A link such as `fh2mods://fh2mods.com/mods/tire-smoke-color` opens the app, selects FH2, and asks you to confirm installation. Links are forwarded to the existing instance if it is already running.
 
-Register again after moving the EXE. Registration points to the persistent EXE, not its temporary unpacked runtime. Only official catalog slugs are accepted; links cannot supply arbitrary commands, paths, or download URLs. Website download-button integration is planned separately.
+Registration records the current EXE path; register again after moving it. Only official catalog slugs are accepted; links cannot supply arbitrary commands, paths, or download URLs. Website download-button integration is planned separately.
 
 ## Run from source and build
 
-Source development needs Python 3.12 or later on Windows. From the repository root:
+Source development requires stable Rust for `x86_64-pc-windows-msvc`, Visual Studio Build Tools with the C++ x64 workload, and the Windows SDK. From the repository root:
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r documents\requirements.txt
-python run.py
+cargo run
 ```
 
-Run tests and build the portable app:
+Run the Windows-target tests and produce the release EXE, release folder, ZIP, and SHA-256 file:
 
 ```powershell
-python -m unittest discover -s tests -v
-python build.py
+cargo test --target x86_64-pc-windows-msvc
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-Build output is in `dist\<version>\Anthem Mod Loader`, containing only the single-file EXE, README, and LICENSE. A ZIP with those three files and a local SHA-256 checksum are created in `dist`. Runtime/assets are embedded with PyInstaller's one-file mode. Build output is not committed.
+`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.5.0` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
 
 ## Contributing
 
 See [contribution.md](https://github.com/suderek22/Anthem-Mod-Loader/blob/main/documents/contribution.md) for branch names, PR expectations, tests, and release workflow. **External contributors' PRs need at least one approving review from a different person.** The sole maintainer can merge their own PRs after validation without a separate reviewer.
 
-Technical details are in [TECHNICAL_SPEC.md](https://github.com/suderek22/Anthem-Mod-Loader/blob/main/documents/TECHNICAL_SPEC.md); source/build dependencies are in [requirements.txt](https://github.com/suderek22/Anthem-Mod-Loader/blob/main/documents/requirements.txt). These developer documents remain in the repository and are not shipped in the release ZIP.
+Technical details are in [TECHNICAL_SPEC.md](https://github.com/suderek22/Anthem-Mod-Loader/blob/main/documents/TECHNICAL_SPEC.md). These developer documents remain in the repository and are not shipped in the release ZIP.

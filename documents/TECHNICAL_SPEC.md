@@ -21,7 +21,7 @@ Provide a portable Windows desktop companion for FH2 Mod Platform installations.
 - A newer application release triggers a session-scoped popup offering to open its release page. The app's own startup check fetches fresh release metadata, while still respecting any server retry delay.
 - Obtain GitHub release tags and ZIP links through public latest-release redirects and asset pages without REST API authentication or a GitHub CLI dependency. Cache successful checks per repository for one hour, allow fresh manual checks, and persist server-specified retry delays without serving expired metadata as current.
 - Display catalog covers above the title, creation dates, and newest/oldest/name sorting; exclude launcher entries and omit the category/type columns.
-- Play GIF covers up to 25 MiB using a retained read-only buffer and QMovie; stop old playback on selection changes, pause outside the shop, and bound the downloaded-cover cache.
+- Play GIF covers up to 25 MiB with bounded decoding and an LRU decoded-image cache capped at 64 MiB; pause animation outside the shop.
 - Display Author immediately after Version in both mod tables. Prefer public catalog author data for matched installed mods, cache it per installation, and use repository-owner metadata only as a fallback.
 - Split Installed Mods into game information, mod list, and details/actions. Read local game art and AppxManifest versions from discovered art folders under the selected Azimuth's data/titles; read Azimuth's version resource. Never bundle game cover images or hardcode machine-specific paths/hash names/version strings.
 - Add Play below game information: start the selected Azimuth executable with `--game=fh2 --skip-launcher` or `--game=fh3 --skip-launcher`, using its directory as the working directory. F&F Play remains disabled. A grey Open Azimuth button starts the launcher without arguments.
@@ -33,30 +33,29 @@ Provide a portable Windows desktop companion for FH2 Mod Platform installations.
 - Use DLL file properties when platform versions are unavailable. Extra Options' actual mod version comes from its versioned release ZIP name, not its Azimuth compatibility tag; its installed winmm version supersedes stale cached tag values.
 - Verify selected shop/matched installed-mod requirements against the public website Requirements tab, since API snapshots can omit or lag behind website dependencies. Parse only visible requirement rows, preserve required/optional status and versions, reuse checks until catalog refresh, and discard obsolete callbacks. Bound HTTPS page downloads, validate slug/redirects, and report loading/failure instead of claiming an unverified empty list.
 - Mark shop entries matching installed FH2 mods with a green checkmark/title, including disabled mods. Reuse catalog identity matching and refresh markers on installation, removal, catalog refresh, and game changes.
-- Split Settings into left-side General, Appearance, Integrations, and Updates topics. Persist stable language/theme identifiers in Windows-user QSettings; report save failures and require restart to apply changes.
-- Bundle English-fallback interface localization for English, Polish, French, German, Spanish, and Chinese, including standard confirmation buttons and How to? instructions. Validate translated format placeholders. Leave mod metadata, logs, and upstream diagnostics unchanged.
+- Split Settings into left-side General, Appearance, Integrations, and Updates topics. Persist stable language/theme identifiers as JSON under the Windows user's application-data directory; migrate existing language, theme, game, installation paths, and per-install mod state from Windows QSettings on first run. Apply changes immediately and report save failures.
+- Bundle English-fallback interface localization for English, Polish, French, German, Spanish, Chinese, Portuguese, Russian, and Ukrainian, including standard confirmation buttons and How to? instructions. Validate translated format placeholders. Leave mod metadata, logs, and upstream diagnostics unchanged.
 - Use the supported system language when no language preference exists, falling back to English for other locales. Once saved, a language preference always overrides the system locale, including an explicit English selection.
-- Default new installations to FH2Mods, using the website's midnight/pink palette, rounded surfaces, and outlined controls. Rename the original theme to Classic while retaining its existing `default` settings identifier so saved choices survive upgrades. Apply saved colors before constructing widgets so dynamic links and status indicators use the same palette.
+- Default new installations to FH2Mods, using the website's midnight/pink palette, rounded surfaces, and outlined controls. Offer Classic and Rusty themes, retaining Classic's existing `default` settings identifier so saved choices survive upgrades. Apply saved colors before constructing widgets so dynamic links and status indicators use the same palette.
 
 ## Runtime and packaging
 
-- Source development requires Python 3.12+ and dependencies from `documents/requirements.txt`, matching Car Pack Studio's Qt-for-Python stack. The portable EXE bundles Python, Qt, and supporting runtimes; end users do not install Python, PySide6, .NET, or GitHub CLI.
-- Windows 10/11 x64 desktop UI; from 0.4.0 use PyInstaller one-file mode, with no service, installer, or elevation requirement. Embed Python, Qt, and assets in the EXE; unpack them to a writable Windows temporary directory at startup and normally clean them up on exit. No adjacent `_internal` folder is required. Online features require outbound HTTPS; managing a game requires a working Azimuth installation and write access to the managed files.
-- Ship exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE` in the release ZIP. Keep specifications, dependency manifests, and contribution guidance in the repository, with online links from the shipped README. The build must reject unexpected release-folder entries rather than accidentally shipping old runtime folders.
-- Keep persistent preferences, caches, and protocol registration separate from temporary extraction. Frozen protocol registration uses `sys.executable` so it targets the original EXE after the extracted runtime is removed.
-- Persist application preferences and per-install version/manifest metadata in the user's local application data. Platform enable state remains in the selected Azimuth installation.
-- Reuse Car Pack Studio's dark Fusion/Segoe UI styling and palette; keep this project independent of Car Pack Studio source files.
+- Source development requires stable Rust for `x86_64-pc-windows-msvc`, Visual Studio Build Tools with the C++ x64 workload, and the Windows SDK. `Cargo.toml` and `Cargo.lock` define the native application dependencies.
+- Windows 10/11 x64 desktop UI; build a native Rust executable with statically linked MSVC runtime, no service, installer, elevation, Python, Qt, or .NET runtime requirement. No adjacent runtime folder is required. Online features need outbound HTTPS; managing a game needs a working Azimuth installation and write access to managed files.
+- Embed file/product version `0.5.0`, author/company `suderek22`, application description, and icon in the Windows executable version resource.
+- The Windows `build.ps1` runs target tests, builds the release executable, executes `--smoke-test`, validates executable properties, and produces a release folder and ZIP containing exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`, plus a SHA-256 file. Reject unexpected release-folder entries.
+- Keep persistent preferences, caches, and protocol registration in user-specific Windows locations. Forward protocol links to the installed executable.
+- Preserve existing FH2Mods colors, rounded surfaces, and interaction patterns in the native egui UI; keep this project independent of Car Pack Studio source files.
 
 ## Components
 
-- `anthem_mod_loader/platform.py`: installation validation, metadata parsing, disabled-list updates, safe mod discovery, INI access, and uninstall.
-- `anthem_mod_loader/logs.py`: session-log selection, per-mod outcome/error extraction, and useful excerpts.
-- `anthem_mod_loader/github.py`: release lookup, semantic version comparison, safe archive validation, and update installation.
-- `anthem_mod_loader/registry.py`: HTTP catalog client and explicit schema/error handling for the FH2Mods registry.
-- `anthem_mod_loader/protocol.py`: strict mod-link parsing, portable/current-user Windows registration, and single-instance link forwarding.
-- `anthem_mod_loader/i18n.py` and bundled `assets/translations.json`: language selection, validated translations, English fallback, and Qt confirmation-button translation.
-- `anthem_mod_loader/theme.py`: shared Classic/FH2Mods palettes, native Qt styling, and themed links.
-- `anthem_mod_loader/ui/`: main window, installed-mods view, shop, log viewer, and INI editor.
+- `src/core.rs`: installation validation, metadata parsing, disabled-list updates, safe archive management, INI access, and uninstall.
+- `src/logs.rs`: session-log selection, per-mod outcome/error extraction, and useful excerpts.
+- `src/github.rs`: release lookup, semantic version comparison, safe archive validation, and update installation.
+- `src/registry.rs`: HTTP catalog client, cover downloads, and website requirement parsing.
+- `src/protocol.rs`: strict mod-link parsing, current-user Windows registration, and single-instance named-pipe forwarding.
+- `src/settings.rs` and `assets/translations.json`: settings persistence/migration, language selection, validated translations, and English fallback.
+- `src/ui.rs` and `src/ui/`: native egui app shell, installed-mods view, shop, settings, log viewer, and INI editor.
 
 ## Data and safety invariants
 

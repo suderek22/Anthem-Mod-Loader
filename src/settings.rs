@@ -1,0 +1,455 @@
+use crate::core::{Game, atomic_write};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const LANGUAGES: [(&str, &str); 9] = [
+    ("en", "English"),
+    ("pl", "Polski"),
+    ("fr", "Français"),
+    ("de", "Deutsch"),
+    ("es", "Español"),
+    ("zh", "中文"),
+    ("pt", "Português"),
+    ("ru", "Русский"),
+    ("uk", "Українська"),
+];
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ModOverride {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub repository: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub slug: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub language: Option<String>,
+    pub theme: String,
+    pub game: Game,
+    pub azimuth_paths: HashMap<String, String>,
+    pub legacy_azimuth_dir: String,
+    pub mod_overrides: HashMap<String, ModOverride>,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            language: None,
+            theme: "fh2mods".into(),
+            game: Game::Fh2,
+            azimuth_paths: HashMap::new(),
+            legacy_azimuth_dir: String::new(),
+            mod_overrides: HashMap::new(),
+        }
+    }
+}
+
+impl Preferences {
+    pub fn path() -> Result<PathBuf> {
+        let root =
+            dirs::config_dir().context("Could not locate the user's application-data folder")?;
+        Ok(root.join("AnthemModLoader").join("settings.json"))
+    }
+
+    pub fn load() -> Result<Self> {
+        let path = Self::path()?;
+        if path.is_file() {
+            return serde_json::from_slice(&fs::read(&path)?).with_context(|| {
+                format!("Could not read application preferences {}", path.display())
+            });
+        }
+        #[cfg(windows)]
+        if let Some(preferences) = load_legacy_preferences()? {
+            preferences.save()?;
+            return Ok(preferences);
+        }
+        Ok(Self::default())
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = Self::path()?;
+        atomic_write(&path, &serde_json::to_vec_pretty(self)?)
+    }
+
+    pub fn installation(&self, game: Game) -> String {
+        self.azimuth_paths
+            .get(game.name())
+            .cloned()
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| self.legacy_azimuth_dir.clone())
+    }
+
+    pub fn set_installation(&mut self, game: Game, path: String) {
+        self.azimuth_paths
+            .insert(game.name().to_owned(), path.clone());
+        self.legacy_azimuth_dir = path;
+    }
+
+    pub fn record_updated_versions(
+        &mut self,
+        root: &Path,
+        game: Game,
+        updates: &[(String, String)],
+    ) {
+        for (dll, version) in updates {
+            self.mod_overrides
+                .entry(mod_override_key(root, game, dll))
+                .or_default()
+                .version
+                .clone_from(version);
+        }
+    }
+
+    pub fn preferred_language(&self) -> String {
+        if let Some(language) = &self.language
+            && LANGUAGES.iter().any(|(code, _)| code == language)
+        {
+            return language.clone();
+        }
+        system_language()
+    }
+}
+
+pub fn install_state_key(root: &Path, game: Game) -> String {
+    let mut input = root.to_string_lossy().replace('/', "\\").to_lowercase();
+    if game != Game::Fh2 {
+        input.push('|');
+        input.push_str(game.name());
+    }
+    let digest = format!("{:x}", Sha256::digest(input.as_bytes()));
+    digest[..24].to_owned()
+}
+
+pub fn mod_override_key(root: &Path, game: Game, dll_name: &str) -> String {
+    format!(
+        "{}|{}",
+        install_state_key(root, game),
+        dll_name.to_lowercase()
+    )
+}
+
+#[cfg(windows)]
+fn load_legacy_preferences() -> Result<Option<Preferences>> {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+
+    let current_user = RegKey::predef(HKEY_CURRENT_USER);
+    let settings = match open_optional(&current_user, "Software\\suderek22\\AnthemModLoader")? {
+        Some(settings) => settings,
+        None => return Ok(None),
+    };
+    let mut preferences = Preferences::default();
+    preferences.language = get_optional(&settings, "language")?;
+    if let Some(theme) = get_optional(&settings, "theme")? {
+        preferences.theme = theme;
+    }
+    if let Some(game) = get_optional(&settings, "game")? {
+        preferences.game = Game::ALL
+            .into_iter()
+            .find(|candidate| candidate.name() == game)
+            .unwrap_or_default();
+    }
+    if let Some(path) = get_optional(&settings, "azimuth_dir")? {
+        preferences.legacy_azimuth_dir = path;
+    }
+    if let Some(paths) = open_optional(&settings, "azimuth_dir")? {
+        for game in Game::ALL {
+            if let Some(path) = get_optional(&paths, game.name())? {
+                preferences
+                    .azimuth_paths
+                    .insert(game.name().to_owned(), path);
+            }
+        }
+    }
+    if let Some(states) = open_optional(&settings, "install_state")? {
+        for game in Game::ALL {
+            let path = preferences.installation(game);
+            if path.is_empty() {
+                continue;
+            }
+            let root = Path::new(&path)
+                .canonicalize()
+                .unwrap_or_else(|_| PathBuf::from(&path));
+            let key = install_state_key(&root, game);
+            let Some(json) = get_optional(&states, &key)? else {
+                continue;
+            };
+            let state: LegacyInstallState = serde_json::from_str(&json)
+                .with_context(|| format!("Could not migrate saved mod data for {}", game.name()))?;
+            for (dll, fields) in state.mods {
+                let saved = preferences
+                    .mod_overrides
+                    .entry(mod_override_key(&root, game, &dll))
+                    .or_default();
+                saved.name = legacy_field(&fields, "name");
+                saved.description = legacy_field(&fields, "description");
+                saved.repository = legacy_field(&fields, "repository");
+                saved.version = legacy_field(&fields, "version");
+                saved.author = legacy_field(&fields, "author");
+                saved.slug = legacy_field(&fields, "slug");
+            }
+            for (dll, version) in state.versions {
+                preferences
+                    .mod_overrides
+                    .entry(mod_override_key(&root, game, &dll))
+                    .or_default()
+                    .version = version;
+            }
+        }
+    }
+    Ok(Some(preferences))
+}
+
+#[cfg(windows)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct LegacyInstallState {
+    versions: HashMap<String, String>,
+    mods: HashMap<String, HashMap<String, String>>,
+}
+
+#[cfg(windows)]
+fn legacy_field(fields: &HashMap<String, String>, name: &str) -> String {
+    fields.get(name).cloned().unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn open_optional(parent: &winreg::RegKey, name: &str) -> Result<Option<winreg::RegKey>> {
+    match parent.open_subkey(name) {
+        Ok(key) => Ok(Some(key)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(windows)]
+fn get_optional(parent: &winreg::RegKey, name: &str) -> Result<Option<String>> {
+    match parent.get_value(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn system_language() -> String {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        let language = unsafe { GetUserDefaultUILanguage() } & 0x03ff;
+        let code = match language {
+            0x15 => "pl",
+            0x0c => "fr",
+            0x07 => "de",
+            0x0a => "es",
+            0x04 => "zh",
+            0x16 => "pt",
+            0x19 => "ru",
+            0x22 => "uk",
+            _ => "en",
+        };
+        return code.to_owned();
+    }
+    #[cfg(not(windows))]
+    {
+        let locale = std::env::var("LANG").unwrap_or_default().to_lowercase();
+        let language = locale.split(['-', '_', '.']).next().unwrap_or_default();
+        if LANGUAGES.iter().any(|(code, _)| *code == language) {
+            language.to_owned()
+        } else {
+            "en".into()
+        }
+    }
+}
+
+pub struct Translator {
+    language: String,
+    catalog: HashMap<String, Vec<String>>,
+}
+
+impl Translator {
+    pub fn new(language: &str) -> Result<Self> {
+        let language = if LANGUAGES.iter().any(|(code, _)| *code == language) {
+            language.to_owned()
+        } else {
+            "en".into()
+        };
+        let catalog: HashMap<String, Vec<String>> =
+            serde_json::from_slice(include_bytes!("../assets/translations.json"))
+                .context("Could not load application translations")?;
+        for (source, translations) in &catalog {
+            ensure!(
+                translations.len() == 5,
+                "Invalid application translation entry: {source}"
+            );
+            let source_fields = placeholders(source);
+            for translated in translations.iter().filter(|value| !value.is_empty()) {
+                ensure!(
+                    placeholders(translated) == source_fields,
+                    "Translation placeholders differ for: {source}"
+                );
+            }
+        }
+        let extra: HashMap<String, Vec<String>> =
+            serde_json::from_slice(include_bytes!("../assets/translations_extra.json"))
+                .context("Could not load additional application translations")?;
+        let mut catalog = catalog;
+        for values in catalog.values_mut() {
+            values.resize(8, String::new());
+        }
+        for (source, translations) in extra {
+            ensure!(
+                translations.len() == 8,
+                "Invalid additional translation entry: {source}"
+            );
+            for value in translations.iter().filter(|value| !value.is_empty()) {
+                ensure!(
+                    placeholders(value) == placeholders(&source),
+                    "Translation placeholders differ for: {source}"
+                );
+            }
+            let values = catalog
+                .entry(source)
+                .or_insert_with(|| vec![String::new(); 8]);
+            for (target, translation) in values.iter_mut().zip(translations) {
+                if !translation.is_empty() {
+                    *target = translation;
+                }
+            }
+        }
+        Ok(Self { language, catalog })
+    }
+
+    pub fn language(&self) -> &str {
+        &self.language
+    }
+
+    pub fn translate(&self, source: &str) -> String {
+        if self.language == "en" {
+            return source.to_owned();
+        }
+        let Some(values) = self.catalog.get(source) else {
+            return source.to_owned();
+        };
+        let position = LANGUAGES
+            .iter()
+            .position(|(code, _)| *code == self.language)
+            .unwrap_or(0);
+        values
+            .get(position.saturating_sub(1))
+            .filter(|value| !value.is_empty())
+            .cloned()
+            .unwrap_or_else(|| source.to_owned())
+    }
+
+    pub fn format(&self, source: &str, values: &[&str]) -> String {
+        let mut translated = self.translate(source);
+        for (index, value) in values.iter().enumerate() {
+            translated = translated.replace(&format!("{{p{index}}}"), value);
+        }
+        translated
+    }
+}
+
+fn placeholders(source: &str) -> std::collections::BTreeSet<String> {
+    let mut result = std::collections::BTreeSet::new();
+    let mut rest = source;
+    while let Some(start) = rest.find('{') {
+        let after_start = &rest[start + 1..];
+        let Some(end) = after_start.find('}') else {
+            break;
+        };
+        result.insert(after_start[..end].to_owned());
+        rest = &rest[start + end + 2..];
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_language_overrides_system_and_english_is_supported() {
+        let mut settings = Preferences::default();
+        settings.language = Some("en".into());
+        assert_eq!(settings.preferred_language(), "en");
+        settings.language = Some("pl".into());
+        assert_eq!(settings.preferred_language(), "pl");
+        settings.language = Some("unknown".into());
+        assert!(
+            LANGUAGES
+                .iter()
+                .any(|(code, _)| *code == settings.preferred_language())
+        );
+    }
+
+    #[test]
+    fn translation_placeholders_are_preserved() {
+        let translator = Translator::new("en").unwrap();
+        assert_eq!(
+            translator.format("Edit {p0}", &["sample.ini"]),
+            "Edit sample.ini"
+        );
+        assert_eq!(Game::Fh3.name(), "Forza Horizon 3");
+    }
+
+    #[test]
+    fn new_languages_translate_labels_and_help() {
+        for language in ["pt", "ru", "uk"] {
+            let translator = Translator::new(language).unwrap();
+            assert_ne!(translator.translate("Installed Mods"), "Installed Mods");
+            assert_ne!(
+                translator.translate("1. Connect your game"),
+                "1. Connect your game"
+            );
+            assert!(!translator.format("New {p0}", &["0.2.0"]).contains("{p0}"));
+        }
+    }
+
+    #[test]
+    fn successful_update_creates_saved_version_for_untracked_mod() {
+        let mut settings = Preferences::default();
+        let root = Path::new(r"C:\Games\Azimuth");
+        settings.record_updated_versions(
+            root,
+            Game::Fh2,
+            &[("TheLapBoard.dll".into(), "0.2.0".into())],
+        );
+        let saved = &settings.mod_overrides[&mod_override_key(root, Game::Fh2, "thelapboard.dll")];
+        assert_eq!(saved.version, "0.2.0");
+    }
+
+    #[test]
+    fn install_state_keys_match_windows_path_case_insensitively_and_isolate_games() {
+        let root = Path::new(r"C:\Games\Azimuth");
+        assert_eq!(
+            install_state_key(root, Game::Fh2),
+            install_state_key(Path::new(r"c:\games\azimuth"), Game::Fh2)
+        );
+        assert_ne!(
+            install_state_key(root, Game::Fh2),
+            install_state_key(root, Game::Fh3)
+        );
+        assert_ne!(
+            install_state_key(root, Game::Fh2),
+            install_state_key(root, Game::Fh2FastFurious)
+        );
+    }
+}

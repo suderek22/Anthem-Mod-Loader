@@ -1,0 +1,2893 @@
+mod installed;
+mod settings;
+mod shop;
+
+use crate::core::{self, Game, GameInfo, InstallResult, InstalledMod, loader_definitions};
+use crate::github::{self, ReleaseUpdate};
+use crate::logs;
+use crate::protocol::LinkReceiver;
+use crate::registry::{self, CatalogMod, ModRequirement};
+use crate::settings::{ModOverride, Preferences, Translator, install_state_key, mod_override_key};
+use crate::{APP_NAME, APP_VERSION};
+use anyhow::{Context, Result};
+use eframe::egui;
+use egui::{Color32, RichText, TextureHandle};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+use tempfile::NamedTempFile;
+
+const MAX_COVER_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_COVER_FRAMES: usize = 2000;
+const MAX_COVER_DIMENSION: u32 = 4096;
+const ANIMATED_COVER_DIMENSION: u32 = 1024;
+
+struct DecodedCover {
+    first: egui::ColorImage,
+    animation: Option<(Duration, Receiver<AnimationFrame>)>,
+    decoded_bytes: usize,
+}
+
+struct AnimationFrame {
+    image: egui::ColorImage,
+    delay: Duration,
+}
+
+struct AnimatedCover {
+    frames: Receiver<AnimationFrame>,
+    texture: TextureHandle,
+    next_frame: Instant,
+}
+
+mod colors {
+    use eframe::egui::Color32;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Palette {
+        pub bg: Color32,
+        pub panel: Color32,
+        pub editor: Color32,
+        pub border: Color32,
+        pub fg: Color32,
+        pub dim: Color32,
+        pub accent: Color32,
+        pub select: Color32,
+        pub green: Color32,
+        pub red: Color32,
+        pub orange: Color32,
+    }
+
+    impl Palette {
+        pub fn for_theme(name: &str) -> Self {
+            if name == "rusty" {
+                Self {
+                    bg: Color32::from_rgb(24, 24, 24),
+                    panel: Color32::from_rgb(34, 34, 34),
+                    editor: Color32::from_rgb(28, 28, 28),
+                    border: Color32::from_rgb(55, 55, 55),
+                    fg: Color32::from_rgb(226, 226, 226),
+                    dim: Color32::from_rgb(150, 150, 150),
+                    accent: Color32::from_rgb(239, 88, 88),
+                    select: Color32::from_rgb(65, 52, 52),
+                    green: Color32::from_rgb(95, 173, 101),
+                    red: Color32::from_rgb(247, 84, 100),
+                    orange: Color32::from_rgb(224, 160, 48),
+                }
+            } else if name == "default" {
+                Self {
+                    bg: Color32::from_rgb(43, 45, 48),
+                    panel: Color32::from_rgb(49, 51, 56),
+                    editor: Color32::from_rgb(30, 31, 34),
+                    border: Color32::from_rgb(57, 59, 64),
+                    fg: Color32::from_rgb(223, 225, 229),
+                    dim: Color32::from_rgb(134, 138, 145),
+                    accent: Color32::from_rgb(255, 0, 125),
+                    select: Color32::from_rgb(46, 67, 110),
+                    green: Color32::from_rgb(95, 173, 101),
+                    red: Color32::from_rgb(247, 84, 100),
+                    orange: Color32::from_rgb(224, 160, 48),
+                }
+            } else {
+                Self {
+                    bg: Color32::from_rgb(11, 15, 22),
+                    panel: Color32::from_rgb(16, 23, 33),
+                    editor: Color32::from_rgb(18, 26, 38),
+                    border: Color32::from_rgb(48, 57, 74),
+                    fg: Color32::from_rgb(245, 247, 250),
+                    dim: Color32::from_rgb(148, 160, 178),
+                    accent: Color32::from_rgb(244, 0, 114),
+                    select: Color32::from_rgb(43, 30, 43),
+                    green: Color32::from_rgb(162, 235, 187),
+                    red: Color32::from_rgb(255, 133, 133),
+                    orange: Color32::from_rgb(233, 160, 196),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Installed,
+    Shop,
+    Logs,
+    Settings,
+    Help,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ShopSort {
+    #[default]
+    Newest,
+    Oldest,
+    NameAsc,
+    NameDesc,
+}
+
+#[derive(Clone)]
+enum Dialog {
+    ChooseLoader,
+    ConfirmShop(CatalogMod),
+    ConfirmLink(CatalogMod),
+    Overwrite(PendingInstall),
+    LocalOverwrite(PendingLocalInstall),
+    Uninstall(InstalledMod),
+    UpdateAll(Vec<(InstalledMod, ReleaseUpdate)>),
+    AppUpdate(String),
+}
+
+#[derive(Clone)]
+struct PendingInstall {
+    archive: PathBuf,
+    mod_info: CatalogMod,
+    target_dir: PathBuf,
+    required_dll: Option<String>,
+    root_loader: bool,
+    manifest_dir: PathBuf,
+    mod_folder: String,
+    conflicts: Vec<String>,
+}
+
+#[derive(Clone)]
+enum LocalPackageKind {
+    Dll(String),
+    Zip,
+}
+
+#[derive(Clone)]
+struct PendingLocalInstall {
+    source: Arc<NamedTempFile>,
+    name: String,
+    kind: LocalPackageKind,
+    root: PathBuf,
+    game: Game,
+    target_dir: PathBuf,
+    manifest_dir: PathBuf,
+    conflicts: Vec<String>,
+}
+
+enum UiEvent {
+    Catalog(Result<Vec<CatalogMod>, String>),
+    Cover {
+        url: String,
+        data: Result<DecodedCover, String>,
+    },
+    Requirements {
+        slug: String,
+        revision: usize,
+        result: Result<Vec<ModRequirement>, String>,
+    },
+    UpdateCheck {
+        dll_name: String,
+        result: Result<Option<ReleaseUpdate>, String>,
+    },
+    UpdateAll {
+        available: Vec<(InstalledMod, ReleaseUpdate)>,
+        latest: Vec<String>,
+        failures: Vec<String>,
+        ask_before_install: bool,
+    },
+    AppUpdate(Result<Option<ReleaseUpdate>, String>),
+    PackagePrepared(Result<PendingInstall, String>),
+    PackageInstalled {
+        mod_info: CatalogMod,
+        result: Result<InstallResult, String>,
+    },
+    LocalPrepared(Result<PendingLocalInstall, String>),
+    LocalInstalled {
+        root: PathBuf,
+        game: Game,
+        name: String,
+        result: Result<InstallResult, String>,
+    },
+    ModsUpdated {
+        successes: Vec<(String, String)>,
+        failures: Vec<String>,
+    },
+}
+
+pub struct App {
+    prefs: Preferences,
+    translator: Translator,
+    root: Option<PathBuf>,
+    path_input: String,
+    game: Game,
+    tab: Tab,
+    status: String,
+    mods: Vec<InstalledMod>,
+    selected_dll: Option<String>,
+    updates: HashMap<String, ReleaseUpdate>,
+    latest_mods: HashSet<String>,
+    catalog: Vec<CatalogMod>,
+    selected_catalog: Option<String>,
+    catalog_loading: bool,
+    catalog_revision: usize,
+    shop_query: String,
+    shop_sort: ShopSort,
+    requirements_pending: HashSet<String>,
+    requirements_checked: HashSet<String>,
+    requirements_errors: HashMap<String, String>,
+    cover_pending: HashSet<String>,
+    cover_errors: HashMap<String, String>,
+    cover_textures: HashMap<String, TextureHandle>,
+    cover_animations: HashMap<String, AnimatedCover>,
+    cover_cache_order: Vec<String>,
+    cover_cache_sizes: HashMap<String, usize>,
+    cover_cache_bytes: usize,
+    game_texture: Option<TextureHandle>,
+    game_info: GameInfo,
+    log_text: String,
+    log_path: Option<PathBuf>,
+    mod_health: HashMap<String, Result<logs::ModHealth, String>>,
+    settings_topic: usize,
+    language_choice: String,
+    theme_choice: String,
+    active_theme: String,
+    edit_ini: Option<(PathBuf, String)>,
+    dialog: Option<Dialog>,
+    pending_slug: Option<String>,
+    installing: bool,
+    loader_choice: usize,
+    tx: Sender<UiEvent>,
+    rx: Receiver<UiEvent>,
+    link_receiver: Option<LinkReceiver>,
+    last_context: Option<egui::Context>,
+}
+
+pub fn run() -> Result<()> {
+    if std::env::args().any(|argument| argument == "--smoke-test") {
+        let translator = Translator::new("en")?;
+        anyhow::ensure!(
+            translator.translate("Save") == "Save",
+            "Translation smoke test failed."
+        );
+        image::load_from_memory(include_bytes!("../assets/anthem.png"))
+            .context("Could not decode the application icon")?;
+        Preferences::load()?;
+        return Ok(());
+    }
+    let link = std::env::args()
+        .skip(1)
+        .find(|argument| argument.to_lowercase().starts_with("fh2mods://"));
+    let initial_slug = link
+        .as_deref()
+        .map(crate::protocol::parse_mod_link)
+        .transpose()?;
+    let link_receiver = LinkReceiver::start()?;
+    if link_receiver.is_none() {
+        if let Some(link) = link.as_deref() {
+            LinkReceiver::forward(link)?;
+        }
+        return Ok(());
+    }
+    let mut prefs = Preferences::load()?;
+    if initial_slug.is_some() {
+        prefs.game = Game::Fh2;
+    }
+    let translator = Translator::new(&prefs.preferred_language())?;
+    let icon = image::load_from_memory(include_bytes!("../assets/anthem.png"))?.to_rgba8();
+    let (width, height) = icon.dimensions();
+    let icon = egui::IconData {
+        rgba: icon.into_raw(),
+        width,
+        height,
+    };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([920.0, 620.0])
+            .with_drag_and_drop(true)
+            .with_icon(std::sync::Arc::new(icon)),
+        ..Default::default()
+    };
+    let app_name = format!("{APP_NAME} {APP_VERSION}");
+    eframe::run_native(
+        &app_name,
+        options,
+        Box::new(move |context| {
+            Ok(Box::new(App::new(
+                context,
+                prefs,
+                translator,
+                initial_slug,
+                link_receiver,
+            )))
+        }),
+    )
+    .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+impl App {
+    fn new(
+        context: &eframe::CreationContext<'_>,
+        prefs: Preferences,
+        translator: Translator,
+        initial_slug: Option<String>,
+        link_receiver: Option<LinkReceiver>,
+    ) -> Self {
+        let theme_choice = initialize_theme(&context.egui_ctx, &prefs.theme);
+        let font_error = configure_fonts(&context.egui_ctx).err();
+        let game = prefs.game;
+        let path_input = prefs.installation(game);
+        let root = if path_input.trim().is_empty() {
+            None
+        } else {
+            match core::validate_azimuth(&path_input) {
+                Ok(path) => Some(path),
+                Err(error) => {
+                    eprintln!("Saved Azimuth folder is unavailable: {error:#}");
+                    None
+                }
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        let language_choice = prefs.preferred_language();
+        let initial_status = match font_error {
+            Some(error) => format!("Could not load system language fonts: {error:#}"),
+            None => translator.translate("Choose your Azimuth installation to get started."),
+        };
+        let mut app = Self {
+            prefs,
+            translator,
+            root,
+            path_input,
+            game,
+            tab: Tab::Installed,
+            status: initial_status,
+            mods: Vec::new(),
+            selected_dll: None,
+            updates: HashMap::new(),
+            latest_mods: HashSet::new(),
+            catalog: Vec::new(),
+            selected_catalog: None,
+            catalog_loading: false,
+            catalog_revision: 0,
+            shop_query: String::new(),
+            shop_sort: ShopSort::Newest,
+            requirements_pending: HashSet::new(),
+            requirements_checked: HashSet::new(),
+            requirements_errors: HashMap::new(),
+            cover_pending: HashSet::new(),
+            cover_errors: HashMap::new(),
+            cover_textures: HashMap::new(),
+            cover_animations: HashMap::new(),
+            cover_cache_order: Vec::new(),
+            cover_cache_sizes: HashMap::new(),
+            cover_cache_bytes: 0,
+            game_texture: None,
+            game_info: GameInfo::default(),
+            log_text: String::new(),
+            log_path: None,
+            mod_health: HashMap::new(),
+            settings_topic: 0,
+            language_choice,
+            active_theme: theme_choice.clone(),
+            theme_choice,
+            edit_ini: None,
+            dialog: None,
+            pending_slug: initial_slug,
+            installing: false,
+            loader_choice: 0,
+            tx,
+            rx,
+            link_receiver,
+            last_context: Some(context.egui_ctx.clone()),
+        };
+        app.refresh_all();
+        app.refresh_catalog();
+        app.check_app_update();
+        if app.root.is_some() {
+            app.check_all_updates(false, false);
+        }
+        app
+    }
+
+    fn palette(&self) -> colors::Palette {
+        colors::Palette::for_theme(&self.active_theme)
+    }
+
+    fn t(&self, text: &str) -> String {
+        self.translator.translate(text)
+    }
+
+    fn sender(&self) -> Sender<UiEvent> {
+        self.tx.clone()
+    }
+
+    fn worker<F>(&mut self, task: F) -> bool
+    where
+        F: FnOnce(Sender<UiEvent>) + Send + 'static,
+    {
+        let sender = self.sender();
+        let context = self.ctx();
+        if let Err(error) = thread::Builder::new()
+            .name("anthem-background-task".into())
+            .spawn(move || {
+                task(sender);
+                context.request_repaint();
+            })
+        {
+            self.status = format!("Could not start background task: {error}");
+            false
+        } else {
+            true
+        }
+    }
+
+    fn refresh_all(&mut self) {
+        self.refresh_log();
+        self.refresh_mods();
+        self.refresh_game_info();
+    }
+
+    fn refresh_mods(&mut self) {
+        let Some(root) = self.root.as_ref() else {
+            self.mods.clear();
+            self.selected_dll = None;
+            self.mod_health.clear();
+            return;
+        };
+        match core::list_installed_mods(root, self.game) {
+            Ok(mut mods) => {
+                for item in &mut mods {
+                    let key = mod_override_key(root, self.game, &item.dll_name);
+                    if let Some(saved) = self.prefs.mod_overrides.get(&key) {
+                        if should_apply_saved_name(&item.name, &item.dll_name, &saved.name) {
+                            item.name.clone_from(&saved.name);
+                        }
+                        if item.description.is_empty() {
+                            item.description.clone_from(&saved.description);
+                        }
+                        if item.repository.is_empty() {
+                            item.repository.clone_from(&saved.repository);
+                        }
+                        if !saved.version.is_empty()
+                            && !(item
+                                .repository
+                                .eq_ignore_ascii_case("RokkuDayo/ForzaHorizon2_ExtraOptions")
+                                && !item.version.is_empty())
+                        {
+                            item.version.clone_from(&saved.version);
+                        }
+                        if !saved.author.is_empty() {
+                            item.author.clone_from(&saved.author);
+                        }
+                    }
+                    if self.game == Game::Fh2 {
+                        let matches: Vec<_> = self
+                            .catalog
+                            .iter()
+                            .filter(|candidate| {
+                                (!item.repository.is_empty()
+                                    && candidate.repository.eq_ignore_ascii_case(&item.repository))
+                                    || (item.repository.is_empty()
+                                        && candidate.name.eq_ignore_ascii_case(&item.name))
+                            })
+                            .collect();
+                        if matches.len() == 1 && !matches[0].author.is_empty() {
+                            item.author.clone_from(&matches[0].author);
+                        }
+                    }
+                }
+                self.mods = mods;
+                if self.selected_dll.as_ref().is_some_and(|selected| {
+                    !self
+                        .mods
+                        .iter()
+                        .any(|item| item.dll_name.eq_ignore_ascii_case(selected))
+                }) {
+                    self.selected_dll = None;
+                }
+                if self.selected_dll.is_none() {
+                    self.selected_dll = self.mods.first().map(|item| item.dll_name.clone());
+                }
+                self.refresh_mod_health();
+            }
+            Err(error) => self.status = format!("Could not read installed mods: {error:#}"),
+        }
+    }
+
+    fn refresh_log(&mut self) {
+        let Some(root) = &self.root else {
+            self.log_path = None;
+            self.log_text = "No platform.log or session log is available.".into();
+            self.refresh_mod_health();
+            return;
+        };
+        let mods_dir = root.join(self.game.mods_folder());
+        self.log_path = logs::latest_platform_log(&mods_dir);
+        match logs::read_log_excerpt(self.log_path.as_deref(), 1500) {
+            Ok(text) => self.log_text = text,
+            Err(error) => self.status = format!("Could not read platform log: {error:#}"),
+        }
+        self.refresh_mod_health();
+    }
+
+    fn refresh_mod_health(&mut self) {
+        self.mod_health = self
+            .mods
+            .iter()
+            .map(|item| {
+                (
+                    item.dll_name.to_lowercase(),
+                    logs::inspect_mod_health(self.log_path.as_deref(), item)
+                        .map_err(|error| format!("{error:#}")),
+                )
+            })
+            .collect();
+    }
+
+    fn refresh_game_info(&mut self) {
+        self.game_texture = None;
+        let Some(root) = &self.root else {
+            self.game_info = GameInfo::default();
+            return;
+        };
+        match core::read_game_info(root, self.game) {
+            Ok(info) => {
+                if let Some(path) = &info.cover_path
+                    && let Ok(image) = image::open(path)
+                {
+                    self.game_texture = Some(load_texture(
+                        &self.ctx(),
+                        "game-cover",
+                        image.to_rgba8().into_raw(),
+                        image.width() as usize,
+                        image.height() as usize,
+                    ));
+                }
+                self.game_info = info;
+            }
+            Err(error) => self.status = format!("Could not read game information: {error:#}"),
+        }
+    }
+
+    fn ctx(&self) -> egui::Context {
+        self.last_context
+            .clone()
+            .expect("egui context is set before refreshing game information")
+    }
+
+    fn refresh_catalog(&mut self) {
+        if self.catalog_loading {
+            return;
+        }
+        self.catalog_loading = true;
+        self.status = "Contacting FH2Mods registry…".into();
+        self.worker(|sender| {
+            let result = registry::fetch_catalog(registry::DEFAULT_REGISTRY_URL)
+                .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(UiEvent::Catalog(result));
+        });
+    }
+
+    fn check_app_update(&mut self) {
+        self.worker(|sender| {
+            let result =
+                github::latest_release("suderek22/Anthem-Mod-Loader", Some(APP_VERSION), true)
+                    .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(UiEvent::AppUpdate(result));
+        });
+    }
+
+    fn check_all_updates(&mut self, force: bool, ask_before_install: bool) {
+        let targets: Vec<_> = self
+            .mods
+            .iter()
+            .filter(|item| !item.repository.is_empty())
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            self.status = "No installed mods have a GitHub repository configured.".into();
+            return;
+        }
+        self.status = self.translator.format(
+            "Checking {p0} GitHub repositories…",
+            &[&targets.len().to_string()],
+        );
+        self.worker(move |sender| {
+            let mut available = Vec::new();
+            let mut latest = Vec::new();
+            let mut failures = Vec::new();
+            for item in targets {
+                match github::latest_release(&item.repository, Some(&item.version), force) {
+                    Ok(Some(update)) => available.push((item, update)),
+                    Ok(None) => latest.push(item.dll_name.to_lowercase()),
+                    Err(error) => failures.push(format!("{}: {error:#}", item.name)),
+                }
+            }
+            let _ = sender.send(UiEvent::UpdateAll {
+                available,
+                latest,
+                failures,
+                ask_before_install,
+            });
+        });
+    }
+
+    fn check_mod_update(&mut self, item: InstalledMod, force: bool) {
+        if item.repository.is_empty() {
+            self.status = "This mod has no GitHub repository in platform metadata.".into();
+            return;
+        }
+        let dll_name = item.dll_name.clone();
+        self.status = self
+            .translator
+            .format("Checking GitHub releases for {p0}…", &[&item.name]);
+        self.worker(move |sender| {
+            let result = github::latest_release(&item.repository, Some(&item.version), force)
+                .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(UiEvent::UpdateCheck { dll_name, result });
+        });
+    }
+
+    fn check_app_link_messages(&mut self) {
+        let links = self
+            .link_receiver
+            .as_ref()
+            .map(LinkReceiver::take_pending)
+            .unwrap_or_default();
+        for link in links {
+            if self.installing || self.pending_slug.is_some() || self.dialog.is_some() {
+                self.status =
+                    "A mod request is already in progress; try the link again when it finishes."
+                        .into();
+                continue;
+            }
+            match crate::protocol::parse_mod_link(&link) {
+                Ok(slug) => self.request_mod_link(&slug),
+                Err(error) => self.status = format!("Invalid FH2Mods link: {error:#}"),
+            }
+        }
+    }
+
+    fn open_pending_link(&mut self) {
+        let Some(slug) = self.pending_slug.clone() else {
+            return;
+        };
+        if self.catalog_loading {
+            return;
+        }
+        if self.catalog.is_empty() {
+            self.refresh_catalog();
+            return;
+        }
+        self.pending_slug = None;
+        if let Some(index) = self.catalog.iter().position(|item| item.slug == slug) {
+            self.selected_catalog = Some(slug);
+            self.dialog = Some(Dialog::ConfirmLink(self.catalog[index].clone()));
+            self.tab = Tab::Shop;
+        } else {
+            self.status = format!("The FH2 catalog does not contain '{slug}'.");
+        }
+    }
+
+    fn change_game(&mut self, game: Game) {
+        if self.installing {
+            self.status =
+                "Wait for the current installation to finish before changing games.".into();
+            return;
+        }
+        if self.game == game {
+            return;
+        }
+        self.game = game;
+        self.prefs.game = game;
+        self.path_input = self.prefs.installation(game);
+        self.root = if self.path_input.trim().is_empty() {
+            None
+        } else {
+            match core::validate_azimuth(&self.path_input) {
+                Ok(root) => Some(root),
+                Err(error) => {
+                    self.status = format!("Saved Azimuth folder is unavailable: {error:#}");
+                    None
+                }
+            }
+        };
+        self.updates.clear();
+        self.latest_mods.clear();
+        self.selected_dll = None;
+        if let Err(error) = self.prefs.save() {
+            self.status = format!("Could not save game preference: {error:#}");
+        }
+        self.refresh_all();
+        if self.root.is_some() {
+            self.check_all_updates(false, false);
+        }
+        if game != Game::Fh2 {
+            self.tab = Tab::Installed;
+        }
+    }
+
+    fn connect_installation(&mut self) {
+        if self.installing {
+            self.status =
+                "Wait for the current installation to finish before changing paths.".into();
+            return;
+        }
+        match core::validate_azimuth(&self.path_input) {
+            Ok(root) => {
+                self.path_input = root.display().to_string();
+                self.root = Some(root);
+                self.prefs
+                    .set_installation(self.game, self.path_input.clone());
+                match self.prefs.save() {
+                    Ok(()) => self.status = "Azimuth installation connected.".into(),
+                    Err(error) => {
+                        self.status =
+                            format!("Connected, but could not save preferences: {error:#}")
+                    }
+                }
+                self.updates.clear();
+                self.latest_mods.clear();
+                self.refresh_all();
+                self.check_all_updates(false, false);
+            }
+            Err(error) => {
+                self.root = None;
+                self.refresh_all();
+                self.status = format!("Invalid Azimuth folder: {error:#}");
+            }
+        }
+    }
+
+    fn manifest_dir(&self, loaders: bool) -> Result<PathBuf> {
+        let root = self
+            .root
+            .as_deref()
+            .context("Connect an Azimuth installation first")?;
+        let base = dirs::data_local_dir()
+            .context("Could not locate local application data")?
+            .join("AnthemModLoader")
+            .join("install-manifests")
+            .join(install_state_key(root, self.game));
+        Ok(if loaders { base.join("loaders") } else { base })
+    }
+
+    fn start_local_install(&mut self, files: &[egui::DroppedFile]) {
+        if self.installing || self.dialog.is_some() {
+            self.status = self.t("Wait for the current operation to finish.");
+            return;
+        }
+        let Some(root) = self.root.clone() else {
+            self.status = self.t("Connect an Azimuth installation first.");
+            return;
+        };
+        if files.len() != 1 {
+            self.status = self.t("Drop one DLL or ZIP file at a time.");
+            return;
+        }
+        let Some(path) = files[0].path.clone() else {
+            self.status = self.t("The dropped file has no local path.");
+            return;
+        };
+        let manifest_dir = match self.manifest_dir(false) {
+            Ok(path) => path,
+            Err(error) => {
+                self.status = format!("Could not locate install manifest: {error:#}");
+                return;
+            }
+        };
+        let game = self.game;
+        self.installing = true;
+        self.status = self.t("Preparing dropped mod…");
+        if !self.worker(move |sender| {
+            let result = prepare_local_install(&path, root, game, manifest_dir)
+                .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(UiEvent::LocalPrepared(result));
+        }) {
+            self.installing = false;
+        }
+    }
+
+    fn install_local(&mut self, pending: PendingLocalInstall, overwrite: bool) {
+        self.installing = true;
+        self.status = self.translator.format("Installing {p0}…", &[&pending.name]);
+        if !self.worker(move |sender| {
+            let result = match &pending.kind {
+                LocalPackageKind::Dll(name) => core::install_local_dll(
+                    pending.source.path(),
+                    &pending.target_dir,
+                    name,
+                    overwrite,
+                ),
+                LocalPackageKind::Zip => core::install_mod_archive(
+                    pending.source.path(),
+                    &pending.target_dir,
+                    None,
+                    overwrite,
+                    Some(&pending.manifest_dir),
+                    false,
+                    pending.game.mods_folder(),
+                ),
+            }
+            .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(UiEvent::LocalInstalled {
+                root: pending.root.clone(),
+                game: pending.game,
+                name: pending.name.clone(),
+                result,
+            });
+        }) {
+            self.installing = false;
+        }
+    }
+
+    fn start_catalog_install(&mut self, mod_info: CatalogMod) {
+        if self.installing {
+            self.status = "An installation is already running.".into();
+            return;
+        }
+        let Some(root) = self.root.clone() else {
+            self.status = "Connect an Azimuth installation first.".into();
+            return;
+        };
+        if self.game != Game::Fh2 {
+            self.status = "The Mods Shop is available for Forza Horizon 2 only.".into();
+            return;
+        }
+        let loader = loader_definitions(self.game)
+            .into_iter()
+            .find(|(_, _, repo)| repo.eq_ignore_ascii_case(&mod_info.repository));
+        let target_dir = if loader.is_some() {
+            root.clone()
+        } else {
+            root.join(self.game.mods_folder())
+        };
+        let required_dll = loader
+            .map(|loader| loader.0.to_owned())
+            .or_else(|| (!mod_info.dll_name.is_empty()).then(|| mod_info.dll_name.clone()));
+        let root_loader = loader.is_some();
+        let manifest_dir = match self.manifest_dir(root_loader) {
+            Ok(path) => path,
+            Err(error) => {
+                self.status = format!("Could not locate install manifest: {error:#}");
+                return;
+            }
+        };
+        let mod_folder = self.game.mods_folder().to_owned();
+        self.installing = true;
+        self.status = format!("Downloading {} package…", mod_info.name);
+        self.worker(move |sender| {
+            let result = (|| -> Result<PendingInstall> {
+                let archive_file =
+                    NamedTempFile::new().context("Could not create temporary package file")?;
+                let archive = archive_file.into_temp_path().keep()?;
+                let download = if !mod_info.download_url.is_empty() {
+                    github::download_catalog_asset(&mod_info.download_url, &archive)
+                } else if !mod_info.repository.is_empty() {
+                    let update = github::latest_release(&mod_info.repository, None, false)?
+                        .context(
+                            "No downloadable ZIP release is available for this catalog entry",
+                        )?;
+                    github::download_release(&update, &archive)
+                } else {
+                    anyhow::bail!("This catalog entry has no usable package or GitHub repository.")
+                };
+                if let Err(error) = download {
+                    let _ = fs::remove_file(&archive);
+                    return Err(error);
+                }
+                let conflicts = match core::archive_conflicts(
+                    &archive,
+                    &target_dir,
+                    required_dll.as_deref(),
+                    root_loader,
+                    &mod_folder,
+                ) {
+                    Ok(conflicts) => conflicts,
+                    Err(error) => {
+                        let _ = fs::remove_file(&archive);
+                        return Err(error);
+                    }
+                };
+                Ok(PendingInstall {
+                    archive,
+                    mod_info: mod_info.clone(),
+                    target_dir,
+                    required_dll,
+                    root_loader,
+                    manifest_dir,
+                    mod_folder,
+                    conflicts,
+                })
+            })()
+            .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(UiEvent::PackagePrepared(result));
+        });
+    }
+
+    fn install_prepared(&mut self, pending: PendingInstall) {
+        self.installing = true;
+        self.status = format!("Installing {}…", pending.mod_info.name);
+        self.worker(move |sender| {
+            let result = core::install_mod_archive(
+                &pending.archive,
+                &pending.target_dir,
+                pending.required_dll.as_deref(),
+                true,
+                Some(&pending.manifest_dir),
+                pending.root_loader,
+                &pending.mod_folder,
+            )
+            .map_err(|error| format!("{error:#}"));
+            let _ = fs::remove_file(&pending.archive);
+            let _ = sender.send(UiEvent::PackageInstalled {
+                mod_info: pending.mod_info,
+                result,
+            });
+        });
+    }
+
+    fn update_mods(&mut self, updates: Vec<(InstalledMod, ReleaseUpdate)>) {
+        if self.installing {
+            self.status = "An installation is already running.".into();
+            return;
+        }
+        let Some(root) = self.root.clone() else {
+            self.status = "Connect an Azimuth installation first.".into();
+            return;
+        };
+        let game = self.game;
+        let manifest = match self.manifest_dir(false) {
+            Ok(path) => path,
+            Err(error) => {
+                self.status = format!("Could not locate install manifest: {error:#}");
+                return;
+            }
+        };
+        self.installing = true;
+        self.status = format!(
+            "Downloading and installing {} mod update(s)…",
+            updates.len()
+        );
+        self.worker(move |sender| {
+            let mut successes = Vec::new();
+            let mut failures = Vec::new();
+            for (item, update) in updates {
+                let result = (|| -> Result<()> {
+                    let archive_file = NamedTempFile::new()?;
+                    let archive = archive_file.into_temp_path().keep()?;
+                    if let Err(error) = github::download_release(&update, &archive) {
+                        let _ = fs::remove_file(&archive);
+                        return Err(error);
+                    }
+                    let definitions = loader_definitions(game);
+                    let required = if item.root_loader {
+                        definitions
+                            .iter()
+                            .find(|(_, _, repository)| {
+                                repository.eq_ignore_ascii_case(&item.repository)
+                            })
+                            .map(|(dll, _, _)| *dll)
+                            .unwrap_or(&item.dll_name)
+                    } else {
+                        &item.dll_name
+                    };
+                    let target = if item.root_loader {
+                        &root
+                    } else {
+                        &root.join(game.mods_folder())
+                    };
+                    let loader_manifest;
+                    let manifest_dir = if item.root_loader {
+                        loader_manifest = manifest.join("loaders");
+                        &loader_manifest
+                    } else {
+                        &manifest
+                    };
+                    let install = core::install_mod_archive(
+                        &archive,
+                        target,
+                        Some(required),
+                        true,
+                        Some(manifest_dir),
+                        item.root_loader,
+                        game.mods_folder(),
+                    );
+                    let _ = fs::remove_file(&archive);
+                    install?;
+                    Ok(())
+                })();
+                match result {
+                    Ok(()) => successes.push((item.dll_name, update.version)),
+                    Err(error) => failures.push(format!("{}: {error:#}", item.name)),
+                }
+            }
+            let _ = sender.send(UiEvent::ModsUpdated {
+                successes,
+                failures,
+            });
+        });
+    }
+
+    fn load_cover(&mut self, url: String) {
+        if url.is_empty() || self.cover_pending.contains(&url) {
+            return;
+        }
+        if self.cover_textures.contains_key(&url) || self.cover_animations.contains_key(&url) {
+            self.touch_cover(&url);
+            return;
+        }
+        self.cover_pending.insert(url.clone());
+        let context = self.ctx();
+        self.worker(move |sender| {
+            let result = registry::download_cover(&url).and_then(|data| {
+                if image::guess_format(&data)? == image::ImageFormat::Gif {
+                    stream_gif_cover(data, &url, &sender, &context)
+                } else {
+                    let cover = decode_cover(&data)?;
+                    let _ = sender.send(UiEvent::Cover {
+                        url: url.clone(),
+                        data: Ok(cover),
+                    });
+                    Ok(())
+                }
+            });
+            if let Err(error) = result {
+                let _ = sender.send(UiEvent::Cover {
+                    url,
+                    data: Err(format!("{error:#}")),
+                });
+            }
+        });
+    }
+
+    fn touch_cover(&mut self, url: &str) {
+        if let Some(index) = self
+            .cover_cache_order
+            .iter()
+            .position(|cached| cached == url)
+        {
+            self.cover_cache_order.remove(index);
+            self.cover_cache_order.push(url.to_owned());
+        }
+    }
+
+    fn cache_cover(&mut self, url: String, cover: DecodedCover, context: &egui::Context) {
+        if cover.decoded_bytes > MAX_COVER_CACHE_BYTES {
+            self.status = "Decoded cover exceeds the 64 MiB cache limit.".into();
+            return;
+        }
+        if let Some(size) = self.cover_cache_sizes.remove(&url) {
+            self.cover_cache_bytes = self.cover_cache_bytes.saturating_sub(size);
+        }
+        self.cover_cache_order.retain(|cached| cached != &url);
+        self.cover_textures.remove(&url);
+        self.cover_animations.remove(&url);
+        while self.cover_cache_bytes + cover.decoded_bytes > MAX_COVER_CACHE_BYTES {
+            let Some(oldest) = self.cover_cache_order.first().cloned() else {
+                break;
+            };
+            self.cover_cache_order.remove(0);
+            if let Some(size) = self.cover_cache_sizes.remove(&oldest) {
+                self.cover_cache_bytes = self.cover_cache_bytes.saturating_sub(size);
+            }
+            self.cover_textures.remove(&oldest);
+            self.cover_animations.remove(&oldest);
+        }
+        let DecodedCover {
+            first,
+            animation,
+            decoded_bytes,
+        } = cover;
+        let texture = context.load_texture(&url, first, egui::TextureOptions::LINEAR);
+        if let Some((delay, frames)) = animation {
+            self.cover_animations.insert(
+                url.clone(),
+                AnimatedCover {
+                    frames,
+                    texture,
+                    next_frame: Instant::now() + delay,
+                },
+            );
+        } else {
+            self.cover_textures.insert(url.clone(), texture);
+        }
+        self.cover_cache_bytes += decoded_bytes;
+        self.cover_cache_sizes.insert(url.clone(), decoded_bytes);
+        self.cover_cache_order.push(url);
+    }
+
+    fn advance_cover_animation(&mut self, context: &egui::Context) {
+        if self.tab != Tab::Shop {
+            return;
+        }
+        let Some(url) = self
+            .selected_catalog
+            .as_ref()
+            .and_then(|slug| self.catalog.iter().find(|item| &item.slug == slug))
+            .map(|item| item.cover_url.clone())
+        else {
+            return;
+        };
+        let Some(animation) = self.cover_animations.get_mut(&url) else {
+            return;
+        };
+        let now = Instant::now();
+        if now >= animation.next_frame {
+            if let Ok(frame) = animation.frames.try_recv() {
+                animation
+                    .texture
+                    .set(frame.image, egui::TextureOptions::LINEAR);
+                animation.next_frame = now + frame.delay;
+            } else {
+                animation.next_frame = now + Duration::from_millis(20);
+            }
+        }
+        context.request_repaint_after(animation.next_frame.saturating_duration_since(now));
+    }
+
+    fn ensure_requirements(&mut self, item: CatalogMod) {
+        if item.slug.is_empty()
+            || self.requirements_pending.contains(&item.slug)
+            || self.requirements_checked.contains(&item.slug)
+        {
+            return;
+        }
+        let slug = item.slug.clone();
+        let revision = self.catalog_revision;
+        self.requirements_pending.insert(slug.clone());
+        self.worker(move |sender| {
+            let result =
+                registry::fetch_website_requirements(&slug).map_err(|error| format!("{error:#}"));
+            let _ = sender.send(UiEvent::Requirements {
+                slug,
+                revision,
+                result,
+            });
+        });
+    }
+
+    fn drain_events(&mut self, context: &egui::Context) {
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                UiEvent::Catalog(result) => {
+                    self.catalog_loading = false;
+                    match result {
+                        Ok(catalog) => {
+                            self.catalog = catalog
+                                .into_iter()
+                                .filter(|item| item.kind == "mod")
+                                .collect();
+                            self.catalog_revision += 1;
+                            self.requirements_pending.clear();
+                            self.requirements_checked.clear();
+                            self.requirements_errors.clear();
+                            self.cover_errors.clear();
+                            self.sort_catalog();
+                            if self.selected_catalog.as_ref().is_none_or(|slug| {
+                                !self.catalog.iter().any(|item| &item.slug == slug)
+                            }) {
+                                self.selected_catalog =
+                                    self.catalog.first().map(|item| item.slug.clone());
+                            }
+                            self.status = self.translator.format(
+                                "Loaded {p0} FH2 mods.",
+                                &[&self.catalog.len().to_string()],
+                            );
+                            if let Some(root) = &self.root {
+                                let overrides = self.catalog.clone();
+                                for item in &self.mods {
+                                    if let Some(info) = match_catalog(&overrides, item) {
+                                        if !info.author.is_empty() {
+                                            self.prefs
+                                                .mod_overrides
+                                                .entry(mod_override_key(
+                                                    root,
+                                                    self.game,
+                                                    &item.dll_name,
+                                                ))
+                                                .or_default()
+                                                .author = info.author.clone();
+                                        }
+                                    }
+                                }
+                                if let Err(error) = self.prefs.save() {
+                                    self.status =
+                                        format!("Could not save catalog author cache: {error:#}");
+                                }
+                                let _ = root;
+                            }
+                            self.refresh_mods();
+                            self.open_pending_link();
+                        }
+                        Err(error) => {
+                            self.catalog.clear();
+                            self.status = format!("Could not load FH2Mods catalog: {error}");
+                        }
+                    }
+                }
+                UiEvent::Cover { url, data } => {
+                    self.cover_pending.remove(&url);
+                    match data {
+                        Ok(cover) => self.cache_cover(url, cover, context),
+                        Err(error) => {
+                            self.status = format!("Could not load cover: {error}");
+                            self.cover_animations.remove(&url);
+                            self.cover_textures.remove(&url);
+                            self.cover_cache_order.retain(|cached| cached != &url);
+                            if let Some(size) = self.cover_cache_sizes.remove(&url) {
+                                self.cover_cache_bytes =
+                                    self.cover_cache_bytes.saturating_sub(size);
+                            }
+                            self.cover_errors.insert(url, error);
+                        }
+                    }
+                }
+                UiEvent::Requirements {
+                    slug,
+                    revision,
+                    result,
+                } => {
+                    if revision != self.catalog_revision {
+                        continue;
+                    }
+                    self.requirements_pending.remove(&slug);
+                    self.requirements_checked.insert(slug.clone());
+                    match result {
+                        Ok(requirements) => {
+                            if let Some(item) =
+                                self.catalog.iter_mut().find(|item| item.slug == slug)
+                            {
+                                item.requirements = requirements;
+                            }
+                        }
+                        Err(error) => {
+                            self.requirements_errors.insert(slug, error);
+                        }
+                    }
+                }
+                UiEvent::UpdateCheck { dll_name, result } => match result {
+                    Ok(Some(update)) => {
+                        self.latest_mods.remove(&dll_name.to_lowercase());
+                        self.updates.insert(dll_name.to_lowercase(), update.clone());
+                        self.status = self
+                            .translator
+                            .format("Version {p0} is available.", &[&update.version]);
+                    }
+                    Ok(None) => {
+                        self.updates.remove(&dll_name.to_lowercase());
+                        self.latest_mods.insert(dll_name.to_lowercase());
+                        self.status = self.t("Mod is up to date.");
+                    }
+                    Err(error) => self.status = format!("Update check failed: {error}"),
+                },
+                UiEvent::UpdateAll {
+                    available,
+                    latest,
+                    failures,
+                    ask_before_install,
+                } => {
+                    for dll in latest {
+                        self.latest_mods.insert(dll.clone());
+                        self.updates.remove(&dll);
+                    }
+                    for (item, update) in &available {
+                        self.latest_mods.remove(&item.dll_name.to_lowercase());
+                        self.updates
+                            .insert(item.dll_name.to_lowercase(), update.clone());
+                    }
+                    if available.is_empty() {
+                        self.status = if failures.is_empty() {
+                            "All repository-backed mods are up to date.".into()
+                        } else {
+                            format!(
+                                "No updates found; {} repository check(s) failed: {}",
+                                failures.len(),
+                                failures.join(" · ")
+                            )
+                        };
+                    } else if ask_before_install {
+                        self.status = format!(
+                            "Found {} update(s).{}",
+                            available.len(),
+                            if failures.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" {} check(s) failed.", failures.len())
+                            }
+                        );
+                        self.dialog = Some(Dialog::UpdateAll(available));
+                    } else {
+                        self.status = format!(
+                            "Found {} update(s). Review them on Installed Mods.",
+                            available.len()
+                        );
+                    }
+                }
+                UiEvent::AppUpdate(result) => match result {
+                    Ok(Some(update)) => {
+                        self.dialog = Some(Dialog::AppUpdate(update.version));
+                    }
+                    Ok(None) => self.status = format!("v{APP_VERSION} · Latest"),
+                    Err(error) => self.status = format!("App update check failed: {error}"),
+                },
+                UiEvent::PackagePrepared(result) => match result {
+                    Ok(pending) => {
+                        self.installing = false;
+                        if pending.conflicts.is_empty() {
+                            self.install_prepared(pending);
+                        } else {
+                            self.dialog = Some(Dialog::Overwrite(pending));
+                        }
+                    }
+                    Err(error) => {
+                        self.installing = false;
+                        self.status = format!("Could not prepare installation: {error}");
+                    }
+                },
+                UiEvent::PackageInstalled { mod_info, result } => {
+                    self.installing = false;
+                    match result {
+                        Ok(installed) => {
+                            let dll_name = installed.installed.first().cloned().unwrap_or_default();
+                            if let Some(root) = self.root.as_deref() {
+                                self.prefs.mod_overrides.insert(
+                                    mod_override_key(root, self.game, &dll_name),
+                                    ModOverride {
+                                        name: mod_info.name.clone(),
+                                        description: mod_info.description.clone(),
+                                        repository: mod_info.repository.clone(),
+                                        version: mod_info.version.clone(),
+                                        author: mod_info.author.clone(),
+                                        slug: mod_info.slug.clone(),
+                                    },
+                                );
+                                if let Err(error) = self.prefs.save() {
+                                    self.status = format!(
+                                        "Installed {}, but could not save metadata: {error:#}",
+                                        mod_info.name
+                                    );
+                                } else {
+                                    self.status = format!(
+                                        "Installed {}: {} package file(s). Restart the game to load it.",
+                                        mod_info.name,
+                                        installed.files.len()
+                                    );
+                                }
+                            } else {
+                                self.status = format!(
+                                    "Installed {}, but its metadata could not be saved because no Azimuth folder is connected.",
+                                    mod_info.name
+                                );
+                            }
+                            self.refresh_all();
+                        }
+                        Err(error) => {
+                            self.status = format!("Could not install {}: {error}", mod_info.name)
+                        }
+                    }
+                }
+                UiEvent::LocalPrepared(result) => match result {
+                    Ok(pending) if pending.conflicts.is_empty() => {
+                        self.install_local(pending, false)
+                    }
+                    Ok(pending) => self.dialog = Some(Dialog::LocalOverwrite(pending)),
+                    Err(error) => {
+                        self.installing = false;
+                        self.status = format!("Could not prepare dropped mod: {error}");
+                    }
+                },
+                UiEvent::LocalInstalled {
+                    root,
+                    game,
+                    name,
+                    result,
+                } => {
+                    self.installing = false;
+                    match result {
+                        Ok(installed) => {
+                            let Some(dll) = installed.installed.first() else {
+                                self.status =
+                                    format!("Installed {name}, but no mod DLL was reported.");
+                                continue;
+                            };
+                            let key = mod_override_key(&root, game, dll);
+                            let save_result =
+                                if let Some(saved) = self.prefs.mod_overrides.get_mut(&key) {
+                                    saved.version.clear();
+                                    self.prefs.save()
+                                } else {
+                                    Ok(())
+                                };
+                            self.updates.remove(&dll.to_lowercase());
+                            self.latest_mods.remove(&dll.to_lowercase());
+                            self.selected_dll = Some(dll.clone());
+                            self.refresh_all();
+                            self.status = match save_result {
+                                Ok(()) => self
+                                    .translator
+                                    .format("Installed {p0}. Restart the game to load it.", &[dll]),
+                                Err(error) => format!(
+                                    "Installed {dll}, but could not save metadata: {error:#}"
+                                ),
+                            };
+                        }
+                        Err(error) => self.status = format!("Could not install {name}: {error}"),
+                    }
+                }
+                UiEvent::ModsUpdated {
+                    successes,
+                    failures,
+                } => {
+                    self.installing = false;
+                    let save_result = if let Some(root) = self.root.as_deref() {
+                        self.prefs
+                            .record_updated_versions(root, self.game, &successes);
+                        for (dll, _) in &successes {
+                            self.updates.remove(&dll.to_lowercase());
+                            self.latest_mods.insert(dll.to_lowercase());
+                        }
+                        self.prefs.save().map_err(|error| format!("{error:#}"))
+                    } else {
+                        Err("no Azimuth installation is connected".to_owned())
+                    };
+                    if let Err(error) = save_result {
+                        self.status =
+                            format!("Updated mods, but could not save preferences: {error}");
+                    } else if failures.is_empty() {
+                        self.status = self.translator.format(
+                            "Successfully updated {p0} mod(s).",
+                            &[&successes.len().to_string()],
+                        );
+                    } else {
+                        self.status = format!(
+                            "Updated {} mod(s); {} update(s) failed: {}",
+                            successes.len(),
+                            failures.len(),
+                            failures.join(" · ")
+                        );
+                    }
+                    self.refresh_all();
+                }
+            }
+        }
+    }
+
+    fn sort_catalog(&mut self) {
+        match self.shop_sort {
+            ShopSort::Newest | ShopSort::Oldest => {
+                self.catalog.sort_by(|a, b| {
+                    match (
+                        date_key(&a.published_at),
+                        date_key(&b.published_at),
+                        self.shop_sort,
+                    ) {
+                        (Some(left), Some(right), ShopSort::Newest) => right.cmp(&left),
+                        (Some(left), Some(right), ShopSort::Oldest) => left.cmp(&right),
+                        (Some(_), None, _) => std::cmp::Ordering::Less,
+                        (None, Some(_), _) => std::cmp::Ordering::Greater,
+                        (None, None, _) => std::cmp::Ordering::Equal,
+                        _ => std::cmp::Ordering::Equal,
+                    }
+                });
+            }
+            ShopSort::NameAsc => self.catalog.sort_by_key(|item| item.name.to_lowercase()),
+            ShopSort::NameDesc => self
+                .catalog
+                .sort_by_key(|item| std::cmp::Reverse(item.name.to_lowercase())),
+        }
+    }
+
+    fn update_dialog(&mut self) {
+        let Some(dialog) = self.dialog.clone() else {
+            return;
+        };
+        let mut answer = None;
+        let title = match &dialog {
+            Dialog::ChooseLoader => self.t("Install Azimuth loader"),
+            Dialog::ConfirmShop(item) | Dialog::ConfirmLink(item) => {
+                format!("{}: {}", self.t("Install catalog mod"), item.name)
+            }
+            Dialog::Overwrite(item) => format!(
+                "{}: {}",
+                self.t("Mod files already exist"),
+                item.mod_info.name
+            ),
+            Dialog::LocalOverwrite(item) => {
+                format!("{}: {}", self.t("Mod files already exist"), item.name)
+            }
+            Dialog::Uninstall(item) => format!("{}: {}", self.t("Uninstall mod"), item.name),
+            Dialog::UpdateAll(_) => self.t("Update all mods"),
+            Dialog::AppUpdate(version) => format!(
+                "{}: {version}",
+                self.t("Anthem Mod Loader update available")
+            ),
+        };
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(&self.last_context.clone().unwrap(), |ui| {
+                match &dialog {
+                    Dialog::ChooseLoader => {
+                        let loaders = loader_definitions(self.game);
+                        self.loader_choice = self.loader_choice.min(loaders.len() - 1);
+                        egui::ComboBox::from_id_salt("loader-choice")
+                            .selected_text(loaders[self.loader_choice].1)
+                            .show_ui(ui, |ui| {
+                                for (index, (_, name, _)) in loaders.iter().enumerate() {
+                                    ui.selectable_value(&mut self.loader_choice, index, *name);
+                                }
+                            });
+                        ui.horizontal(|ui| {
+                            if ui.button(self.t("Cancel")).clicked() {
+                                answer = Some(false);
+                            }
+                            if ui.button(self.t("Install loader")).clicked() {
+                                answer = Some(true);
+                            }
+                        });
+                    }
+                    Dialog::ConfirmShop(item) | Dialog::ConfirmLink(item) => {
+                        let destination = if loader_definitions(self.game).iter().any(|(_, _, repo)| repo.eq_ignore_ascii_case(&item.repository)) {
+                                self.root.as_ref().map(|root| root.display().to_string()).unwrap_or_default()
+                            } else {
+                                self.root
+                                    .as_ref()
+                                    .map(|root| root.join(self.game.mods_folder()).display().to_string())
+                                    .unwrap_or_default()
+                            };
+                        ui.label(self.translator.format("Download and install {p0} into {p1}?", &[&item.name, &destination]));
+                        ui.label(self.t("Close the game before replacing files. Existing INI files are preserved."));
+                        ui.horizontal(|ui| {
+                            if ui.button(self.t("Cancel")).clicked() {
+                                answer = Some(false);
+                            }
+                            if ui.button(self.t("Download and install")).clicked() {
+                                answer = Some(true);
+                            }
+                        });
+                    }
+                    Dialog::Overwrite(pending) => {
+                        ui.label(self.t("Continue to overwrite these files? Existing INI files will be preserved."));
+                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                            for conflict in &pending.conflicts {
+                                ui.label(conflict);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button(self.t("Cancel")).clicked() {
+                                answer = Some(false);
+                            }
+                            if ui.button(self.t("Continue")).clicked() {
+                                answer = Some(true);
+                            }
+                        });
+                    }
+                    Dialog::LocalOverwrite(pending) => {
+                        ui.label(self.t("Continue to overwrite these files? Existing INI files will be preserved."));
+                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                            for conflict in &pending.conflicts {
+                                ui.label(conflict);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button(self.t("Cancel")).clicked() {
+                                answer = Some(false);
+                            }
+                            if ui.button(self.t("Continue")).clicked() {
+                                answer = Some(true);
+                            }
+                        });
+                    }
+                    Dialog::Uninstall(item) => {
+                        let destination = if item.root_loader {
+                                self.root.as_ref().map(|root| root.display().to_string()).unwrap_or_default()
+                            } else {
+                                self.root
+                                    .as_ref()
+                                    .map(|root| root.join(self.game.mods_folder()).display().to_string())
+                                    .unwrap_or_default()
+                            };
+                        ui.label(self.translator.format("Remove {p0} and this manager's tracked resources from {p1}?\nThis cannot be undone.", &[&item.dll_name, &destination]));
+                        ui.horizontal(|ui| {
+                            if ui.button(self.t("Cancel")).clicked() {
+                                answer = Some(false);
+                            }
+                            if ui.button(self.t("Uninstall")).clicked() {
+                                answer = Some(true);
+                            }
+                        });
+                    }
+                    Dialog::UpdateAll(items) => {
+                        ui.label(self.t("Download and install all available updates now? Existing INI files will be preserved."));
+                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                            for (item, update) in items {
+                                ui.label(format!("{}: {}", item.name, update.version));
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button(self.t("Cancel")).clicked() {
+                                answer = Some(false);
+                            }
+                            if ui.button(self.t("Update all")).clicked() {
+                                answer = Some(true);
+                            }
+                        });
+                    }
+                    Dialog::AppUpdate(version) => {
+                        ui.label(self.translator.format("You are running {p0}. Open the release download page?", &[APP_VERSION]));
+                        ui.horizontal(|ui| {
+                            if ui.button(self.t("No")).clicked() {
+                                answer = Some(false);
+                            }
+                            if ui.button(format!("{} {version}", self.t("Open"))).clicked() {
+                                answer = Some(true);
+                            }
+                        });
+                    }
+                }
+            });
+        if let Some(accepted) = answer {
+            self.dialog = None;
+            match dialog {
+                Dialog::ChooseLoader => {
+                    if accepted {
+                        let loaders = loader_definitions(self.game);
+                        let (dll, name, repository) =
+                            loaders[self.loader_choice.min(loaders.len() - 1)];
+                        self.dialog = Some(Dialog::ConfirmShop(CatalogMod {
+                            name: name.to_owned(),
+                            repository: repository.to_owned(),
+                            dll_name: dll.to_owned(),
+                            ..Default::default()
+                        }));
+                    }
+                }
+                Dialog::ConfirmShop(item) | Dialog::ConfirmLink(item) => {
+                    if accepted {
+                        self.start_catalog_install(item);
+                    }
+                }
+                Dialog::Overwrite(pending) => {
+                    if accepted {
+                        self.install_prepared(pending);
+                    } else {
+                        let _ = fs::remove_file(&pending.archive);
+                        self.status =
+                            "Installation cancelled; existing files were not changed.".into();
+                    }
+                }
+                Dialog::LocalOverwrite(pending) => {
+                    if accepted {
+                        self.install_local(pending, true);
+                    } else {
+                        self.installing = false;
+                        self.status =
+                            self.t("Installation cancelled; existing files were not changed.");
+                    }
+                }
+                Dialog::Uninstall(item) => {
+                    if accepted {
+                        self.perform_uninstall(item);
+                    }
+                }
+                Dialog::UpdateAll(items) => {
+                    if accepted {
+                        self.update_mods(items);
+                    }
+                }
+                Dialog::AppUpdate(_) => {
+                    if accepted {
+                        self.update_app_link(
+                            "https://github.com/suderek22/Anthem-Mod-Loader/releases/latest",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn perform_uninstall(&mut self, item: InstalledMod) {
+        let Some(root) = self.root.as_ref() else {
+            return;
+        };
+        let target = if item.root_loader {
+            root.clone()
+        } else {
+            root.join(self.game.mods_folder())
+        };
+        let manifest = match self.manifest_dir(item.root_loader) {
+            Ok(path) => path,
+            Err(error) => {
+                self.status = format!("Could not locate install manifest: {error:#}");
+                return;
+            }
+        };
+        match core::uninstall_mod(
+            &target,
+            &item.dll_name,
+            Some(&manifest),
+            item.ini_path.as_deref(),
+        ) {
+            Ok(removed) => {
+                self.updates.remove(&item.dll_name.to_lowercase());
+                self.latest_mods.remove(&item.dll_name.to_lowercase());
+                self.prefs
+                    .mod_overrides
+                    .remove(&mod_override_key(root, self.game, &item.dll_name));
+                if let Err(error) = self.prefs.save() {
+                    self.status =
+                        format!("Removed the mod, but could not save preferences: {error:#}");
+                } else {
+                    self.status = format!(
+                        "Removed {}.",
+                        removed
+                            .iter()
+                            .map(|path| path.file_name().unwrap_or_default().to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+                self.selected_dll = None;
+                self.refresh_all();
+            }
+            Err(error) => self.status = format!("Could not uninstall mod: {error:#}"),
+        }
+    }
+
+    fn update_app_link(&mut self, link: &str) {
+        if let Err(error) = open::that(link) {
+            self.status = format!("Could not open link: {error}");
+        }
+    }
+
+    fn request_mod_link(&mut self, slug: &str) {
+        if self.installing || self.dialog.is_some() || self.pending_slug.is_some() {
+            self.status = "Wait for the current mod request or installation to finish.".into();
+            return;
+        }
+        self.change_game(Game::Fh2);
+        if self.root.is_none() {
+            self.status = "Connect your FH2 Azimuth folder, then open the link again.".into();
+            return;
+        }
+        self.pending_slug = Some(slug.to_owned());
+        self.open_pending_link();
+    }
+
+    fn draw_top(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette();
+        let path_hint = self.translator.format(
+            "Select the folder containing azimuth.exe and {p0}",
+            &[self.game.mods_folder()],
+        );
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(self.t("Azimuth")).strong());
+            let path_width = (ui.available_width() - 172.0).max(100.0);
+            let path = ui.add(
+                egui::TextEdit::singleline(&mut self.path_input)
+                    .hint_text(path_hint)
+                    .desired_width(path_width),
+            );
+            if path.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                self.connect_installation();
+            }
+            if ui.button(self.t("Browse…")).clicked()
+                && let Some(path) = rfd::FileDialog::new().pick_folder()
+            {
+                self.path_input = path.display().to_string();
+                self.connect_installation();
+            }
+            if ui.button(self.t("Connect")).clicked() {
+                self.connect_installation();
+            }
+        });
+        ui.horizontal(|ui| {
+            for (tab, label) in [
+                (Tab::Installed, self.t("Installed Mods")),
+                (Tab::Shop, self.t("Mods Shop")),
+                (Tab::Logs, self.t("Platform Log")),
+                (Tab::Settings, self.t("Settings")),
+                (Tab::Help, self.t("How to?")),
+            ] {
+                let selected = self.tab == tab;
+                let response = ui.add_enabled(
+                    tab != Tab::Shop || self.game == Game::Fh2,
+                    egui::Button::new(RichText::new(label).color(if selected {
+                        palette.accent
+                    } else {
+                        palette.dim
+                    }))
+                    .frame(false)
+                    .min_size(egui::vec2(98.0, 36.0)),
+                );
+                if response.clicked() {
+                    self.tab = tab;
+                }
+                if response.hovered() && response.enabled() {
+                    ui.painter().rect_filled(
+                        response.rect.shrink2(egui::vec2(2.0, 3.0)),
+                        4.0,
+                        palette.fg.gamma_multiply(0.09),
+                    );
+                }
+                if selected {
+                    ui.painter().line_segment(
+                        [response.rect.left_bottom(), response.rect.right_bottom()],
+                        egui::Stroke::new(2.0_f32, palette.accent),
+                    );
+                }
+            }
+        });
+        ui.separator();
+    }
+
+    fn draw_logs(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(
+                self.log_path
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| self.t("No log selected")),
+            );
+            if ui.button(self.t("Refresh log")).clicked() {
+                self.refresh_log();
+            }
+            if ui
+                .add_enabled(
+                    self.log_path.is_some(),
+                    egui::Button::new(self.t("Copy log")),
+                )
+                .clicked()
+            {
+                if let Some(path) = &self.log_path {
+                    match fs::read(path) {
+                        Ok(bytes) => {
+                            ui.ctx()
+                                .copy_text(String::from_utf8_lossy(&bytes).into_owned());
+                            self.status = self.t("Log copied to clipboard.");
+                        }
+                        Err(error) => {
+                            self.status = format!("Could not read platform log: {error:#}")
+                        }
+                    }
+                }
+            }
+        });
+        ui.add_space(6.0);
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.log_text)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(34)
+                        .interactive(false),
+                );
+            });
+    }
+
+    fn draw_help(&self, ui: &mut egui::Ui) {
+        ui.heading(self.t("How to use Anthem Mod Loader"));
+        ui.separator();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+        for (heading, body) in [
+            (
+                "1. Connect your game",
+                "Choose your game on Installed Mods, browse to the folder containing azimuth.exe and click Connect. Play starts FH2/FH3 directly; Open Azimuth opens the launcher. F&F direct Play is coming later.",
+            ),
+            (
+                "2. Manage installed mods",
+                "Select a mod to enable or disable it, edit its INI, check updates or uninstall it. Changes apply on the next game launch. Updates preserve INIs. Use Install loader for a missing platform and Update all for available updates.",
+            ),
+            (
+                "3. Download mods",
+                "Mods Shop is for FH2 only. Search or sort, select a mod, then download and install it. Continue replaces existing package files; Cancel leaves them untouched. Close the game before replacing files. Requirements show missing, disabled or outdated dependencies; click them to open their shop entry or website.",
+            ),
+            (
+                "4. Open website links",
+                "In Settings, register FH2Mods links for your Windows user. A link such as fh2mods://fh2mods.com/mods/tire-smoke-color selects FH2 and asks you to confirm installation. Register again after moving the EXE.",
+            ),
+            (
+                "5. Troubleshooting and updates",
+                "Last run and Platform Log show initialization status and errors. Startup checks the shop and mod/app updates. The app version is at bottom right. GitHub needs no account or CLI; clear cached checks in Settings if needed. Server retry delays still apply.",
+            ),
+        ] {
+            ui.heading(self.t(heading));
+            ui.label(self.t(body));
+            ui.add_space(8.0);
+        }
+        });
+    }
+
+    fn draw_ini_editor(&mut self, context: &egui::Context) {
+        let Some((path, text)) = self.edit_ini.as_mut() else {
+            return;
+        };
+        let mut close = false;
+        egui::Window::new(format!(
+            "Edit {}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ))
+        .collapsible(false)
+        .resizable(true)
+        .default_size([760.0, 540.0])
+        .show(context, |ui| {
+            ui.label(format!(
+                "Editing the existing INI in place: {}",
+                path.display()
+            ));
+            ui.add(
+                egui::TextEdit::multiline(text)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(25),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+                if ui.button("Save").clicked() {
+                    match core::save_ini(path, text) {
+                        Ok(()) => {
+                            self.status = format!("Saved {}.", path.display());
+                            close = true;
+                        }
+                        Err(error) => self.status = format!("Could not save INI: {error:#}"),
+                    }
+                }
+            });
+        });
+        if close {
+            self.edit_ini = None;
+        }
+    }
+
+    fn handle_events(&mut self, context: &egui::Context) {
+        self.drain_events(context);
+        self.check_app_link_messages();
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        let palette = self.palette();
+        self.last_context = Some(context.clone());
+        self.handle_events(context);
+        self.advance_cover_animation(context);
+        if self.installing && context.input(|input| input.viewport().close_requested()) {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.status =
+                "Wait for the current installation to finish before closing the app.".into();
+        }
+        egui::TopBottomPanel::bottom("status-bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.bg)
+                    .inner_margin(egui::Margin::symmetric(8, 4)),
+            )
+            .show(context, |ui| {
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - 125.0).max(0.0);
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(width, 18.0), egui::Sense::hover());
+                    ui.painter().with_clip_rect(rect).text(
+                        rect.left_center(),
+                        egui::Align2::LEFT_CENTER,
+                        &self.status,
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        if self.installing {
+                            palette.accent
+                        } else {
+                            palette.dim
+                        },
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(format!("v{APP_VERSION}")).color(palette.dim));
+                    });
+                });
+            });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(palette.bg).inner_margin(12.0))
+            .show(context, |ui| {
+                self.draw_top(ui);
+                match self.tab {
+                    Tab::Installed => self.draw_installed(ui),
+                    Tab::Shop => self.draw_shop(ui),
+                    Tab::Logs => self.draw_logs(ui),
+                    Tab::Settings => self.draw_settings(ui),
+                    Tab::Help => self.draw_help(ui),
+                }
+            });
+        self.draw_ini_editor(context);
+        self.update_dialog();
+    }
+}
+
+fn prepare_local_install(
+    path: &Path,
+    root: PathBuf,
+    game: Game,
+    manifest_dir: PathBuf,
+) -> Result<PendingLocalInstall> {
+    const LIMIT: u64 = 200 * 1024 * 1024;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("The dropped filename is not valid Unicode")?
+        .to_owned();
+    let kind = match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("dll") => LocalPackageKind::Dll(name.clone()),
+        Some("zip") => LocalPackageKind::Zip,
+        _ => anyhow::bail!("Only DLL and ZIP files can be installed."),
+    };
+    let mut input =
+        fs::File::open(path).with_context(|| format!("Could not open {}", path.display()))?;
+    anyhow::ensure!(
+        input.metadata()?.is_file(),
+        "The dropped item is not a file."
+    );
+    let mut snapshot = NamedTempFile::new().context("Could not create temporary package file")?;
+    let copied = std::io::copy(&mut (&mut input).take(LIMIT + 1), &mut snapshot)?;
+    anyhow::ensure!(
+        copied <= LIMIT,
+        "The dropped file exceeds the 200 MiB limit."
+    );
+    snapshot.flush()?;
+    let target_dir = root.join(game.mods_folder());
+    let conflicts = match &kind {
+        LocalPackageKind::Dll(dll) => core::local_dll_conflicts(&target_dir, dll)?,
+        LocalPackageKind::Zip => core::archive_conflicts(
+            snapshot.path(),
+            &target_dir,
+            None,
+            false,
+            game.mods_folder(),
+        )?,
+    };
+    Ok(PendingLocalInstall {
+        source: Arc::new(snapshot),
+        name,
+        kind,
+        root,
+        game,
+        target_dir,
+        manifest_dir,
+        conflicts,
+    })
+}
+
+#[cfg(windows)]
+fn file_drag_position(context: &egui::Context) -> Result<egui::Pos2> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut cursor = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut cursor) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("GetCursorPos failed");
+    }
+    let inner = context
+        .input(|input| input.viewport().inner_rect)
+        .context("The window position is unavailable")?;
+    Ok(drop_position_in_window(
+        egui::pos2(cursor.x as f32, cursor.y as f32),
+        inner,
+        context.pixels_per_point(),
+    ))
+}
+
+fn drop_position_in_window(
+    cursor: egui::Pos2,
+    inner: egui::Rect,
+    pixels_per_point: f32,
+) -> egui::Pos2 {
+    egui::pos2(
+        cursor.x / pixels_per_point - inner.min.x,
+        cursor.y / pixels_per_point - inner.min.y,
+    )
+}
+
+#[cfg(not(windows))]
+fn file_drag_position(context: &egui::Context) -> Result<egui::Pos2> {
+    context
+        .pointer_hover_pos()
+        .context("The pointer position is unavailable")
+}
+
+#[cfg(windows)]
+fn configure_fonts(context: &egui::Context) -> Result<()> {
+    let fonts_dir =
+        PathBuf::from(std::env::var_os("WINDIR").context("WINDIR is not set")?).join("Fonts");
+    let mut definitions = egui::FontDefinitions::default();
+    for (name, candidates) in [
+        ("chinese", &["msyh.ttc", "simsun.ttc"][..]),
+        ("symbols", &["seguisym.ttf"][..]),
+    ] {
+        let mut found = None;
+        for candidate in candidates {
+            let path = fonts_dir.join(candidate);
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    found = Some(bytes);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("Could not read {}", path.display()));
+                }
+            }
+        }
+        let bytes = found.with_context(|| format!("No system {name} font is installed"))?;
+        definitions
+            .font_data
+            .insert(name.to_owned(), egui::FontData::from_owned(bytes).into());
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            definitions
+                .families
+                .entry(family)
+                .or_default()
+                .push(name.to_owned());
+        }
+    }
+    context.set_fonts(definitions);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn configure_fonts(_context: &egui::Context) -> Result<()> {
+    Ok(())
+}
+
+fn initialize_theme(context: &egui::Context, saved: &str) -> String {
+    let theme = match saved {
+        "default" | "rusty" => saved,
+        _ => "fh2mods",
+    };
+    configure_theme(context, theme);
+    theme.to_owned()
+}
+
+fn configure_theme(context: &egui::Context, name: &str) {
+    let palette = colors::Palette::for_theme(name);
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = palette.bg;
+    visuals.panel_fill = palette.bg;
+    visuals.extreme_bg_color = palette.editor;
+    visuals.faint_bg_color = palette.panel;
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, palette.border);
+    visuals.widgets.noninteractive.fg_stroke.color = palette.fg;
+    visuals.widgets.noninteractive.bg_fill = palette.bg;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, palette.border);
+    visuals.widgets.inactive.fg_stroke.color = palette.fg;
+    visuals.widgets.inactive.bg_fill = if name == "default" || name == "rusty" {
+        palette.panel
+    } else {
+        Color32::from_rgb(21, 30, 41)
+    };
+    visuals.widgets.inactive.weak_bg_fill = visuals.widgets.inactive.bg_fill;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, palette.border);
+    visuals.widgets.hovered.fg_stroke.color = palette.fg;
+    visuals.widgets.hovered.bg_fill = palette.panel.gamma_multiply(1.18);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, palette.accent);
+    visuals.widgets.active.fg_stroke.color = palette.fg;
+    visuals.widgets.active.bg_fill = palette.select;
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, palette.accent);
+    visuals.selection.bg_fill = palette.select;
+    visuals.hyperlink_color = palette.accent;
+    let mut style = (*context.style()).clone();
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = egui::vec2(12.0, 7.0);
+    style.spacing.interact_size.y = 34.0;
+    for widget in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.corner_radius = egui::CornerRadius::same(if name == "default" || name == "rusty" {
+            5
+        } else {
+            9
+        });
+    }
+    style.visuals = visuals;
+    context.set_style(style);
+}
+
+fn split_rect(
+    ui: &mut egui::Ui,
+    id: &str,
+    rect: egui::Rect,
+    default_fraction: f32,
+    left_min: f32,
+    right_min: f32,
+    color: Color32,
+) -> (egui::Rect, egui::Rect) {
+    let id = ui.make_persistent_id(id);
+    let mut fraction = ui
+        .ctx()
+        .data_mut(|data| data.get_temp::<f32>(id).unwrap_or(default_fraction));
+    let width = rect.width().max(1.0);
+    let min = (left_min / width).min(0.5);
+    let max = (1.0 - right_min / width).max(min);
+    fraction = fraction.clamp(min, max);
+    let x = rect.left() + width * fraction;
+    let handle = egui::Rect::from_min_max(
+        egui::pos2(x - 3.0, rect.top()),
+        egui::pos2(x + 3.0, rect.bottom()),
+    );
+    let response = ui.interact(handle, id, egui::Sense::drag());
+    if response.dragged() {
+        fraction = (fraction + response.drag_delta().x / width).clamp(min, max);
+        ui.ctx().data_mut(|data| data.insert_temp(id, fraction));
+    }
+    let x = rect.left() + width * fraction;
+    ui.painter().rect_filled(
+        egui::Rect::from_min_max(
+            egui::pos2(x - 2.0, rect.top()),
+            egui::pos2(x + 2.0, rect.bottom()),
+        ),
+        0.0,
+        color,
+    );
+    if response.hovered() || response.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    (
+        egui::Rect::from_min_max(rect.min, egui::pos2(x - 5.0, rect.bottom())),
+        egui::Rect::from_min_max(egui::pos2(x + 5.0, rect.top()), rect.max),
+    )
+}
+
+fn pane_ui(ui: &mut egui::Ui, rect: egui::Rect) -> egui::Ui {
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    child
+}
+
+fn table_row(
+    ui: &mut egui::Ui,
+    widths: &[f32],
+    cells: &[(&str, Color32)],
+    selected: bool,
+    header: bool,
+    palette: colors::Palette,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(widths.iter().sum(), if header { 37.0 } else { 29.0 }),
+        egui::Sense::click(),
+    );
+    if selected {
+        ui.painter().rect_filled(rect, 0.0, palette.select);
+    } else if response.hovered() && !header {
+        ui.painter().rect_filled(rect, 0.0, palette.panel);
+    }
+    ui.painter().line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        egui::Stroke::new(0.5_f32, palette.border.gamma_multiply(0.5)),
+    );
+    let mut x = rect.left();
+    for (width, (text, color)) in widths.iter().zip(cells) {
+        let cell =
+            egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(*width, rect.height()));
+        ui.painter()
+            .with_clip_rect(cell.shrink2(egui::vec2(4.0, 0.0)))
+            .text(
+                if header {
+                    cell.center()
+                } else {
+                    egui::pos2(cell.left() + 6.0, cell.center().y)
+                },
+                if header {
+                    egui::Align2::CENTER_CENTER
+                } else {
+                    egui::Align2::LEFT_CENTER
+                },
+                text,
+                egui::TextStyle::Body.resolve(ui.style()),
+                *color,
+            );
+        x += width;
+    }
+    response
+}
+
+fn table_selection(
+    ui: &mut egui::Ui,
+    response: &egui::Response,
+    key: &str,
+    previous: Option<&str>,
+    next: Option<&str>,
+    focus_id: egui::Id,
+) -> Option<String> {
+    let pending = ui.ctx().data_mut(|data| data.get_temp::<String>(focus_id));
+    if pending.as_deref() == Some(key) {
+        response.request_focus();
+        response.scroll_to_me(None);
+        ui.ctx().data_mut(|data| data.remove::<String>(focus_id));
+        return None;
+    }
+    if response.clicked() {
+        response.request_focus();
+        ui.ctx().request_repaint();
+        return Some(key.to_owned());
+    }
+    if response.has_focus() {
+        ui.ctx().memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
+        let target = ui.input(|input| {
+            if input.key_pressed(egui::Key::ArrowDown) {
+                next
+            } else if input.key_pressed(egui::Key::ArrowUp) {
+                previous
+            } else {
+                None
+            }
+        });
+        if let Some(target) = target {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(focus_id, target.to_owned()));
+            ui.ctx().request_repaint();
+            return Some(target.to_owned());
+        }
+    }
+    None
+}
+
+fn load_texture(
+    context: &egui::Context,
+    name: &str,
+    pixels: Vec<u8>,
+    width: usize,
+    height: usize,
+) -> TextureHandle {
+    let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &pixels);
+    context.load_texture(name, image, egui::TextureOptions::LINEAR)
+}
+
+fn decode_cover(bytes: &[u8]) -> Result<DecodedCover> {
+    use std::io::Cursor;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_COVER_DIMENSION);
+    limits.max_image_height = Some(MAX_COVER_DIMENSION);
+    limits.max_alloc = Some(MAX_COVER_CACHE_BYTES as u64);
+    reader.limits(limits);
+    let rgba = reader.decode()?.to_rgba8();
+    let decoded_bytes = rgba.as_raw().len();
+    anyhow::ensure!(
+        decoded_bytes <= MAX_COVER_CACHE_BYTES,
+        "Decoded cover exceeds the 64 MiB cache limit."
+    );
+    let (width, height) = rgba.dimensions();
+    Ok(DecodedCover {
+        first: egui::ColorImage::from_rgba_unmultiplied(
+            [width as usize, height as usize],
+            rgba.as_raw(),
+        ),
+        animation: None,
+        decoded_bytes,
+    })
+}
+
+fn stream_gif_cover(
+    bytes: Vec<u8>,
+    url: &str,
+    sender: &Sender<UiEvent>,
+    context: &egui::Context,
+) -> Result<()> {
+    use image::{AnimationDecoder, ImageDecoder};
+    use std::io::Cursor;
+    let (frames_tx, frames_rx) = mpsc::sync_channel(2);
+    let mut first_receiver = Some(frames_rx);
+    loop {
+        let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(&bytes))?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_COVER_DIMENSION);
+        limits.max_image_height = Some(MAX_COVER_DIMENSION);
+        limits.max_alloc = Some(MAX_COVER_CACHE_BYTES as u64);
+        decoder.set_limits(limits)?;
+        let mut count = 0;
+        for frame in decoder.into_frames() {
+            count += 1;
+            anyhow::ensure!(
+                count <= MAX_COVER_FRAMES,
+                "GIF cover exceeds the {MAX_COVER_FRAMES}-frame limit."
+            );
+            let frame = frame?;
+            let (numerator, denominator) = frame.delay().numer_denom_ms();
+            let delay = Duration::from_millis(u64::from(numerator) / u64::from(denominator.max(1)))
+                .max(Duration::from_millis(20));
+            let rgba = frame.into_buffer();
+            let (width, height) = rgba.dimensions();
+            let scale = (ANIMATED_COVER_DIMENSION as f32 / width.max(height) as f32).min(1.0);
+            let target = (
+                ((width as f32 * scale).round() as u32).max(1),
+                ((height as f32 * scale).round() as u32).max(1),
+            );
+            let rgba = if (width, height) == target {
+                rgba
+            } else {
+                image::imageops::resize(
+                    &rgba,
+                    target.0,
+                    target.1,
+                    image::imageops::FilterType::Triangle,
+                )
+            };
+            let (width, height) = rgba.dimensions();
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [width as usize, height as usize],
+                rgba.as_raw(),
+            );
+            if let Some(receiver) = first_receiver.take() {
+                let decoded_bytes = bytes.len().saturating_add(image.pixels.len() * 4 * 4);
+                anyhow::ensure!(
+                    decoded_bytes <= MAX_COVER_CACHE_BYTES,
+                    "GIF cover exceeds the animation cache limit."
+                );
+                if sender
+                    .send(UiEvent::Cover {
+                        url: url.to_owned(),
+                        data: Ok(DecodedCover {
+                            first: image,
+                            animation: Some((delay, receiver)),
+                            decoded_bytes,
+                        }),
+                    })
+                    .is_err()
+                {
+                    return Ok(());
+                }
+                context.request_repaint();
+            } else if frames_tx.send(AnimationFrame { image, delay }).is_err() {
+                return Ok(());
+            }
+        }
+        anyhow::ensure!(count > 0, "Cover image contains no frames.");
+    }
+}
+
+fn date_key(value: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(&value.replace('Z', "+00:00"))
+        .ok()
+        .map(|date| date.timestamp())
+}
+
+#[cfg(test)]
+mod cover_tests {
+    use super::*;
+    use image::codecs::gif::GifEncoder;
+    use image::{Delay, Frame, ImageEncoder, Rgba, RgbaImage};
+
+    #[test]
+    fn cover_decoder_preserves_animated_gif_frames_and_delays() {
+        let frames = [
+            Frame::from_parts(
+                RgbaImage::from_pixel(2, 2, Rgba([255, 0, 0, 255])),
+                0,
+                0,
+                Delay::from_numer_denom_ms(40, 1),
+            ),
+            Frame::from_parts(
+                RgbaImage::from_pixel(2, 2, Rgba([0, 0, 255, 255])),
+                0,
+                0,
+                Delay::from_numer_denom_ms(70, 1),
+            ),
+        ];
+        let mut bytes = Vec::new();
+        GifEncoder::new(&mut bytes).encode_frames(frames).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            stream_gif_cover(bytes, "test", &tx, &egui::Context::default()).unwrap();
+        });
+        let UiEvent::Cover {
+            data: Ok(decoded), ..
+        } = rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("missing GIF");
+        };
+        assert_eq!(decoded.first.size, [2, 2]);
+        let (delay, frames) = decoded.animation.unwrap();
+        assert_eq!(delay, Duration::from_millis(40));
+        assert_eq!(
+            frames.recv_timeout(Duration::from_secs(5)).unwrap().delay,
+            Duration::from_millis(70)
+        );
+        assert_eq!(
+            frames.recv_timeout(Duration::from_secs(5)).unwrap().delay,
+            Duration::from_millis(40)
+        );
+        drop(frames);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn long_animation_keeps_resolution_and_uses_bounded_memory() {
+        let frame = RgbaImage::from_pixel(320, 180, Rgba([10, 20, 30, 255]));
+        let mut bytes = Vec::new();
+        GifEncoder::new(&mut bytes)
+            .encode_frames(
+                (0..130).map(|_| {
+                    Frame::from_parts(frame.clone(), 0, 0, Delay::from_numer_denom_ms(30, 1))
+                }),
+            )
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            stream_gif_cover(bytes, "test", &tx, &egui::Context::default()).unwrap();
+        });
+        let UiEvent::Cover {
+            data: Ok(decoded), ..
+        } = rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("missing GIF");
+        };
+        assert_eq!(decoded.first.size, [320, 180]);
+        assert!(decoded.decoded_bytes <= MAX_COVER_CACHE_BYTES);
+        drop(decoded);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn decodes_webp_cover() {
+        let mut bytes = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut bytes)
+            .write_image(&[255, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let decoded = decode_cover(&bytes).unwrap();
+        assert_eq!(decoded.first.size, [1, 1]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_fonts_render_chinese_and_checkmarks() {
+        let fonts = PathBuf::from(std::env::var_os("WINDIR").unwrap()).join("Fonts");
+        if !(fonts.join("msyh.ttc").exists() || fonts.join("simsun.ttc").exists())
+            || !fonts.join("seguisym.ttf").exists()
+        {
+            eprintln!("Skipping: Chinese or symbol system font is not installed");
+            return;
+        }
+        let context = egui::Context::default();
+        configure_fonts(&context).unwrap();
+        let _ = context.run(egui::RawInput::default(), |ctx| {
+            ctx.fonts(|fonts| {
+                let font = egui::FontId::proportional(14.0);
+                assert!(fonts.has_glyphs(&font, "中文"));
+                assert!(fonts.has_glyphs(&font, "✓"));
+                assert!(fonts.has_glyphs(&font, "Русский Українська"));
+            });
+        });
+    }
+}
+
+fn should_apply_saved_name(current: &str, dll_name: &str, saved: &str) -> bool {
+    !saved.is_empty()
+        && current
+            == Path::new(dll_name)
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+}
+
+fn match_catalog<'a>(catalog: &'a [CatalogMod], item: &InstalledMod) -> Option<&'a CatalogMod> {
+    let matches: Vec<_> = catalog
+        .iter()
+        .filter(|candidate| {
+            (!item.repository.is_empty()
+                && candidate.repository.eq_ignore_ascii_case(&item.repository))
+                || (candidate.dll_name.eq_ignore_ascii_case(&item.dll_name)
+                    && !candidate.dll_name.is_empty())
+                || candidate.name.eq_ignore_ascii_case(&item.name)
+        })
+        .collect();
+    if matches.len() == 1 {
+        Some(matches[0])
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn saved_theme_restores_matching_palette_and_controls_after_switching() {
+        let context = egui::Context::default();
+        for theme in ["rusty", "fh2mods", "default", "rusty"] {
+            configure_theme(&context, theme);
+            let prefs = Preferences {
+                theme: theme.to_owned(),
+                ..Preferences::default()
+            };
+            let saved = serde_json::to_vec(&prefs).unwrap();
+            let restored: Preferences = serde_json::from_slice(&saved).unwrap();
+            let reopened = egui::Context::default();
+            let active = initialize_theme(&reopened, &restored.theme);
+            let palette = colors::Palette::for_theme(&active);
+            assert_eq!(active, theme);
+            assert_eq!(reopened.style().visuals.panel_fill, palette.bg);
+            assert_eq!(reopened.style().visuals.selection.bg_fill, palette.select);
+            assert_eq!(reopened.style().visuals.hyperlink_color, palette.accent);
+            assert_eq!(
+                reopened.style().visuals.widgets.inactive.bg_fill,
+                context.style().visuals.widgets.inactive.bg_fill
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_saved_theme_consistently_uses_fh2mods() {
+        let context = egui::Context::default();
+        let active = initialize_theme(&context, "unknown");
+        let palette = colors::Palette::for_theme("fh2mods");
+        assert_eq!(active, "fh2mods");
+        assert_eq!(context.style().visuals.panel_fill, palette.bg);
+        assert_eq!(context.style().visuals.hyperlink_color, palette.accent);
+    }
+
+    #[test]
+    fn drop_position_accounts_for_window_origin_and_scaling() {
+        let inner = egui::Rect::from_min_size(egui::pos2(100.0, 200.0), egui::vec2(800.0, 600.0));
+        let position = drop_position_in_window(egui::pos2(600.0, 900.0), inner, 2.0);
+        assert_eq!(position, egui::pos2(200.0, 250.0));
+        assert!(
+            egui::Rect::from_min_max(egui::pos2(150.0, 200.0), egui::pos2(250.0, 300.0))
+                .contains(position)
+        );
+        assert!(
+            !egui::Rect::from_min_max(egui::pos2(300.0, 200.0), egui::pos2(400.0, 300.0))
+                .contains(position)
+        );
+    }
+
+    #[test]
+    fn local_package_snapshot_installs_only_to_selected_game() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("package.ZIP");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        zip.start_file(
+            "fh2-mods/sample.dll",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"fh2").unwrap();
+        zip.start_file(
+            "fh2ff-mods/sample.dll",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"ff").unwrap();
+        zip.finish().unwrap();
+        let root = temp.path().join("game");
+        fs::create_dir(&root).unwrap();
+        let pending = prepare_local_install(
+            &archive,
+            root.clone(),
+            Game::Fh2FastFurious,
+            temp.path().join("manifests"),
+        )
+        .unwrap();
+        assert!(pending.conflicts.is_empty());
+        fs::write(&archive, b"source changed").unwrap();
+        core::install_mod_archive(
+            pending.source.path(),
+            &pending.target_dir,
+            None,
+            false,
+            Some(&pending.manifest_dir),
+            false,
+            pending.game.mods_folder(),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(root.join("fh2ff-mods").join("sample.dll")).unwrap(),
+            b"ff"
+        );
+        assert!(!root.join("fh2-mods").exists());
+        assert_eq!(fs::read(&archive).unwrap(), b"source changed");
+        drop(pending);
+        assert!(archive.exists());
+    }
+
+    #[test]
+    fn dropped_dll_is_prepared_and_installed_for_each_game() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("game");
+        fs::create_dir(&root).unwrap();
+        let source = temp.path().join("example.DLL");
+        fs::write(&source, b"mod").unwrap();
+        for game in [Game::Fh2, Game::Fh2FastFurious, Game::Fh3] {
+            let pending =
+                prepare_local_install(&source, root.clone(), game, temp.path().join("state"))
+                    .unwrap();
+            assert!(pending.conflicts.is_empty());
+            let LocalPackageKind::Dll(name) = &pending.kind else {
+                panic!("expected DLL");
+            };
+            core::install_local_dll(pending.source.path(), &pending.target_dir, name, false)
+                .unwrap();
+            assert_eq!(
+                fs::read(root.join(game.mods_folder()).join("example.DLL")).unwrap(),
+                b"mod"
+            );
+            let conflict =
+                prepare_local_install(&source, root.clone(), game, temp.path().join("state"))
+                    .unwrap();
+            assert_eq!(conflict.conflicts, vec!["example.DLL"]);
+            drop(conflict);
+            assert_eq!(
+                fs::read(root.join(game.mods_folder()).join("example.DLL")).unwrap(),
+                b"mod"
+            );
+        }
+        assert_eq!(fs::read(&source).unwrap(), b"mod");
+        let bad = temp.path().join("bad.txt");
+        fs::write(&bad, b"mod").unwrap();
+        assert!(prepare_local_install(&bad, root, Game::Fh2, temp.path().join("state")).is_err());
+    }
+
+    #[test]
+    fn empty_cached_name_does_not_hide_mod_name() {
+        assert!(!should_apply_saved_name(
+            "CustomStartMenu",
+            "CustomStartMenu.dll",
+            ""
+        ));
+        assert!(should_apply_saved_name(
+            "CustomStartMenu",
+            "CustomStartMenu.dll",
+            "Custom Start Menu"
+        ));
+        assert!(!should_apply_saved_name(
+            "Platform title",
+            "CustomStartMenu.dll",
+            "Cached title"
+        ));
+    }
+
+    #[test]
+    fn table_rows_and_splitter_fill_the_available_pane() {
+        let context = egui::Context::default();
+        let mut measured = None;
+        let _ = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 700.0),
+                )),
+                ..Default::default()
+            },
+            |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    let (left, right) =
+                        split_rect(ui, "test-split", rect, 0.42, 250.0, 300.0, Color32::GRAY);
+                    let mut list = pane_ui(ui, left);
+                    let widths = [left.width() * 0.5, left.width() * 0.5];
+                    let row = table_row(
+                        &mut list,
+                        &widths,
+                        &[("Mod", Color32::WHITE), ("Version", Color32::WHITE)],
+                        false,
+                        false,
+                        colors::Palette::for_theme("fh2mods"),
+                    );
+                    measured = Some((left, right, row.rect));
+                });
+            },
+        );
+        let (left, right, row) = measured.expect("layout was rendered");
+        assert!(left.height() > 650.0 && right.height() > 650.0);
+        assert!((row.width() - left.width()).abs() < 1.0);
+        assert!((row.height() - 29.0).abs() < 1.0);
+        assert!(right.left() > left.right());
+    }
+
+    #[test]
+    fn table_arrow_keys_move_selection_and_focus() {
+        let context = egui::Context::default();
+        let mut selected = String::from("first");
+        let mut set_initial_focus = true;
+        let mut focused_second = false;
+        let mut draw = |context: &egui::Context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                let focus_id = ui.make_persistent_id("test-navigation");
+                let keys = ["first", "second", "third"];
+                for (index, key) in keys.iter().enumerate() {
+                    let response = table_row(
+                        ui,
+                        &[200.0],
+                        &[(key, Color32::WHITE)],
+                        selected == *key,
+                        false,
+                        colors::Palette::for_theme("fh2mods"),
+                    );
+                    if set_initial_focus && index == 0 {
+                        response.request_focus();
+                    }
+                    if index == 1 && response.has_focus() {
+                        focused_second = true;
+                    }
+                    if let Some(key) = table_selection(
+                        ui,
+                        &response,
+                        key,
+                        index.checked_sub(1).map(|i| keys[i]),
+                        keys.get(index + 1).copied(),
+                        focus_id,
+                    ) {
+                        selected = key;
+                    }
+                }
+            });
+            set_initial_focus = false;
+        };
+        let input = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 300.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let _ = context.run(input(vec![]), &mut draw);
+        let _ = context.run(input(vec![]), &mut draw);
+        let _ = context.run(
+            input(vec![egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            &mut draw,
+        );
+        let _ = context.run(input(vec![]), &mut draw);
+        drop(draw);
+        assert_eq!(selected, "second");
+        assert!(focused_second);
+    }
+}
