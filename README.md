@@ -19,7 +19,7 @@ This is a standalone Windows app, not a replacement for Azimuth or an in-game mo
 ## Requirements for the portable EXE
 
 - **Windows 10 or Windows 11, 64-bit (x64).** The current build is tested on Windows 11; it is not a Linux, macOS, or native ARM64 build.
-- The **complete extracted portable folder**, including `_internal`, not just the EXE.
+- A writable Windows temporary directory with enough free space to unpack the bundled runtime at startup.
 - Write access to your selected Azimuth/mod folders and your Windows user's application-data/settings locations.
 - Enough disk space for the extracted app, downloaded ZIPs, and installed mod resources.
 - An internet connection with outbound HTTPS for the shop, downloads, and update checks. Local mod/INI/log management can be used offline.
@@ -27,7 +27,9 @@ This is a standalone Windows app, not a replacement for Azimuth or an in-game mo
 
 **You do not need to install Python, PySide6, .NET, GitHub CLI, or sign in to GitHub.** The portable build includes its Python, Qt, and supporting runtimes. Administrator rights are not required for normal use.
 
-If Windows reports a missing runtime DLL, first re-extract the complete release and check that `_internal` was not removed or quarantined. If a Microsoft runtime is still missing, install Microsoft's Visual C++ Redistributable for x64. Use releases you trust; the app is not currently code-signed.
+From 0.4.0, the app is a **single self-contained EXE**: no `_internal` folder needs to be kept beside it. At startup, PyInstaller unpacks the embedded runtime/assets into a temporary folder and normally removes it on exit. This can make the first launch slower. Preferences and caches still use your Windows user's application-data/settings locations.
+
+If startup fails, check free space and permissions in your Windows temporary directory and whether security software quarantined the downloaded EXE. Use releases you trust; the app is not currently code-signed.
 
 The mod manager's requirements are separate from Azimuth's and the game's hardware/runtime requirements.
 
@@ -35,11 +37,11 @@ The mod manager's requirements are separate from Azimuth's and the game's hardwa
 
 1. Open [Releases](https://github.com/suderek22/Anthem-Mod-Loader/releases/latest).
 2. Download `AnthemModLoader-<version>-win64.zip`, not GitHub's source-code archive.
-3. Extract the ZIP to a writable folder. Keep the complete `Anthem Mod Loader` folder together.
+3. Extract the ZIP to a writable folder. It contains only `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`.
 4. Run `Anthem Mod Loader.exe`.
 5. Choose your game, browse to the folder containing `azimuth.exe`, and click **Connect**.
 
-There is no installer, and you do not need to copy this app into `fh2-mods`. To update the manager, close it and extract the new release into your app location, keeping the complete new portable folder. Language, theme, and per-game paths are stored for your Windows user.
+There is no installer, and you do not need to copy this app into `fh2-mods`. The EXE can run by itself; README and LICENSE are included as documentation. To update the manager, close it and replace it with the new release. Language, theme, and per-game paths are stored for your Windows user. If upgrading from 0.3.x, extracting 0.4.0 into a new folder avoids keeping the old `_internal` folder, which 0.4.0 does not use.
 
 ## Games and loaders
 
@@ -97,7 +99,7 @@ Use **Settings > Updates > Clear cached GitHub checks** for unwanted or invalid 
 
 In **Settings > Integrations**, click **Register FH2Mods links** to register the protocol for your Windows user. A link such as `fh2mods://fh2mods.com/mods/tire-smoke-color` opens the app, selects FH2, and asks you to confirm installation. Links are forwarded to the existing instance if it is already running.
 
-Keep the complete portable folder and register again after moving it. Only official catalog slugs are accepted; links cannot supply arbitrary commands, paths, or download URLs. Website download-button integration is planned separately.
+Register again after moving the EXE. Registration points to the persistent EXE, not its temporary unpacked runtime. Only official catalog slugs are accepted; links cannot supply arbitrary commands, paths, or download URLs. Website download-button integration is planned separately.
 
 ## Run from source and build
 
@@ -117,10 +119,10 @@ python -m unittest discover -s tests -v
 python build.py
 ```
 
-Build output is in `dist\<version>\Anthem Mod Loader`, with a ZIP and SHA-256 checksum in `dist`. Distribute the full portable folder, not just its EXE. Build output is not committed.
+Build output is in `dist\<version>\Anthem Mod Loader`, containing only the single-file EXE, README, and LICENSE. A ZIP with those three files and a local SHA-256 checksum are created in `dist`. Runtime/assets are embedded with PyInstaller's one-file mode. Build output is not committed.
 
 ## Contributing
 
-See [contribution.md](documents/contribution.md) for branch names, PR expectations, tests, and release workflow. **Every PR needs at least one approving review from a different person before merging.**
+See [contribution.md](https://github.com/suderek22/Anthem-Mod-Loader/blob/main/documents/contribution.md) for branch names, PR expectations, tests, and release workflow. **External contributors' PRs need at least one approving review from a different person.** The sole maintainer can merge their own PRs after validation without a separate reviewer.
 
-Technical details are in [TECHNICAL_SPEC.md](documents/TECHNICAL_SPEC.md); source/build dependencies are in [requirements.txt](documents/requirements.txt).
+Technical details are in [TECHNICAL_SPEC.md](https://github.com/suderek22/Anthem-Mod-Loader/blob/main/documents/TECHNICAL_SPEC.md); source/build dependencies are in [requirements.txt](https://github.com/suderek22/Anthem-Mod-Loader/blob/main/documents/requirements.txt). These developer documents remain in the repository and are not shipped in the release ZIP.

@@ -4,7 +4,7 @@ Thanks for helping improve Anthem Mod Loader. Keep changes focused and preserve 
 
 ## Branches
 
-- `main` is the stable branch. Changes reach it through reviewed pull requests, not direct feature commits.
+- `main` is the stable branch. Changes reach it through pull requests and validation, not direct feature commits.
 - Start a new branch from up-to-date `main` for each independent change.
 - Use a lowercase prefix and a short kebab-case description:
   - `feature/system-language` for a new capability.
@@ -13,6 +13,7 @@ Thanks for helping improve Anthem Mod Loader. Keep changes focused and preserve 
   - `chore/dependency-update` for maintenance or build changes.
 - Do not mix unrelated changes in one branch or reuse another contributor's branch.
 - `release_v1-dev` is the existing maintainer integration branch. It keeps its legacy name; use it only when the maintainer explicitly requests it. New contributors should follow the naming convention above.
+- `0.4x-dev` is the maintainer integration branch for 0.4.x releases. Maintainer release branches may follow `<major>.<minor>x-dev`; external contributors should use the task-specific prefixes above.
 
 ## Development
 
@@ -42,15 +43,17 @@ python -m unittest discover -s tests -v
 python build.py
 ```
 
-Do not commit the generated `build` or `dist` folders. Keep the complete portable folder when testing; moving only the EXE is not sufficient.
+Do not commit the generated `build` or `dist` folders. From 0.4.0, test the EXE by itself in a fresh folder, without adjacent runtime files. Verify that the release ZIP contains only the EXE, README, and LICENSE.
 
 ## Required review before merging
 
-**Every PR must receive at least one approving review from a different person before it is merged.** The reviewer cannot be the PR author. This applies to maintainer-authored PRs too.
+**Every external contributor's PR must receive at least one approving review from a different person before it is merged.** The reviewer cannot be the PR author; the maintainer may provide this review.
 
-An automated check or AI review does not replace the independent human review. Address requested changes and unresolved review discussions, and obtain a new approval after substantive changes invalidate an earlier review. The maintainer checks approval, test results, and merge readiness before merging.
+The sole maintainer (`suderek22`) is exempt from the separate-reviewer requirement for their own PRs. Maintainer PRs still need a description, relevant tests/build validation, and passing applicable GitHub checks before merging. This is a standing maintainer policy, not a one-time exception.
 
-This is the contribution policy. GitHub branch protection or rulesets should also enforce one approving review and dismiss stale approvals when available; documentation alone does not configure those controls.
+For external PRs, an automated check or AI review does not replace the independent human review. Address requested changes and unresolved review discussions, and obtain a new approval after substantive changes invalidate an earlier review. The maintainer checks applicable approval requirements, test results, and merge readiness before merging.
+
+This is the contribution policy. Any GitHub branch protection or rulesets should preserve the maintainer exemption while requiring external PR approval and dismissing stale approvals where supported; documentation alone does not configure those controls.
 
 ## Code and safety expectations
 
@@ -63,4 +66,4 @@ This is the contribution policy. GitHub branch protection or rulesets should als
 
 ## Releases
 
-The maintainer publishes releases after the reviewed changes are merged into `main`. The tag must match `APP_VERSION`, for example `v0.3.6`. Build from the merged source and attach the portable Windows ZIP and its SHA-256 checksum, with release notes describing changes and limitations.
+The maintainer publishes releases after validated changes are merged into `main` and external-review requirements, when applicable, are met. The tag must match `APP_VERSION`, for example `v0.4.0`. Build from the release source, verify it matches the merged tree, and attach the portable Windows ZIP containing only the EXE, README, and LICENSE. Include its SHA-256 in the release notes, together with changes and limitations.
