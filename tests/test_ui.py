@@ -21,6 +21,8 @@ from anthem_mod_loader.github import ReleaseUpdate
 from anthem_mod_loader.registry import CatalogMod, ModRequirement
 from anthem_mod_loader.platform import InstalledMod
 from anthem_mod_loader.ui.main_window import MainWindow, MAX_COVER_BYTES
+from anthem_mod_loader import theme
+from anthem_mod_loader.i18n import LANGUAGES, set_language, tr
 
 
 class WindowTests(unittest.TestCase):
@@ -34,11 +36,14 @@ class WindowTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         settings = QSettings(str(self.root / "settings.ini"), QSettings.IniFormat)
         settings_patch = patch("anthem_mod_loader.ui.main_window.QSettings", return_value=settings)
-        settings_patch.start()
+        settings_constructor = settings_patch.start()
+        settings_constructor.NoError = QSettings.NoError
         self.addCleanup(settings_patch.stop)
         self.requirements_patch = patch.object(MainWindow, "_ensure_requirements")
         self.requirements_patch.start()
         self.addCleanup(self.requirements_patch.stop)
+        self.addCleanup(set_language, "en")
+        self.addCleanup(theme.apply, self.app, "default")
         (self.root / "azimuth.exe").touch()
         (self.root / "fh2-mods").mkdir()
         (self.root / "fh2-mods" / "Sample.dll").write_bytes(b"old")
@@ -52,6 +57,86 @@ class WindowTests(unittest.TestCase):
             callback(None, error)
         else:
             callback(result, None)
+
+    def test_shop_installed_indicator_tracks_installation_and_uninstall(self):
+        self.window.catalog = [
+            CatalogMod("Sample", "", "", "", "", "Sample.dll", slug="sample"),
+            CatalogMod("Other", "", "", "", "", "Other.dll", slug="other"),
+        ]
+        self.window._sort_catalog()
+        row = next(i for i, mod in enumerate(self.window.catalog) if mod.slug == "sample")
+        item = self.window.shop_table.item(row, 0)
+        self.assertEqual(item.text(), "✓ Sample")
+        self.assertEqual(item.foreground().color().name(), theme.GREEN.lower())
+        self.assertIn("Installed", item.toolTip())
+        other = next(i for i, mod in enumerate(self.window.catalog) if mod.slug == "other")
+        self.assertEqual(self.window.shop_table.item(other, 0).text(), "Other")
+        with patch("anthem_mod_loader.ui.main_window.QMessageBox.warning", return_value=QMessageBox.Yes):
+            self.window.uninstall_selected_mod()
+        self.assertEqual(item.text(), "Sample")
+        self.assertEqual(item.toolTip(), "")
+        (self.root / "fh2-mods" / "Sample.dll").write_bytes(b"installed")
+        self.window.refresh_mods()
+        self.assertEqual(item.text(), "✓ Sample")
+        self.window.game = "Forza Horizon 3"
+        self.window._mark_installed_catalog()
+        self.assertEqual(item.text(), "Sample")
+
+    def test_settings_topics_and_saved_preferences_survive_restart(self):
+        self.assertEqual(
+            [self.window.settings_topics.item(i).text() for i in range(4)],
+            ["General", "Appearance", "Integrations", "Updates"],
+        )
+        for row in range(4):
+            self.window.settings_topics.setCurrentRow(row)
+            self.assertEqual(self.window.settings_stack.currentIndex(), row)
+        self.window.language_select.setCurrentIndex(self.window.language_select.findData("pl"))
+        self.window.theme_select.setCurrentIndex(self.window.theme_select.findData("fh2mods"))
+        with patch("anthem_mod_loader.ui.main_window.QMessageBox.information") as notice:
+            self.window.save_preferences()
+        self.assertIn("Restart", notice.call_args.args[2])
+        self.assertEqual(self.window.tabs.tabText(0), "Installed Mods")
+        saved = QSettings(str(self.root / "settings.ini"), QSettings.IniFormat)
+        with patch("anthem_mod_loader.ui.main_window.QSettings", return_value=saved):
+            restarted = MainWindow(self.root, prompt_for_install=False, automatic_checks=False)
+        self.addCleanup(restarted.close)
+        self.assertEqual(restarted.tabs.tabText(0), "Zainstalowane mody")
+        self.assertEqual(restarted.language_select.currentData(), "pl")
+        self.assertEqual(restarted.theme_select.currentData(), "fh2mods")
+        self.assertEqual(theme.BG, "#0b0f16")
+        self.assertEqual(theme.ACCENT, "#f40072")
+        self.assertIn("border-radius: 16px", self.app.styleSheet())
+        theme.apply(self.app, "default")
+        self.assertEqual(theme.BG, "#2B2D30")
+        self.assertEqual(theme.ACCENT, "#ff007d")
+
+    def test_supported_languages_translate_ui_and_dialog_buttons(self):
+        expected = {
+            "en": "Installed Mods", "pl": "Zainstalowane mody", "fr": "Mods installés",
+            "de": "Installierte Mods", "es": "Mods instalados", "zh": "已安装模组",
+        }
+        for code in LANGUAGES:
+            with self.subTest(language=code):
+                self.window.settings.setValue("language", code)
+                translated = MainWindow(self.root, prompt_for_install=False, automatic_checks=False)
+                try:
+                    self.assertEqual(translated.tabs.tabText(0), expected[code])
+                    self.assertEqual(translated.mod_count.text(), tr("{p0} mod/loader DLL(s) · {p1}", p0=1, p1="Forza Horizon 2"))
+                    dialog = QMessageBox(translated)
+                    dialog.setStandardButtons(QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel)
+                    self.assertEqual(dialog.button(QMessageBox.Yes).text().replace("&", ""), tr("Yes"))
+                    self.assertEqual(dialog.button(QMessageBox.Cancel).text().replace("&", ""), tr("Cancel"))
+                    self.assertIn("English", [translated.language_select.itemText(i) for i in range(6)])
+                finally:
+                    translated.close()
+
+    def test_preferences_save_failure_is_reported(self):
+        with patch.object(self.window.settings, "status", return_value=QSettings.AccessError), patch(
+            "anthem_mod_loader.ui.main_window.QMessageBox.warning"
+        ) as warning, patch("anthem_mod_loader.ui.main_window.QMessageBox.information") as success:
+            self.window.save_preferences()
+        self.assertEqual(warning.call_args.args[1], "Could not save preferences")
+        success.assert_not_called()
 
     def test_shop_excludes_launcher_and_sorts_creation_dates(self):
         catalog = [

@@ -15,6 +15,16 @@ At startup, the app refreshes the FH2 shop, checks installed-mod releases, and f
 
 Shop covers support animated GIFs up to 25 MiB. Animation pauses outside the shop and stops when the selection changes; downloaded cover data uses a bounded in-memory cache. Both mod tables show Author after Version. Installed-mod authors use catalog data when matched, retain it locally, and otherwise fall back to the GitHub repository owner when available.
 
+Already-installed FH2 mods have a green checkmark/title in the shop. This reflects the connected installation, including disabled mods, and refreshes after installation or removal.
+
+## Language and appearance
+
+Settings has a left-side topic selector: **General**, **Appearance**, **Integrations**, and **Updates**. General offers English, Polish, French, German, Spanish, and Chinese. Interface text and confirmation buttons use bundled AI-generated translations; missing translations fall back to English. Mod names, descriptions, logs, and upstream diagnostic details are not machine-translated.
+
+Appearance offers **Default** (the original Car Pack Studio-inspired style) and **FH2Mods** (the website's midnight surfaces, pink accents, rounded panels, and outlined controls). The native Qt theme follows the website's palette and styling without downloading website assets.
+
+Choose your language/theme, click **Save preferences**, then restart the app. Both preferences are saved for the current Windows user and restored at startup.
+
 Shop details show Author and Latest version beside Created, with clickable pink, underlined source links. Requirements at the bottom include minimum versions and checks against the connected installation: OK, missing, disabled, too old, or version unknown. These checks also appear in the selected installed mod's details when it is matched to a catalog entry. Click a requirement to select its shop entry (clearing the search filter), or open its FH2Mods page if it is not available in the shop. Azimuth requirements use the executable's file version; unsupported version constraints are reported as unverified, not satisfied.
 
 The public API can lag behind the website and omit dependencies (including EngineControl's). On selecting a shop entry or a matched installed mod, the app verifies its public FH2Mods Requirements tab in the background, using the visible requirement rows rather than compatibility notes or suggested mods. These results retain minimum versions and required/optional flags and are reused until the catalog is refreshed. Loading and lookup failures are shown explicitly: an unavailable lookup is never treated as proof that the mod has no requirements. Catalog refresh allows another attempt.

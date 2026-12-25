@@ -1,4 +1,5 @@
 from html import escape
+import re
 
 from PySide6.QtGui import QColor, QPalette, QFont
 from PySide6.QtWidgets import QApplication
@@ -14,6 +15,9 @@ SELECT = "#2E436E"
 GREEN = "#5FAD65"
 RED = "#F75464"
 ORANGE = "#E0A030"
+THEMES = ("default", "fh2mods")
+_DEFAULT_COLORS = (BG, EDITOR_BG, PANEL, BORDER, FG, FG_DIM, ACCENT, SELECT, GREEN, RED, ORANGE)
+_FH2MODS_COLORS = ("#0b0f16", "#10161e", "#101721", "#30394a", "#f5f7fa", "#94a0b2", "#f40072", "#2b1e2b", "#a2ebbb", "#ff8585", "#e9a0c4")
 
 
 def link(url: str, label: str) -> str:
@@ -54,7 +58,13 @@ QSplitter::handle {{ background: {BORDER}; }}
 """
 
 
-def apply(app: QApplication) -> None:
+def apply(app: QApplication, name: str = "default") -> None:
+    global BG, EDITOR_BG, PANEL, BORDER, FG, FG_DIM, ACCENT, SELECT, GREEN, RED, ORANGE
+    name = name if name in THEMES else "default"
+    if app.property("anthemTheme") == name:
+        return
+    colors = _FH2MODS_COLORS if name == "fh2mods" else _DEFAULT_COLORS
+    BG, EDITOR_BG, PANEL, BORDER, FG, FG_DIM, ACCENT, SELECT, GREEN, RED, ORANGE = colors
     app.setStyle("Fusion")
     palette = QPalette()
     palette.setColor(QPalette.Window, QColor(BG))
@@ -69,5 +79,29 @@ def apply(app: QApplication) -> None:
     palette.setColor(QPalette.ToolTipBase, QColor(PANEL))
     palette.setColor(QPalette.ToolTipText, QColor(FG))
     app.setPalette(palette)
-    app.setStyleSheet(STYLE)
+    replacements = dict(zip(_DEFAULT_COLORS, colors))
+    style = re.sub(r"#[0-9A-Fa-f]{6}", lambda match: replacements.get(match.group(), match.group()), STYLE)
+    if name == "fh2mods":
+        style += """
+QPushButton { background: #151e29; border: 1px solid #344051; border-radius: 10px; padding: 9px 16px; }
+QPushButton:hover { background: #1d2938; border-color: #687b94; }
+QPushButton#primary { background: #f40072; border-color: #f40072; color: white; }
+QPushButton#primary:hover { background: #d60064; border-color: #ff81b9; }
+QLineEdit, QComboBox { background: #121a26; border: 1px solid #3a4557; border-radius: 10px; padding: 8px 10px; }
+QLineEdit:focus, QComboBox:focus { border-color: #f40072; }
+QScrollArea { background: #10161e; border: 1px solid #303946; border-radius: 16px; }
+QListWidget { background: #101721; border: 1px solid #30394a; border-radius: 16px; padding: 8px; }
+QListWidget::item { border: 1px solid transparent; border-radius: 9px; padding: 10px; }
+QListWidget::item:selected { background: #2b1e2b; border-color: #633449; color: #ffb9d7; }
+QListWidget::item:hover { background: #1c2737; border-color: #344155; }
+QTabBar::tab { padding: 10px 18px; }
+QTabBar::tab:selected { color: #ff81b9; border-bottom: 3px solid #ff81b9; }
+QHeaderView::section { color: #aeb6c3; padding: 9px; }
+QTableWidget { background: #10161e; border: 1px solid #303946; border-radius: 12px; }
+QTableWidget::item { padding: 4px; }
+QToolTip { background: #101721; border: 1px solid #30394a; border-radius: 8px; padding: 6px; }
+QSplitter::handle { background: #243040; }
+"""
+    app.setStyleSheet(style)
     app.setFont(QFont("Segoe UI", 9))
+    app.setProperty("anthemTheme", name)

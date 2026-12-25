@@ -32,6 +32,10 @@ Provide a portable Windows desktop companion for FH2 Mod Platform installations.
 - Show shop Author and Latest version beside Created; render source links in the pink underlined theme and allow only HTTP(S) source links.
 - Use DLL file properties when platform versions are unavailable. Extra Options' actual mod version comes from its versioned release ZIP name, not its Azimuth compatibility tag; its installed winmm version supersedes stale cached tag values.
 - Verify selected shop/matched installed-mod requirements against the public website Requirements tab, since API snapshots can omit or lag behind website dependencies. Parse only visible requirement rows, preserve required/optional status and versions, reuse checks until catalog refresh, and discard obsolete callbacks. Bound HTTPS page downloads, validate slug/redirects, and report loading/failure instead of claiming an unverified empty list.
+- Mark shop entries matching installed FH2 mods with a green checkmark/title, including disabled mods. Reuse catalog identity matching and refresh markers on installation, removal, catalog refresh, and game changes.
+- Split Settings into left-side General, Appearance, Integrations, and Updates topics. Persist stable language/theme identifiers in Windows-user QSettings; report save failures and require restart to apply changes.
+- Bundle English-fallback interface localization for English, Polish, French, German, Spanish, and Chinese, including standard confirmation buttons and How to? instructions. Validate translated format placeholders. Leave mod metadata, logs, and upstream diagnostics unchanged.
+- Retain the original Default theme and offer a bundled FH2Mods theme using the website's midnight/pink palette, rounded surfaces, and outlined controls. Apply saved colors before constructing widgets so dynamic links and status indicators use the same palette.
 
 ## Runtime and packaging
 
@@ -47,6 +51,8 @@ Provide a portable Windows desktop companion for FH2 Mod Platform installations.
 - `anthem_mod_loader/github.py`: release lookup, semantic version comparison, safe archive validation, and update installation.
 - `anthem_mod_loader/registry.py`: HTTP catalog client and explicit schema/error handling for the FH2Mods registry.
 - `anthem_mod_loader/protocol.py`: strict mod-link parsing, portable/current-user Windows registration, and single-instance link forwarding.
+- `anthem_mod_loader/i18n.py` and bundled `assets/translations.json`: language selection, validated translations, English fallback, and Qt confirmation-button translation.
+- `anthem_mod_loader/theme.py`: shared Default/FH2Mods palettes, native Qt styling, and themed links.
 - `anthem_mod_loader/ui/`: main window, installed-mods view, shop, log viewer, and INI editor.
 
 ## Data and safety invariants

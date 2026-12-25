@@ -4,13 +4,14 @@ import sys
 from pathlib import Path
 
 from PySide6.QtGui import QIcon
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QTimer, QSettings
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from anthem_mod_loader import APP_NAME
 from anthem_mod_loader import theme
 from anthem_mod_loader.ui.main_window import MainWindow
 from anthem_mod_loader.protocol import LinkReceiver, parse_mod_link
+from anthem_mod_loader.i18n import set_language, tr
 
 
 def main() -> int:
@@ -22,13 +23,19 @@ def main() -> int:
     app = QApplication(sys.argv[:1])
     app.setApplicationName(APP_NAME)
     app.setWindowIcon(QIcon(str(Path(__file__).resolve().parent / "anthem_mod_loader" / "assets" / "anthem.ico")))
-    theme.apply(app)
+    settings = QSettings("suderek22", "AnthemModLoader")
+    try:
+        set_language(settings.value("language", "en", type=str))
+    except (OSError, ValueError) as error:
+        QMessageBox.critical(None, "Could not load application translations", str(error))
+        return 1
+    theme.apply(app, settings.value("theme", "default", type=str))
     links = [argument for argument in sys.argv[1:] if argument.casefold().startswith("fh2mods:")]
     receiver = None
     queued_links: list[str] = []
     try:
         if len(links) > 1:
-            raise ValueError("Open one FH2Mods link at a time.")
+            raise ValueError(tr('Open one FH2Mods link at a time.'))
         if links:
             parse_mod_link(links[0])
         if not smoke_test:
@@ -38,7 +45,7 @@ def main() -> int:
                 return 0
             receiver.requested.connect(queued_links.append)
     except (OSError, ValueError) as error:
-        QMessageBox.critical(None, "Could not open Anthem Mod Loader", str(error))
+        QMessageBox.critical(None, tr('Could not open Anthem Mod Loader'), str(error))
         return 1
     window = MainWindow(install_dir=install_dir, prompt_for_install=not smoke_test, automatic_checks=not smoke_test)
     app.aboutToQuit.connect(lambda: window.pool.waitForDone())
