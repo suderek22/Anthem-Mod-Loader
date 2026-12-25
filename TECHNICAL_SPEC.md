@@ -18,6 +18,7 @@ Provide a portable Windows desktop companion for FH2 Mod Platform installations.
 - Select FH2, FH2 F&F, or FH3 with independent per-game paths/version state. FH3 uses `fh3-mods` and its own platform repository; the shop is FH2-only.
 - Discover/install/update root loaders next to Azimuth: FH2 platform DWrite, FH3 platform DINPUT8 (legacy DWrite when confirmed by the FH3 log), and Extra Options winmm. Preserve root INI files and synchronize bundled loader resources without applying the mod disabled-list mechanism to root loaders.
 - Automatically refresh the shop and check mod/application releases at startup. Show the running application version and any release update link at bottom right; show successfully checked/updated mods as green Latest.
+- Obtain GitHub release tags and ZIP links through public latest-release redirects and asset pages without REST API authentication or a GitHub CLI dependency. Cache successful checks per repository for one hour, allow fresh manual checks, and persist server-specified retry delays without serving expired metadata as current.
 - Display catalog covers above the title, creation dates, and newest/oldest/name sorting; exclude launcher entries and omit the category/type columns.
 
 ## Runtime and packaging

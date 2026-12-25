@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import APP_NAME, APP_VERSION
-from ..github import GitHubError, ReleaseUpdate, download_release, latest_release
+from ..github import GitHubError, ReleaseUpdate, clear_release_cache, download_release, latest_release
 from ..logs import inspect_mod_health, latest_platform_log, read_log_excerpt
 from ..platform import (
     InstallationError,
@@ -191,7 +191,7 @@ class MainWindow(QMainWindow):
         refresh = QPushButton("Refresh")
         refresh.clicked.connect(self.refresh_all)
         check_all = QPushButton("Check all updates")
-        check_all.clicked.connect(self.check_all_updates)
+        check_all.clicked.connect(lambda: self.check_all_updates(force_refresh=True))
         self.update_all_button = QPushButton("Update all")
         self.update_all_button.setObjectName("primary")
         self.update_all_button.clicked.connect(self.update_all_mods)
@@ -362,6 +362,15 @@ class MainWindow(QMainWindow):
         save = QPushButton("Save settings")
         save.clicked.connect(self.save_preferences)
         layout.addWidget(save, 0, Qt.AlignLeft)
+        cache_note = QLabel(
+            "GitHub updates use public release pages: no token or GitHub CLI is needed. "
+            "Startup checks reuse release data for one hour. Check updates fetches fresh data."
+        )
+        cache_note.setWordWrap(True)
+        layout.addWidget(cache_note)
+        clear_cache = QPushButton("Clear cached GitHub checks")
+        clear_cache.clicked.connect(self._clear_release_cache)
+        layout.addWidget(clear_cache, 0, Qt.AlignLeft)
         notes = QLabel(
             "The manager reads the platform's native platform-disabled.txt switch list. "
             "Enable/disable changes apply at the next game launch. INI edits are saved directly to fh2-mods. "
@@ -651,7 +660,7 @@ class MainWindow(QMainWindow):
             return
 
         def check():
-            return mod.dll_name, latest_release(mod.repository, self._installed_version(mod))
+            return mod.dll_name, latest_release(mod.repository, self._installed_version(mod), force_refresh=True)
 
         def complete(result, error):
             if error:
@@ -671,7 +680,7 @@ class MainWindow(QMainWindow):
 
         self._start_worker(check, complete, f"Checking GitHub releases for {mod.name}…")
 
-    def check_all_updates(self):
+    def check_all_updates(self, force_refresh: bool = False):
         targets = [mod for mod in self.mods if mod.repository]
         if not targets:
             self.statusBar().showMessage("No installed mods have a GitHub repository configured.", 6000)
@@ -682,7 +691,7 @@ class MainWindow(QMainWindow):
             for mod in targets:
                 try:
                     results[mod.dll_name.casefold()] = latest_release(
-                        mod.repository, self._installed_version(mod)
+                        mod.repository, self._installed_version(mod), force_refresh=force_refresh
                     )
                 except GitHubError as error:
                     failures.append(f"{mod.name}: {error}")
@@ -1271,6 +1280,14 @@ class MainWindow(QMainWindow):
             self.settings.setValue("azimuth_dir", str(self.root))
         self.settings.sync()
         self.statusBar().showMessage("Settings saved.", 5000)
+
+    def _clear_release_cache(self):
+        def complete(result, error):
+            if error:
+                self._show_error("Could not clear GitHub checks", error)
+            else:
+                self.statusBar().showMessage("Cached GitHub checks cleared. Server retry delays are still respected.", 8000)
+        self._start_worker(clear_release_cache, complete, "Clearing cached GitHub checks…", context_bound=False)
 
     def _selected_mod(self) -> InstalledMod | None:
         row = self.mod_table.currentRow()

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import tempfile
+import io
 import unittest
+import urllib.error
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from anthem_mod_loader.github import has_newer_version
+from anthem_mod_loader.github import GitHubError, has_newer_version, latest_release
 from anthem_mod_loader.logs import inspect_mod_health
 from anthem_mod_loader.platform import (
     InstalledMod,
@@ -195,10 +197,83 @@ class PlatformTests(unittest.TestCase):
 
 
 class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.cache = Path(self.temp.name)
+        cache_patch = patch("anthem_mod_loader.github._cache_dir", return_value=self.cache)
+        cache_patch.start()
+        self.addCleanup(cache_patch.stop)
+
     def test_version_comparison_handles_v_prefix_and_zero_padding(self):
         self.assertTrue(has_newer_version("v1.3.0", "1.2"))
         self.assertFalse(has_newer_version("1.2.0", "v1.2"))
         self.assertFalse(has_newer_version("1.1.9", "1.2.0"))
+
+    def public_responses(self, version="1.2"):
+        return [
+            (f"https://github.com/owner/repo/releases/tag/v{version}", b""),
+            (
+                f"https://github.com/owner/repo/releases/expanded_assets/v{version}",
+                (
+                    f'<a href="/owner/repo/archive/refs/tags/v{version}.zip">Source</a>'
+                    f'<a href="https://example.org/owner/repo/releases/download/v{version}/bad.zip">Bad</a>'
+                    f'<a href="/owner/repo/releases/download/v{version}/mod%20package.zip">Mod</a>'
+                ).encode(),
+            ),
+        ]
+
+    def test_public_release_lookup_caches_links_and_manual_check_refreshes(self):
+        with patch("anthem_mod_loader.github._public_request", side_effect=self.public_responses() * 2) as request:
+            update = latest_release("owner/repo", "1.0")
+            self.assertEqual(update.version, "1.2")
+            self.assertEqual(update.asset_name, "mod package.zip")
+            self.assertIsNone(latest_release("owner/repo", "1.2"))
+            self.assertEqual(request.call_count, 2)
+            self.assertIsNotNone(latest_release("owner/repo", "1.0", force_refresh=True))
+        self.assertEqual(request.call_count, 4)
+        self.assertEqual(request.call_args_list[0].args[0], "https://github.com/owner/repo/releases/latest")
+        self.assertEqual(request.call_args_list[0].kwargs, {"method": "HEAD"})
+
+    def test_expired_release_cache_fetches_new_metadata(self):
+        with patch("anthem_mod_loader.github.time.time", return_value=100000), patch(
+            "anthem_mod_loader.github._public_request", side_effect=self.public_responses()
+        ):
+            latest_release("owner/repo", "1.0")
+        with patch("anthem_mod_loader.github.time.time", return_value=103601), patch(
+            "anthem_mod_loader.github._public_request", side_effect=self.public_responses("2.0")
+        ) as request:
+            update = latest_release("owner/repo", "1.2")
+        self.assertEqual(update.version, "2.0")
+        self.assertEqual(request.call_count, 2)
+
+    def test_public_rate_limit_blocks_repeated_requests_until_retry(self):
+        error = urllib.error.HTTPError(
+            "https://github.com/owner/repo/releases/latest", 429, "Too many requests",
+            {"Retry-After": "120"}, io.BytesIO(b""),
+        )
+        with patch("anthem_mod_loader.github.time.time", return_value=100000), patch(
+            "anthem_mod_loader.github.urllib.request.urlopen", side_effect=error
+        ) as request:
+            with self.assertRaisesRegex(GitHubError, "Retry after"):
+                latest_release("owner/repo", "1.0")
+            with self.assertRaisesRegex(GitHubError, "Retry after"):
+                latest_release("other/repo", "1.0", force_refresh=True)
+        request.assert_called_once()
+        with patch("anthem_mod_loader.github.time.time", return_value=100121), patch(
+            "anthem_mod_loader.github._public_request", side_effect=self.public_responses()
+        ):
+            self.assertIsNotNone(latest_release("owner/repo", "1.0"))
+
+    def test_forbidden_release_is_not_misreported_as_a_rate_limit(self):
+        error = urllib.error.HTTPError(
+            "https://github.com/owner/repo/releases/latest", 403, "Forbidden",
+            {}, io.BytesIO(b""),
+        )
+        with patch("anthem_mod_loader.github.urllib.request.urlopen", side_effect=error):
+            with self.assertRaisesRegex(GitHubError, "denied access"):
+                latest_release("owner/repo", "1.0")
+        self.assertFalse((self.cache / "rate-limit-public.json").exists())
 
 
 class RegistryTests(unittest.TestCase):

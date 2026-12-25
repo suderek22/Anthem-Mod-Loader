@@ -25,6 +25,12 @@ The generated application icon is used by the portable executable, main window, 
 
 Run `python build.py`. The folder `dist\<version>\Anthem Mod Loader` contains the standalone `Anthem Mod Loader.exe` and its bundled runtime. The build also creates a portable ZIP and SHA-256 checksum in `dist`. Copy the complete folder to another location to use the app.
 
+## GitHub update checks
+
+Updates use GitHub's public latest-release redirect and release asset pages, not the REST API's 60-request/hour anonymous quota. No GitHub CLI, account, token, or bundled credentials are needed.
+
+Successful release checks are cached locally for one hour and shared across mods from the same repository. Startup and Update All reuse this cache; manual **Check updates** and **Check all updates** fetch fresh data. Settings includes **Clear cached GitHub checks**. GitHub can still temporarily limit public website requests; the app reports the retry time and respects it across restarts rather than repeatedly requesting blocked resources. Cache data is never presented as a fresh check after it expires.
+
 ## Mod management and safety
 
 - The selected Azimuth directory is the only install managed by the app.
