@@ -41,7 +41,9 @@ Provide a portable Windows desktop companion for FH2 Mod Platform installations.
 ## Runtime and packaging
 
 - Source development requires Python 3.12+ and dependencies from `documents/requirements.txt`, matching Car Pack Studio's Qt-for-Python stack. The portable EXE bundles Python, Qt, and supporting runtimes; end users do not install Python, PySide6, .NET, or GitHub CLI.
-- Windows 10/11 x64 desktop UI; PyInstaller one-folder portable distribution, with no service, installer, or elevation requirement. Extract the complete folder, including `_internal`. Online features require outbound HTTPS; managing a game requires a working Azimuth installation and write access to the managed files.
+- Windows 10/11 x64 desktop UI; from 0.4.0 use PyInstaller one-file mode, with no service, installer, or elevation requirement. Embed Python, Qt, and assets in the EXE; unpack them to a writable Windows temporary directory at startup and normally clean them up on exit. No adjacent `_internal` folder is required. Online features require outbound HTTPS; managing a game requires a working Azimuth installation and write access to the managed files.
+- Ship exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE` in the release ZIP. Keep specifications, dependency manifests, and contribution guidance in the repository, with online links from the shipped README. The build must reject unexpected release-folder entries rather than accidentally shipping old runtime folders.
+- Keep persistent preferences, caches, and protocol registration separate from temporary extraction. Frozen protocol registration uses `sys.executable` so it targets the original EXE after the extracted runtime is removed.
 - Persist application preferences and per-install version/manifest metadata in the user's local application data. Platform enable state remains in the selected Azimuth installation.
 - Reuse Car Pack Studio's dark Fusion/Segoe UI styling and palette; keep this project independent of Car Pack Studio source files.
 

@@ -26,12 +26,13 @@ def main() -> int:
             "--noconfirm",
             "--clean",
             "--windowed",
+            "--onefile",
             "--icon",
             str(ROOT / "anthem_mod_loader" / "assets" / "anthem.ico"),
             "--add-data",
             str(ROOT / "anthem_mod_loader" / "assets") + ";anthem_mod_loader\\assets",
             "--distpath",
-            str(DIST / APP_VERSION),
+            str(RELEASE),
             "--name",
             "Anthem Mod Loader",
             "--specpath",
@@ -42,12 +43,16 @@ def main() -> int:
         check=True,
     )
     shutil.copy2(ROOT / "README.md", RELEASE / "README.md")
-    shutil.copytree(ROOT / "documents", RELEASE / "documents", dirs_exist_ok=True)
+    shutil.copy2(ROOT / "LICENSE", RELEASE / "LICENSE")
+    shipped = ("Anthem Mod Loader.exe", "README.md", "LICENSE")
+    if {path.name for path in RELEASE.iterdir()} != set(shipped) or any(
+        not (RELEASE / name).is_file() for name in shipped
+    ):
+        raise RuntimeError("Release must contain only Anthem Mod Loader.exe, README.md and LICENSE.")
 
     with zipfile.ZipFile(ARCHIVE, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as bundle:
-        for path in sorted(RELEASE.rglob("*")):
-            if path.is_file():
-                bundle.write(path, Path(RELEASE.name) / path.relative_to(RELEASE))
+        for name in shipped:
+            bundle.write(RELEASE / name, Path(RELEASE.name) / name)
 
     digest = hashlib.sha256(ARCHIVE.read_bytes()).hexdigest()
     (ARCHIVE.with_suffix(ARCHIVE.suffix + ".sha256")).write_text(
