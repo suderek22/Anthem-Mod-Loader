@@ -11,7 +11,7 @@ A portable desktop companion for FH2 Mod Platform installations. It can list ins
 
 The app uses PySide6 and follows Car Pack Studio's dark Qt look. Mod enable changes are written to `fh2-mods\platform-disabled.txt` and take effect the next time the game starts. INI edits update the existing file in place.
 
-At startup, the app refreshes the FH2 shop, checks installed-mod releases, and checks its own GitHub release version. Its version and update link are displayed in the bottom-right corner. The shop shows mods only, cover photos, and recorded creation dates; use the sort selector or click the Mod/Created headers to sort.
+At startup, the app refreshes the FH2 shop, checks installed-mod releases, and freshly checks its own GitHub release version. A newer app version triggers a popup offering to open its release page, once per detected version during that app session. Its version and update link are also displayed in the bottom-right corner. The shop shows mods only, cover photos, and recorded creation dates; use the sort selector or click the Mod/Created headers to sort.
 
 Shop covers support animated GIFs up to 25 MiB. Animation pauses outside the shop and stops when the selection changes; downloaded cover data uses a bounded in-memory cache. Both mod tables show Author after Version. Installed-mod authors use catalog data when matched, retain it locally, and otherwise fall back to the GitHub repository owner when available.
 
@@ -34,6 +34,12 @@ Run `python build.py`. The folder `dist\<version>\Anthem Mod Loader` contains th
 Updates use GitHub's public latest-release redirect and release asset pages, not the REST API's 60-request/hour anonymous quota. No GitHub CLI, account, token, or bundled credentials are needed.
 
 Successful release checks are cached locally for one hour and shared across mods from the same repository. Startup and Update All reuse this cache; manual **Check updates** and **Check all updates** fetch fresh data. Settings includes **Clear cached GitHub checks**. GitHub can still temporarily limit public website requests; the app reports the retry time and respects it across restarts rather than repeatedly requesting blocked resources. Cache data is never presented as a fresh check after it expires.
+
+The application's own startup version check bypasses the one-hour release cache so a newly published update can trigger its notification immediately. Server retry delays are still respected.
+
+## Development workflow
+
+Development commits are pushed to `release_v1-dev`, not `main`. Build portable distributions locally with `python build.py`. The maintainer manually creates pull requests, merges them, and publishes GitHub releases.
 
 ## Mod management and safety
 

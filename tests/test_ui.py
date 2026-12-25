@@ -12,7 +12,7 @@ from unittest.mock import patch
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 from PySide6.QtGui import QImage
 from PySide6.QtGui import QMovie
 from PySide6.QtTest import QTest
@@ -90,6 +90,39 @@ class WindowTests(unittest.TestCase):
         catalog.assert_called_once()
         mods.assert_called_once()
         app.assert_called_once()
+
+    def test_application_update_prompts_once_and_can_open_release(self):
+        release = ReleaseUpdate(
+            "suderek22/Anthem-Mod-Loader", "v0.3.0", "0.3.0",
+            "https://github.com/suderek22/Anthem-Mod-Loader/releases/download/v0.3.0/app.zip", "app.zip",
+        )
+        with patch.object(self.window, "_start_worker", side_effect=self.run_worker), patch(
+            "anthem_mod_loader.ui.main_window.APP_VERSION", "0.2.1"
+        ), patch(
+            "anthem_mod_loader.ui.main_window.latest_release", return_value=release
+        ) as check, patch(
+            "anthem_mod_loader.ui.main_window.QMessageBox.question", return_value=QMessageBox.Yes
+        ) as prompt, patch(
+            "anthem_mod_loader.ui.main_window.QDesktopServices.openUrl"
+        ) as browser:
+            self.window.check_app_update()
+            self.window.check_app_update()
+        check.assert_called_with("suderek22/Anthem-Mod-Loader", "0.2.1", force_refresh=True)
+        prompt.assert_called_once()
+        self.assertIn("0.3.0", prompt.call_args.args[2])
+        self.assertIn("0.2.1", prompt.call_args.args[2])
+        browser.assert_called_once()
+        self.assertEqual(browser.call_args.args[0].toString(), "https://github.com/suderek22/Anthem-Mod-Loader/releases/latest")
+
+    def test_current_application_does_not_prompt(self):
+        with patch.object(self.window, "_start_worker", side_effect=self.run_worker), patch(
+            "anthem_mod_loader.ui.main_window.latest_release", return_value=None
+        ), patch(
+            "anthem_mod_loader.ui.main_window.QMessageBox.question"
+        ) as prompt:
+            self.window.check_app_update()
+        prompt.assert_not_called()
+        self.assertIn("Latest", self.window.app_version_label.text())
 
     def test_cover_is_downloaded_decoded_and_cached(self):
         image = QImage(40, 20, QImage.Format_RGB32)

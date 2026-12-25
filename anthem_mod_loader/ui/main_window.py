@@ -128,6 +128,7 @@ class MainWindow(QMainWindow):
         self.selected_dll: str | None = None
         self.updates: dict[str, ReleaseUpdate] = {}
         self.latest_mods: set[str] = set()
+        self._notified_app_version: str | None = None
         self.game = self.settings.value("game", "Forza Horizon 2", type=str)
         if self.game not in GAMES:
             self.game = "Forza Horizon 2"
@@ -488,10 +489,22 @@ class MainWindow(QMainWindow):
                     f'v{APP_VERSION} · <a href="https://github.com/suderek22/Anthem-Mod-Loader/releases/latest">'
                     f'Update {result.version}</a>'
                 )
+                if self._notified_app_version != result.version:
+                    self._notified_app_version = result.version
+                    answer = QMessageBox.question(
+                        self,
+                        "Anthem Mod Loader update available",
+                        f"Anthem Mod Loader {result.version} is available.\n"
+                        f"You are running {APP_VERSION}.\n\nOpen the release download page?",
+                        QMessageBox.Yes | QMessageBox.No,
+                        QMessageBox.No,
+                    )
+                    if answer == QMessageBox.Yes:
+                        QDesktopServices.openUrl(QUrl("https://github.com/suderek22/Anthem-Mod-Loader/releases/latest"))
             else:
                 self.app_version_label.setText(f"v{APP_VERSION} · Latest")
         self._start_worker(
-            lambda: latest_release("suderek22/Anthem-Mod-Loader", APP_VERSION),
+            lambda: latest_release("suderek22/Anthem-Mod-Loader", APP_VERSION, force_refresh=True),
             complete,
             "Checking Anthem Mod Loader version…",
             context_bound=False,
