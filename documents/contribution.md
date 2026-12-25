@@ -14,16 +14,14 @@ Thanks for helping improve Anthem Mod Loader. Keep changes focused and preserve 
 - Do not mix unrelated changes in one branch or reuse another contributor's branch.
 - `release_v1-dev` is the existing maintainer integration branch. It keeps its legacy name; use it only when the maintainer explicitly requests it. New contributors should follow the naming convention above.
 - `0.4x-dev` is the maintainer integration branch for 0.4.x releases. Maintainer release branches may follow `<major>.<minor>x-dev`; external contributors should use the task-specific prefixes above.
+- `0.5.0-dev` is the maintainer integration branch for the Rust 0.5.0 rewrite.
 
 ## Development
 
-Use Windows and Python 3.12 or later. From the repository root:
+Use Windows, stable Rust for `x86_64-pc-windows-msvc`, Visual Studio Build Tools with the C++ x64 workload, and the Windows SDK. From the repository root:
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r documents\requirements.txt
-python run.py
+cargo run
 ```
 
 Use your own test installation. Do not commit game data, mod binaries, credentials, downloaded packages, build output, or machine-specific paths.
@@ -39,11 +37,11 @@ Use your own test installation. Do not commit game data, mod binaries, credentia
 7. Run tests and, for runtime/build changes, verify a portable build:
 
 ```powershell
-python -m unittest discover -s tests -v
-python build.py
+cargo test --target x86_64-pc-windows-msvc
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-Do not commit the generated `build` or `dist` folders. From 0.4.0, test the EXE by itself in a fresh folder, without adjacent runtime files. Verify that the release ZIP contains only the EXE, README, and LICENSE.
+Do not commit the generated `target`, `build`, or `dist` folders. Test the native EXE by itself in a fresh folder. Verify the version and author properties and that the release ZIP contains only the EXE, README, and LICENSE.
 
 ## Required review before merging
 
@@ -57,7 +55,7 @@ This is the contribution policy. Any GitHub branch protection or rulesets should
 
 ## Code and safety expectations
 
-- Follow the existing Python/PySide6 patterns and shared helpers.
+- Follow the existing Rust patterns and shared helpers.
 - Keep network work off the GUI thread and report errors rather than silently treating failed checks as success.
 - Validate download hosts and archive paths. Preserve existing INIs during updates.
 - Manage only the installation selected by the user. Do not alter saves or unrelated game files.
