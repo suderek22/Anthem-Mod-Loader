@@ -15,6 +15,10 @@ Provide a portable Windows desktop companion for FH2 Mod Platform installations.
 - Show a Mods Shop tab backed by `https://fh2mods.com/api/mods/v1?kind=all`. Follow pagination, display catalog details, and treat API failures or unknown response shapes as visible errors.
 - Install shop packages from supported HTTPS FH2Mods or GitHub URLs. Copy all files beneath the package's `fh2-mods` directory, including nested resource folders, while excluding platform metadata and proxy DLLs.
 - Uninstall a selected mod only after confirmation, removing its DLL, matching INI, and package resources recorded in an app-local manifest while leaving unrelated files and platform metadata untouched.
+- Select FH2, FH2 F&F, or FH3 with independent per-game paths/version state. FH3 uses `fh3-mods` and its own platform repository; the shop is FH2-only.
+- Discover/install/update root loaders next to Azimuth: FH2 platform DWrite, FH3 platform DINPUT8 (legacy DWrite when confirmed by the FH3 log), and Extra Options winmm. Preserve root INI files and synchronize bundled loader resources without applying the mod disabled-list mechanism to root loaders.
+- Automatically refresh the shop and check mod/application releases at startup. Show the running application version and any release update link at bottom right; show successfully checked/updated mods as green Latest.
+- Display catalog covers above the title, creation dates, and newest/oldest/name sorting; exclude launcher entries and omit the category/type columns.
 
 ## Runtime and packaging
 
@@ -35,8 +39,8 @@ Provide a portable Windows desktop companion for FH2 Mod Platform installations.
 
 - The selected Azimuth directory is the sole authority for managed paths; never infer paths by editing DLLs or game assets.
 - `platform-disabled.txt` is the platform's native enable switch: one DLL filename per line, case-insensitive. Preserve unrelated entries and comments when changing it.
-- Do not alter `platform-mods.txt`, loader/proxy DLLs, saves, game assets, or logs during ordinary management.
-- Only install archives after validating every destination remains under the selected Azimuth directory; refuse ambiguous, nested, or unsafe payloads and report failures to the user.
+- Do not alter `platform-mods.txt`, saves, game assets, or logs during ordinary mod management. Loader/proxy DLLs may be replaced only by explicit root-loader installation/update.
+- Only install archives after validating every destination remains under the selected Azimuth directory; preserve supported nested package resources, refuse ambiguous or unsafe payloads, and report failures to the user.
 - Never overwrite an existing mod INI during update. Track manager-installed package paths per mod so later updates remove stale bundled resources and uninstall removes only the selected mod's tracked files.
 - Log health is based on the most recent available platform session log, not the age of `platform.log` alone; absence of an explicit error is not proof that a mod initialized successfully.
 

@@ -24,6 +24,23 @@ class InstalledMod:
     enabled: bool
     ini_path: Path | None
     offline_only: bool = False
+    root_loader: bool = False
+
+
+GAMES = {
+    "Forza Horizon 2": ("fh2-mods", "Trinculo54/fh2-mod-platform"),
+    "Forza Horizon 2 F&F": ("fh2-mods", "Trinculo54/fh2-mod-platform"),
+    "Forza Horizon 3": ("fh3-mods", "Levilente/FH3_ModPlatform"),
+}
+EXTRA_OPTIONS_REPOSITORY = "RokkuDayo/ForzaHorizon2_ExtraOptions"
+
+
+def loader_definitions(game: str) -> list[tuple[str, str, str]]:
+    platform_dll = "DINPUT8.dll" if game == "Forza Horizon 3" else "DWrite.dll"
+    return [
+        (platform_dll, "FH3 Mod Platform" if game == "Forza Horizon 3" else "FH2 Mod Platform", GAMES[game][1]),
+        ("winmm.dll", "Extra Options", EXTRA_OPTIONS_REPOSITORY),
+    ]
 
 
 @dataclass
@@ -40,8 +57,6 @@ def validate_azimuth(path: str | Path) -> Path:
         raise InstallationError(f"Azimuth folder does not exist: {root}")
     if not (root / "azimuth.exe").is_file():
         raise InstallationError("Select the folder containing azimuth.exe.")
-    if not (root / "fh2-mods").is_dir():
-        raise InstallationError("This Azimuth folder does not contain an fh2-mods folder.")
     return root
 
 
@@ -80,11 +95,9 @@ def disabled_mods(mods_dir: Path) -> set[str]:
     }
 
 
-def list_installed_mods(azimuth_dir: str | Path) -> list[InstalledMod]:
+def list_installed_mods(azimuth_dir: str | Path, game: str = "Forza Horizon 2") -> list[InstalledMod]:
     root = Path(azimuth_dir).expanduser().resolve()
-    mods_dir = root / "fh2-mods"
-    if not mods_dir.is_dir():
-        raise InstallationError(f"Missing mod folder: {mods_dir}")
+    mods_dir = root / GAMES[game][0]
     known = read_metadata(mods_dir)
     disabled = disabled_mods(mods_dir)
     result: list[InstalledMod] = []
@@ -115,6 +128,22 @@ def list_installed_mods(azimuth_dir: str | Path) -> list[InstalledMod]:
                 offline_only,
             )
         )
+    for dll_name, name, repository in loader_definitions(game):
+        dll = root / dll_name
+        if game == "Forza Horizon 3" and not dll.is_file() and (root / "DWrite.dll").is_file():
+            # Legacy FH3 packages used DWrite; do not mistake a known FH2 loader for FH3.
+            log = mods_dir / "platform.log"
+            if log.is_file() and "loaded as dwrite.dll" in log.read_text(encoding="utf-8", errors="replace").casefold():
+                dll = root / "DWrite.dll"
+        if dll.is_file():
+            ini = root / (("FH3_ExtraOptions.ini" if game == "Forza Horizon 3" else "FH2_ExtraOptions.ini") if dll_name == "winmm.dll" else f"{dll.stem}.ini")
+            version = ""
+            log = mods_dir / "platform.log"
+            if dll_name != "winmm.dll" and log.is_file():
+                match = re.search(r"FH[23] Mod Platform ([0-9.]+)", log.read_text(encoding="utf-8", errors="replace"))
+                if match:
+                    version = match.group(1)
+            result.append(InstalledMod(dll.name, name, version, "Azimuth root loader", repository, True, ini if ini.is_file() else None, root_loader=True))
     return result
 
 
@@ -149,7 +178,7 @@ def save_ini(path: Path, text: str) -> None:
     _atomic_write(path, text.encode("utf-8"))
 
 
-def uninstall_mod(mods_dir: Path, dll_name: str, manifest_dir: Path | None = None) -> list[Path]:
+def uninstall_mod(mods_dir: Path, dll_name: str, manifest_dir: Path | None = None, ini_path: Path | None = None) -> list[Path]:
     if Path(dll_name).name != dll_name or not dll_name.casefold().endswith(".dll"):
         raise ValueError("A mod uninstall must use a DLL filename.")
     dll = mods_dir / dll_name
@@ -170,6 +199,10 @@ def uninstall_mod(mods_dir: Path, dll_name: str, manifest_dir: Path | None = Non
     )
     if ini:
         candidates.add(PurePosixPath(ini.name))
+    if ini_path:
+        if ini_path.parent.resolve() != mods_dir.resolve() or ini_path.suffix.casefold() != ".ini":
+            raise ValueError("The selected INI must be adjacent to the mod DLL.")
+        candidates.add(PurePosixPath(ini_path.name))
     candidates.update(PurePosixPath(item) for item in owned)
     removed: list[Path] = []
     for relative in sorted(candidates, key=lambda item: (len(item.parts), str(item).casefold())):
@@ -228,7 +261,7 @@ _PLATFORM_FILES = {
     "platform-files.txt",
     "platform-language.ini",
 }
-_PROXY_DLLS = {"dwrite.dll", "d3dcompiler_47.dll", "winmm.dll"}
+_PROXY_DLLS = {"dwrite.dll", "d3dcompiler_47.dll", "winmm.dll", "dinput8.dll"}
 
 
 def _manifest_path(manifest_dir: Path, dll_name: str) -> Path:
@@ -287,6 +320,8 @@ def _remove_empty_parents(start: Path, root: Path) -> None:
 def _package_payload(
     archive: zipfile.ZipFile,
     required_dll: str | None,
+    root_loader: bool = False,
+    mod_folder: str = "fh2-mods",
 ) -> tuple[dict[str, tuple[zipfile.ZipInfo, PurePosixPath, bool]], str]:
     files: dict[str, tuple[zipfile.ZipInfo, PurePosixPath, bool]] = {}
     root_dlls: dict[str, tuple[zipfile.ZipInfo, PurePosixPath, bool]] = {}
@@ -304,11 +339,32 @@ def _package_payload(
         parts = _safe_archive_parts(info.filename)
         if not parts:
             continue
-        if parts[-1].casefold() in _PROXY_DLLS:
+        companion = root_loader and parts[-1].casefold() == "d3dcompiler_47.dll"
+        if parts[-1].casefold() in _PROXY_DLLS and not (root_loader and parts[-1].casefold() == (required_dll or "").casefold()) and not companion:
             continue
         folded = [part.casefold() for part in parts]
-        if "fh2-mods" in folded:
-            marker = folded.index("fh2-mods")
+        if root_loader:
+            if (required_dll or "").casefold() == "winmm.dll" and "mods" in folded:
+                relative = PurePosixPath(*parts[folded.index("mods"):])
+            elif mod_folder in folded:
+                relative = PurePosixPath(*parts[folded.index(mod_folder):])
+                if relative.name.casefold() in _PLATFORM_FILES and relative.suffix.casefold() != ".ini":
+                    continue
+            elif parts[-1].casefold() == (required_dll or "").casefold() or companion or (
+                len(parts) <= 2 and parts[-1].casefold().endswith(".ini")
+            ):
+                relative = PurePosixPath(parts[-1])
+            else:
+                continue
+            key = relative.as_posix().casefold()
+            if key in files:
+                raise ValueError(f"Archive contains duplicate package path: {relative}")
+            entry = (info, relative, len(relative.parts) == 1 and relative.name.casefold() == (required_dll or "").casefold())
+            files[key] = entry
+            if entry[2]:
+                root_dlls[key] = entry
+        elif mod_folder in folded:
+            marker = folded.index(mod_folder)
             relative_parts = parts[marker + 1 :]
             if not relative_parts:
                 continue
@@ -350,11 +406,14 @@ def _package_payload(
     selected: dict[str, tuple[zipfile.ZipInfo, PurePosixPath, bool]] = {}
     for key, entry in files.items():
         info, relative, is_primary = entry
-        is_nested_asset = len(relative.parts) > 1 and "fh2-mods" in [
+        is_nested_asset = len(relative.parts) > 1 and mod_folder in [
             part.casefold() for part in _safe_archive_parts(info.filename)
         ]
         is_related_ini = relative.suffix.casefold() == ".ini" and Path(relative.name).stem.casefold() == primary_stem
-        if key == primary_key or is_nested_asset or is_related_ini:
+        if root_loader or key == primary_key or is_nested_asset or is_related_ini or (
+            mod_folder in [part.casefold() for part in _safe_archive_parts(info.filename)]
+            and not is_primary
+        ):
             selected[key] = entry
     if primary_key not in selected:
         selected[primary_key] = primary
@@ -367,11 +426,13 @@ def install_mod_archive(
     required_dll: str | None = None,
     overwrite_dll: bool = False,
     manifest_dir: Path | None = None,
+    root_loader: bool = False,
+    mod_folder: str = "fh2-mods",
 ) -> InstallResult:
     if required_dll and (Path(required_dll).name != required_dll or not required_dll.casefold().endswith(".dll")):
         raise ValueError("The requested mod must be a DLL filename.")
     with zipfile.ZipFile(archive_path) as archive:
-        selected, primary_dll = _package_payload(archive, required_dll)
+        selected, primary_dll = _package_payload(archive, required_dll, root_loader, mod_folder)
         previous = _read_asset_manifest(manifest_dir, primary_dll) if manifest_dir else set()
         targets = {
             key: _safe_target_path(mods_dir, entry[1])

@@ -12,7 +12,7 @@ from anthem_mod_loader import APP_VERSION
 
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "dist"
-RELEASE = DIST / "Anthem Mod Loader"
+RELEASE = DIST / APP_VERSION / "Anthem Mod Loader"
 ARCHIVE = DIST / f"AnthemModLoader-{APP_VERSION}-win64.zip"
 
 
@@ -26,6 +26,12 @@ def main() -> int:
             "--noconfirm",
             "--clean",
             "--windowed",
+            "--icon",
+            str(ROOT / "anthem_mod_loader" / "assets" / "anthem.ico"),
+            "--add-data",
+            str(ROOT / "anthem_mod_loader" / "assets") + ";anthem_mod_loader\\assets",
+            "--distpath",
+            str(DIST / APP_VERSION),
             "--name",
             "Anthem Mod Loader",
             "--specpath",

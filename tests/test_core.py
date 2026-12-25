@@ -164,6 +164,35 @@ class PlatformTests(unittest.TestCase):
         )
         self.assertFalse((self.mods / "HonkHonk").exists())
 
+    def test_root_loader_install_preserves_config_and_ignores_other_proxy_dlls(self):
+        archive = self.root / "loader.zip"
+        config = self.root / "FH2_ExtraOptions.ini"
+        config.write_text("custom=1", encoding="utf-8")
+        with zipfile.ZipFile(archive, "w") as output:
+            output.writestr("winmm.dll", b"loader")
+            output.writestr("DWrite.dll", b"other loader")
+            output.writestr("FH2_ExtraOptions.ini", b"default=1")
+            output.writestr("mods/Forza Horizon 2/Feature/plugins/Feature.dll", b"plugin")
+        result = install_mod_archive(
+            archive, self.root, "winmm.dll", root_loader=True,
+            manifest_dir=self.root / "manifests",
+        )
+        self.assertEqual((self.root / "winmm.dll").read_bytes(), b"loader")
+        self.assertFalse((self.root / "DWrite.dll").exists())
+        self.assertFalse((self.mods / "winmm.dll").exists())
+        self.assertEqual(config.read_text(encoding="utf-8"), "custom=1")
+        self.assertIn("mods/Forza Horizon 2/Feature/plugins/Feature.dll", result.files)
+
+    def test_game_discovery_separates_fh3_mods_and_root_platform(self):
+        (self.root / "DWrite.dll").write_bytes(b"fh2")
+        (self.root / "DINPUT8.dll").write_bytes(b"fh3")
+        fh3 = self.root / "fh3-mods"
+        fh3.mkdir()
+        (fh3 / "Third.dll").write_bytes(b"mod")
+        mods = list_installed_mods(self.root, "Forza Horizon 3")
+        self.assertEqual({mod.dll_name for mod in mods}, {"Third.dll", "DINPUT8.dll"})
+        self.assertTrue(next(mod for mod in mods if mod.dll_name == "DINPUT8.dll").root_loader)
+
 
 class ReleaseTests(unittest.TestCase):
     def test_version_comparison_handles_v_prefix_and_zero_padding(self):

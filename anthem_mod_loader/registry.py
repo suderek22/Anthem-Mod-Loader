@@ -29,6 +29,8 @@ class CatalogMod:
     category: str = ""
     canonical_url: str = ""
     requirements: tuple[str, ...] = ()
+    published_at: str = ""
+    cover_url: str = ""
 
 
 def _first(item: dict, *keys: str) -> str:
@@ -141,6 +143,15 @@ def fetch_catalog(url: str = DEFAULT_REGISTRY_URL) -> list[CatalogMod]:
                     category=_first(item, "category"),
                     canonical_url=_first(item, "canonicalUrl", "canonical_url"),
                     requirements=_requirements(item),
+                    published_at=_first(item, "publishedAt", "createdAt"),
+                    cover_url=next(
+                        (
+                            screenshot["src"]
+                            for screenshot in item.get("screenshots", [])
+                            if isinstance(screenshot, dict) and isinstance(screenshot.get("src"), str)
+                        ),
+                        "",
+                    ) if isinstance(item.get("screenshots", []), list) else "",
                 )
             )
         pagination = payload.get("pagination")

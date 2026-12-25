@@ -5,15 +5,19 @@ import json
 import os
 import tempfile
 import zipfile
+import urllib.error
+import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
+from datetime import datetime
 
-from PySide6.QtCore import QObject, QRunnable, QSettings, QStandardPaths, QThreadPool, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices
+from PySide6.QtCore import QObject, QRunnable, QSettings, QStandardPaths, QThreadPool, Qt, QUrl, Signal, QTimer
+from PySide6.QtGui import QColor, QDesktopServices, QPixmap, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QDialog,
+    QComboBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -42,6 +46,8 @@ from ..platform import (
     set_mod_enabled,
     uninstall_mod,
     validate_azimuth,
+    GAMES,
+    loader_definitions,
 )
 from ..registry import CatalogMod, DEFAULT_REGISTRY_URL, RegistryError, fetch_catalog
 from .. import theme
@@ -106,7 +112,7 @@ class IniEditor(QDialog):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, install_dir: str | Path | None = None, prompt_for_install: bool = True):
+    def __init__(self, install_dir: str | Path | None = None, prompt_for_install: bool = True, automatic_checks: bool = True):
         super().__init__()
         self.settings = QSettings("suderek22", "AnthemModLoader")
         self.pool = QThreadPool.globalInstance()
@@ -114,12 +120,19 @@ class MainWindow(QMainWindow):
         self.mods: list[InstalledMod] = []
         self.selected_dll: str | None = None
         self.updates: dict[str, ReleaseUpdate] = {}
+        self.latest_mods: set[str] = set()
+        self.game = self.settings.value("game", "Forza Horizon 2", type=str)
+        if self.game not in GAMES:
+            self.game = "Forza Horizon 2"
+        self._cover_cache: dict[str, bytes] = {}
+        self._cover_pending: set[str] = set()
         self.catalog: list[CatalogMod] = []
         self.version_overrides: dict[str, str] = {}
         self.mod_overrides: dict[str, dict[str, str]] = {}
         self._workers: list[Worker] = []
 
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
+        self.setWindowIcon(QIcon(str(Path(__file__).resolve().parent.parent / "assets" / "anthem.ico")))
         self.resize(1180, 760)
         self._build_ui()
         self._load_preferences(install_dir)
@@ -127,6 +140,8 @@ class MainWindow(QMainWindow):
             self.refresh_all()
         elif prompt_for_install:
             self.choose_installation()
+        if automatic_checks:
+            QTimer.singleShot(0, self._startup_checks)
 
     def _build_ui(self):
         root_widget = QWidget()
@@ -156,11 +171,22 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.tabs, 1)
         self.setCentralWidget(root_widget)
         self.statusBar().showMessage("Choose your Azimuth installation to get started.")
+        self.app_version_label = QLabel(f"v{APP_VERSION}")
+        self.app_version_label.setOpenExternalLinks(True)
+        self.statusBar().addPermanentWidget(self.app_version_label)
 
     def _mods_page(self) -> QWidget:
         page = QWidget()
         outer = QVBoxLayout(page)
         toolbar = QHBoxLayout()
+        self.game_select = QComboBox()
+        self.game_select.addItems(list(GAMES))
+        self.game_select.setCurrentText(self.game)
+        self.game_select.currentTextChanged.connect(self._change_game)
+        toolbar.addWidget(self.game_select)
+        install_loader = QPushButton("Install loader")
+        install_loader.clicked.connect(self.install_loader)
+        toolbar.addWidget(install_loader)
         self.mod_count = QLabel("No installation connected")
         refresh = QPushButton("Refresh")
         refresh.clicked.connect(self.refresh_all)
@@ -253,18 +279,33 @@ class MainWindow(QMainWindow):
         self.shop_search.setPlaceholderText("Search mods, category, or summary…")
         self.shop_search.textChanged.connect(self._filter_shop)
         layout.addWidget(self.shop_search)
+        self.shop_sort = QComboBox()
+        self.shop_sort.addItems(["Newest first", "Oldest first", "Name A–Z", "Name Z–A"])
+        self.shop_sort.currentIndexChanged.connect(self._sort_catalog)
+        layout.addWidget(self.shop_sort)
         split = QSplitter(Qt.Horizontal)
-        self.shop_table = QTableWidget(0, 4)
-        self.shop_table.setHorizontalHeaderLabels(["Mod", "Version", "Category", "Type"])
+        self.shop_table = QTableWidget(0, 3)
+        self.shop_table.setHorizontalHeaderLabels(["Mod", "Version", "Created"])
         self.shop_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.shop_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.shop_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.shop_table.verticalHeader().setVisible(False)
         self.shop_table.horizontalHeader().setStretchLastSection(True)
         self.shop_table.itemSelectionChanged.connect(self._select_catalog_mod)
+        self.shop_table.horizontalHeader().sectionClicked.connect(
+            lambda column: self.shop_sort.setCurrentIndex(
+                (3 if self.shop_sort.currentIndex() == 2 else 2) if column == 0
+                else (1 if self.shop_sort.currentIndex() == 0 else 0)
+            ) if column in (0, 2) else None
+        )
         split.addWidget(self.shop_table)
         info = QWidget()
         info_layout = QVBoxLayout(info)
+        self.shop_cover = QLabel()
+        self.shop_cover.setAlignment(Qt.AlignCenter)
+        self.shop_cover.setMinimumHeight(180)
+        self.shop_cover.setMaximumHeight(260)
+        info_layout.addWidget(self.shop_cover)
         self.shop_title = QLabel("Select a catalog mod")
         self.shop_title.setStyleSheet("font-size: 16pt; font-weight: 600;")
         self.shop_description = QLabel("")
@@ -281,6 +322,8 @@ class MainWindow(QMainWindow):
         self.install_button.setEnabled(False)
         self.install_button.clicked.connect(self.install_catalog_selection)
         info_layout.addWidget(self.shop_title)
+        self.shop_created = QLabel("")
+        info_layout.addWidget(self.shop_created)
         info_layout.addWidget(self.shop_description)
         info_layout.addWidget(self.shop_repository)
         info_layout.addWidget(self.shop_requirements)
@@ -330,7 +373,7 @@ class MainWindow(QMainWindow):
         return page
 
     def _load_preferences(self, install_dir: str | Path | None):
-        value = str(install_dir or self.settings.value("azimuth_dir", "", type=str)).strip()
+        value = str(install_dir or self.settings.value(f"azimuth_dir/{self.game}", self.settings.value("azimuth_dir", "", type=str), type=str)).strip()
         self.path_edit.setText(value)
         self.registry_edit.setText(self._configured_registry_url())
         if value:
@@ -341,14 +384,16 @@ class MainWindow(QMainWindow):
             except InstallationError:
                 self.root = None
 
-    def _start_worker(self, function, callback, message: str):
+    def _start_worker(self, function, callback, message: str, context_bound: bool = True):
         worker = Worker(function)
         self._workers.append(worker)
+        context = (self.root, self.game)
 
         def finished(result, error):
             if worker in self._workers:
                 self._workers.remove(worker)
-            callback(result, error)
+            if not context_bound or context == (self.root, self.game):
+                callback(result, error)
 
         worker.signals.finished.connect(finished)
         self.statusBar().showMessage(message)
@@ -362,7 +407,86 @@ class MainWindow(QMainWindow):
             self.path_edit.setText(os.path.normpath(folder))
             self.apply_installation()
 
+    def _mods_dir(self) -> Path:
+        if not self.root:
+            raise InstallationError("Select an Azimuth installation first.")
+        return self.root / GAMES[self.game][0]
+
+    def _change_game(self, game: str):
+        if getattr(self, "_installing", False):
+            self.game_select.blockSignals(True)
+            self.game_select.setCurrentText(self.game)
+            self.game_select.blockSignals(False)
+            QMessageBox.warning(self, "Install in progress", "Wait for the current installation to finish.")
+            return
+        self.game = game
+        self.settings.setValue("game", game)
+        self.root = None
+        self.updates.clear()
+        self.latest_mods.clear()
+        self.selected_dll = None
+        self._load_preferences(None)
+        self.tabs.setTabEnabled(1, game == "Forza Horizon 2")
+        self.refresh_all()
+        if self.root:
+            self.check_all_updates()
+
+    def _startup_checks(self):
+        self.tabs.setTabEnabled(1, self.game == "Forza Horizon 2")
+        self.refresh_catalog()
+        if self.root:
+            self.check_all_updates()
+        self.check_app_update()
+
+    def check_app_update(self):
+        def complete(result, error):
+            if error:
+                self.app_version_label.setText(f"v{APP_VERSION} · Update check failed")
+                self.app_version_label.setToolTip(str(error))
+            elif result:
+                self.app_version_label.setText(
+                    f'v{APP_VERSION} · <a href="https://github.com/suderek22/Anthem-Mod-Loader/releases/latest">'
+                    f'Update {result.version}</a>'
+                )
+            else:
+                self.app_version_label.setText(f"v{APP_VERSION} · Latest")
+        self._start_worker(
+            lambda: latest_release("suderek22/Anthem-Mod-Loader", APP_VERSION),
+            complete,
+            "Checking Anthem Mod Loader version…",
+            context_bound=False,
+        )
+
+    def install_loader(self):
+        if not self.root:
+            QMessageBox.warning(self, "No installation", "Connect an Azimuth folder first.")
+            return
+        choices = loader_definitions(self.game)
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Install Azimuth loader")
+        layout = QVBoxLayout(dialog)
+        choice = QComboBox()
+        choice.addItems([f"{name} ({dll})" for dll, name, _ in choices])
+        layout.addWidget(choice)
+        layout.addWidget(QLabel("Installs next to azimuth.exe. Existing INI files are preserved."))
+        button = QPushButton("Download and install")
+        button.clicked.connect(dialog.accept)
+        layout.addWidget(button)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        dll, name, repository = choices[choice.currentIndex()]
+        mod = InstalledMod(dll, name, "", "", repository, True, None, root_loader=True)
+        def complete(update, error):
+            if error:
+                self._show_error("Loader download failed", error)
+            elif update:
+                self._run_updates([(mod, update)])
+        self._start_worker(lambda: latest_release(repository, None), complete, f"Finding {name} release…")
+
     def apply_installation(self):
+        if getattr(self, "_installing", False):
+            QMessageBox.warning(self, "Install in progress", "Wait for the current installation to finish.")
+            return
         try:
             self.root = validate_azimuth(self.path_edit.text())
         except (InstallationError, OSError) as error:
@@ -371,6 +495,9 @@ class MainWindow(QMainWindow):
             return
         self.path_edit.setText(str(self.root))
         self.settings.setValue("azimuth_dir", str(self.root))
+        self.settings.setValue(f"azimuth_dir/{self.game}", str(self.root))
+        self.updates.clear()
+        self.latest_mods.clear()
         self._load_install_state()
         self.refresh_all()
 
@@ -386,7 +513,7 @@ class MainWindow(QMainWindow):
             self._show_mod(None)
             return
         try:
-            self.mods = list_installed_mods(self.root)
+            self.mods = list_installed_mods(self.root, self.game)
         except (InstallationError, OSError) as error:
             self.statusBar().showMessage(str(error), 8000)
             return
@@ -400,7 +527,7 @@ class MainWindow(QMainWindow):
             if not mod.repository:
                 mod.repository = cached.get("repository", "")
             mod.version = self.version_overrides.get(key, cached.get("version", mod.version))
-        log_path = latest_platform_log(self.root / "fh2-mods")
+        log_path = latest_platform_log(self._mods_dir())
         self.mod_table.setRowCount(len(self.mods))
         for row, mod in enumerate(self.mods):
             health = inspect_mod_health(log_path, mod)
@@ -408,7 +535,9 @@ class MainWindow(QMainWindow):
                 health.status
             ]
             update = self.updates.get(mod.dll_name.casefold())
-            update_text = f"New {update.version}" if update else ("Check" if mod.repository else "—")
+            update_text = f"New {update.version}" if update else (
+                "Latest" if mod.dll_name.casefold() in self.latest_mods else ("Check" if mod.repository else "—")
+            )
             for column, text in enumerate((mod.name, mod.version or "—", state, update_text)):
                 item = QTableWidgetItem(text)
                 if column == 2:
@@ -424,10 +553,12 @@ class MainWindow(QMainWindow):
                 if column == 3 and update:
                     item.setForeground(QColor(theme.ORANGE))
                     item.setToolTip(f"Version {update.version} is available.")
+                elif column == 3 and update_text == "Latest":
+                    item.setForeground(QColor(theme.GREEN))
                 self.mod_table.setItem(row, column, item)
             self.mod_table.item(row, 0).setData(Qt.UserRole, mod.dll_name)
         self.mod_table.resizeColumnsToContents()
-        self.mod_count.setText(f"{len(self.mods)} mod DLL(s) in {self.root / 'fh2-mods'}")
+        self.mod_count.setText(f"{len(self.mods)} mod/loader DLL(s) · {self.game}")
         if self.selected_dll:
             match = next((i for i, mod in enumerate(self.mods) if mod.dll_name.casefold() == self.selected_dll.casefold()), None)
             if match is not None:
@@ -452,6 +583,7 @@ class MainWindow(QMainWindow):
         available = mod is not None
         for button in (self.toggle_button, self.check_button, self.uninstall_button):
             button.setEnabled(available)
+        self.toggle_button.setEnabled(bool(mod and not mod.root_loader))
         self.ini_button.setEnabled(bool(available and mod.ini_path))
         update = self.updates.get(mod.dll_name.casefold()) if mod else None
         self.update_button.setEnabled(bool(update))
@@ -472,7 +604,7 @@ class MainWindow(QMainWindow):
         else:
             self.mod_repo.setText("")
         if mod:
-            log_path = latest_platform_log(self.root / "fh2-mods") if self.root else None
+            log_path = latest_platform_log(self._mods_dir()) if self.root else None
             health = inspect_mod_health(log_path, mod)
             color = {"OK": theme.GREEN, "WARNING": theme.RED, "CHECK": theme.ORANGE, "UNKNOWN": theme.FG_DIM, "OFF": theme.FG_DIM}[health.status]
             detail = health.summary
@@ -495,10 +627,10 @@ class MainWindow(QMainWindow):
 
     def toggle_selected_mod(self):
         mod = self._selected_mod()
-        if not mod or not self.root:
+        if not mod or not self.root or mod.root_loader:
             return
         try:
-            set_mod_enabled(self.root / "fh2-mods", mod.dll_name, not mod.enabled)
+            set_mod_enabled(self._mods_dir(), mod.dll_name, not mod.enabled)
         except (OSError, ValueError) as error:
             QMessageBox.critical(self, "Could not change mod state", str(error))
             return
@@ -527,9 +659,11 @@ class MainWindow(QMainWindow):
                 return
             dll_name, update = result
             if update:
+                self.latest_mods.discard(dll_name.casefold())
                 self.updates[dll_name.casefold()] = update
                 self.statusBar().showMessage(f"{update.version} is available for {mod.name}.", 8000)
             else:
+                self.latest_mods.add(dll_name.casefold())
                 self.updates.pop(dll_name.casefold(), None)
                 self.statusBar().showMessage(f"{mod.name} is up to date.", 6000)
             self._show_mod(self._selected_mod())
@@ -563,6 +697,9 @@ class MainWindow(QMainWindow):
             for key, value in found.items():
                 if value is None:
                     self.updates.pop(key, None)
+                    self.latest_mods.add(key)
+                else:
+                    self.latest_mods.discard(key)
             self.refresh_mods()
             update_count = sum(value is not None for value in found.values())
             text = f"Checked {len(found)} repository-backed mod(s); {update_count} update(s) available."
@@ -579,22 +716,27 @@ class MainWindow(QMainWindow):
             return
 
         def check():
-            results, failures = [], []
+            results, failures, latest = [], [], []
             for mod in targets:
                 try:
                     update = latest_release(mod.repository, self._installed_version(mod))
                     if update:
                         results.append((mod, update))
+                    else:
+                        latest.append(mod.dll_name.casefold())
                 except GitHubError as error:
                     failures.append(f"{mod.name}: {error}")
-            return results, failures
+            return results, failures, latest
 
         def complete(result, error):
             if error:
                 self._show_error("Update check failed", error)
                 return
-            available, failures = result
+            available, failures, latest = result
+            self.latest_mods.update(latest)
             self.updates = {mod.dll_name.casefold(): update for mod, update in available}
+            for mod, _ in available:
+                self.latest_mods.discard(mod.dll_name.casefold())
             self.refresh_mods()
             if not available:
                 if failures:
@@ -648,8 +790,14 @@ class MainWindow(QMainWindow):
         root = self.root
         if not root:
             return
-        mods_dir = root / "fh2-mods"
+        mods_dir = self._mods_dir()
+        mod_folder = GAMES[self.game][0]
+        loaders = loader_definitions(self.game)
         manifest_dir = self._manifest_dir()
+        if getattr(self, "_installing", False):
+            self.statusBar().showMessage("An installation is already running.", 6000)
+            return
+        self._installing = True
 
         def install_updates():
             successes, failures = [], []
@@ -661,10 +809,15 @@ class MainWindow(QMainWindow):
                     download_release(update, archive)
                     result = install_mod_archive(
                         archive,
-                        mods_dir,
-                        mod.dll_name,
+                        root if mod.root_loader else mods_dir,
+                        next(
+                            (dll for dll, _, repo in loaders if mod.root_loader and repo.casefold() == mod.repository.casefold()),
+                            mod.dll_name,
+                        ),
                         overwrite_dll=True,
-                        manifest_dir=manifest_dir,
+                        manifest_dir=manifest_dir / "loaders" if mod.root_loader else manifest_dir,
+                        root_loader=mod.root_loader,
+                        mod_folder=mod_folder,
                     )
                     successes.append((mod, update, result))
                 except (
@@ -681,21 +834,28 @@ class MainWindow(QMainWindow):
             return successes, failures
 
         def complete(result, error):
+            self._installing = False
             if error:
                 self._show_error("Could not install mod updates", error)
                 return
             successes, failures = result
-            for mod, update, _ in successes:
-                key = mod.dll_name.casefold()
+            for mod, update, installed in successes:
+                key = installed.installed[0].casefold()
                 self.version_overrides[key] = update.version
                 cached = self.mod_overrides.setdefault(key, {})
                 cached["version"] = update.version
-                self.updates.pop(key, None)
+                self.updates.pop(mod.dll_name.casefold(), None)
+                self.latest_mods.add(key)
             if successes:
                 self._save_install_state()
                 names = ", ".join(f"{mod.name} {update.version}" for mod, update, _ in successes)
                 self.update_message.setText(
                     f"Update successful: {names}. Restart the game to load the updated files."
+                    + (
+                        " The legacy DWrite.dll was left untouched; review it before launching FH3."
+                        if any(mod.dll_name.casefold() != installed.installed[0].casefold() for mod, _, installed in successes)
+                        else ""
+                    )
                 )
                 self.update_message.show()
                 self.tabs.setCurrentIndex(0)
@@ -723,6 +883,9 @@ class MainWindow(QMainWindow):
         )
 
     def uninstall_selected_mod(self):
+        if getattr(self, "_installing", False):
+            QMessageBox.warning(self, "Install in progress", "Wait for the current installation to finish.")
+            return
         mod = self._selected_mod()
         if not mod or not self.root:
             return
@@ -730,7 +893,7 @@ class MainWindow(QMainWindow):
         answer = QMessageBox.warning(
             self,
             "Uninstall mod",
-            f"Remove {files} and this manager's tracked resources from {self.root / 'fh2-mods'}?\n"
+            f"Remove {files} and this manager's tracked resources from {self.root if mod.root_loader else self._mods_dir()}?\n"
             "This cannot be undone.",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
@@ -738,11 +901,17 @@ class MainWindow(QMainWindow):
         if answer != QMessageBox.Yes:
             return
         try:
-            removed = uninstall_mod(self.root / "fh2-mods", mod.dll_name, self._manifest_dir())
+            removed = uninstall_mod(
+                self.root if mod.root_loader else self._mods_dir(),
+                mod.dll_name,
+                self._manifest_dir() / "loaders" if mod.root_loader else self._manifest_dir(),
+                ini_path=mod.ini_path,
+            )
         except (OSError, ValueError) as error:
             QMessageBox.critical(self, "Could not uninstall mod", str(error))
             return
         self.updates.pop(mod.dll_name.casefold(), None)
+        self.latest_mods.discard(mod.dll_name.casefold())
         self.version_overrides.pop(mod.dll_name.casefold(), None)
         self.mod_overrides.pop(mod.dll_name.casefold(), None)
         self._save_install_state()
@@ -761,23 +930,14 @@ class MainWindow(QMainWindow):
                 self.shop_status.setStyleSheet(f"color: {theme.ORANGE};")
                 self.install_button.setEnabled(False)
                 return
-            self.catalog = result
-            self.shop_table.setRowCount(len(result))
-            for row, mod in enumerate(result):
-                values = (mod.name, mod.version or "—", mod.category or "—", mod.kind.title())
-                for column, value in enumerate(values):
-                    self.shop_table.setItem(row, column, QTableWidgetItem(value))
-            self.shop_table.resizeColumnsToContents()
-            mod_count = sum(mod.kind == "mod" for mod in result)
-            launcher_count = sum(mod.kind == "launcher" for mod in result)
-            self.shop_status.setText(
-                f"Loaded {len(result)} entries: {mod_count} mods and {launcher_count} launchers."
-            )
+            self.catalog = [mod for mod in result if mod.kind == "mod"]
+            self._sort_catalog()
+            self.shop_status.setText(f"Loaded {len(self.catalog)} FH2 mods.")
             self.shop_status.setStyleSheet(f"color: {theme.GREEN};")
             self._filter_shop(self.shop_search.text())
-            if result:
+            if self.catalog:
                 first_visible = next(
-                    (row for row in range(len(result)) if not self.shop_table.isRowHidden(row)),
+                    (row for row in range(len(self.catalog)) if not self.shop_table.isRowHidden(row)),
                     None,
                 )
                 if first_visible is not None:
@@ -785,10 +945,48 @@ class MainWindow(QMainWindow):
 
         self._start_worker(lambda: fetch_catalog(url), complete, "Contacting FH2Mods registry…")
 
+    def _sort_catalog(self):
+        selected = self.catalog[self.shop_table.currentRow()].slug if 0 <= self.shop_table.currentRow() < len(self.catalog) else ""
+        mode = self.shop_sort.currentIndex()
+        if mode < 2:
+            def timestamp(mod):
+                try:
+                    return datetime.fromisoformat(mod.published_at.replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    return None
+            dated = [(timestamp(mod), mod) for mod in self.catalog]
+            known = [(date, mod) for date, mod in dated if date is not None]
+            known.sort(key=lambda pair: pair[0], reverse=mode == 0)
+            self.catalog = [mod for _, mod in known] + [mod for date, mod in dated if date is None]
+        else:
+            self.catalog.sort(key=lambda mod: mod.name.casefold(), reverse=mode == 3)
+        self.shop_table.blockSignals(True)
+        self.shop_table.setRowCount(len(self.catalog))
+        for row, mod in enumerate(self.catalog):
+            for column, value in enumerate((mod.name, mod.version or "—", mod.published_at[:10] or "Unknown")):
+                self.shop_table.setItem(row, column, QTableWidgetItem(value))
+            self.shop_table.item(row, 2).setToolTip(mod.published_at or "Creation date not recorded by FH2Mods.")
+        self.shop_table.blockSignals(False)
+        self.shop_table.resizeColumnsToContents()
+        self._filter_shop(self.shop_search.text())
+        row = next((i for i, mod in enumerate(self.catalog) if mod.slug == selected and not self.shop_table.isRowHidden(i)), None)
+        if row is None:
+            row = next((i for i in range(len(self.catalog)) if not self.shop_table.isRowHidden(i)), None)
+        if row is not None:
+            self.shop_table.selectRow(row)
+        self._select_catalog_mod()
+
     def _select_catalog_mod(self):
         row = self.shop_table.currentRow()
         mod = self.catalog[row] if 0 <= row < len(self.catalog) else None
         self.shop_title.setText(mod.name if mod else "Select a catalog mod")
+        self.shop_title.setTextFormat(Qt.PlainText)
+        self.shop_created.setText(f"Created: {mod.published_at[:10] or 'Unknown'}" if mod else "")
+        self.shop_cover.clear()
+        if mod and mod.cover_url:
+            self._load_cover(mod.cover_url)
+        else:
+            self.shop_cover.setText("No cover available")
         self.shop_description.setText(mod.description if mod else "")
         self.shop_description.setTextFormat(Qt.PlainText)
         self.shop_repository.setText(
@@ -799,8 +997,52 @@ class MainWindow(QMainWindow):
         )
         self.shop_open_button.setEnabled(bool(mod and mod.canonical_url))
         self.install_button.setEnabled(
-            bool(mod and mod.kind == "mod" and (mod.download_url or mod.repository) and self.root)
+            bool(mod and (mod.download_url or mod.repository) and self.root and self.game == "Forza Horizon 2")
         )
+
+    def _load_cover(self, url: str):
+        def show(data):
+            pixmap = QPixmap()
+            if not pixmap.loadFromData(data):
+                self.shop_cover.setText("Cover image could not be decoded.")
+                return
+            self.shop_cover.setPixmap(pixmap.scaled(520, 250, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        if url in self._cover_cache:
+            show(self._cover_cache[url])
+            return
+        self.shop_cover.setText("Loading cover…")
+        if url in self._cover_pending:
+            return
+        self._cover_pending.add(url)
+        def download():
+            parsed = urlparse(url)
+            allowed = {"media.refil.cc", "fh2mods.com", "www.fh2mods.com", "i.imgur.com", "images.unsplash.com", "raw.githubusercontent.com", "github.com", "user-images.githubusercontent.com", "private-user-images.githubusercontent.com", "gitee.com", "img.itch.zone"}
+            if parsed.scheme != "https" or parsed.hostname not in allowed:
+                raise RegistryError("Cover uses an unsupported image host.")
+            request = urllib.request.Request(url, headers={"User-Agent": "Anthem-Mod-Loader/0.2"})
+            try:
+                with urllib.request.urlopen(request, timeout=20) as response:
+                    final = urlparse(response.geturl())
+                    if final.scheme != "https" or final.hostname not in allowed:
+                        raise RegistryError("Cover redirected to an unsupported image host.")
+                    data = response.read(8 * 1024 * 1024 + 1)
+                    if len(data) > 8 * 1024 * 1024:
+                        raise RegistryError("Cover exceeds the 8 MiB limit.")
+                    return data
+            except (urllib.error.URLError, TimeoutError) as error:
+                raise RegistryError(f"Could not download cover: {error}") from error
+        def complete(data, error):
+            self._cover_pending.discard(url)
+            row = self.shop_table.currentRow()
+            current = self.catalog[row].cover_url if 0 <= row < len(self.catalog) else ""
+            if error:
+                if current == url:
+                    self.shop_cover.setText(str(error))
+            else:
+                self._cover_cache[url] = data
+                if current == url:
+                    show(data)
+        self._start_worker(download, complete, "Loading mod cover…", context_bound=False)
 
     def _filter_shop(self, query: str):
         needle = query.strip().casefold()
@@ -822,23 +1064,33 @@ class MainWindow(QMainWindow):
         if not 0 <= row < len(self.catalog) or not self.root:
             return
         mod = self.catalog[row]
+        if self.game != "Forza Horizon 2":
+            return
         root = self.root
         mods_dir = root / "fh2-mods"
         manifest_dir = self._manifest_dir()
+        loader = next((definition for definition in loader_definitions(self.game) if definition[2].casefold() == mod.repository.casefold()), None)
         if mod.download_url and not self._safe_catalog_url(mod.download_url) and not mod.repository:
             QMessageBox.warning(self, "Unavailable package", "This catalog entry does not have a safe HTTPS ZIP download URL.")
             return
         answer = QMessageBox.question(
             self,
             "Install catalog mod",
-            f"Download and install {mod.name} into {mods_dir}?\n"
-            "Mod DLLs and all files under the archive's fh2-mods folder will be installed. "
-            "Platform metadata and proxy DLLs are excluded.",
+            f"Download and install {mod.name} into {root if loader else mods_dir}?\n"
+            + (
+                "This root loader and its bundled resources will be installed beside azimuth.exe. Existing INIs are preserved."
+                if loader else
+                "Mod DLLs and all files under the archive's fh2-mods folder will be installed. Platform metadata and proxy DLLs are excluded."
+            ),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
         if answer != QMessageBox.Yes:
             return
+        if getattr(self, "_installing", False):
+            self.statusBar().showMessage("An installation is already running.", 6000)
+            return
+        self._installing = True
 
         def install():
             fd, archive_name = tempfile.mkstemp(prefix="anthem-mod-shop-", suffix=".zip")
@@ -856,15 +1108,17 @@ class MainWindow(QMainWindow):
                     raise RegistryError("This catalog entry has no usable package or GitHub repository.")
                 return install_mod_archive(
                     archive,
-                    mods_dir,
-                    mod.dll_name or None,
+                    root if loader else mods_dir,
+                    loader[0] if loader else mod.dll_name or None,
                     overwrite_dll=False,
-                    manifest_dir=manifest_dir,
+                    manifest_dir=manifest_dir / "loaders" if loader else manifest_dir,
+                    root_loader=bool(loader),
                 )
             finally:
                 archive.unlink(missing_ok=True)
 
         def complete(result, error):
+            self._installing = False
             if error:
                 self._show_error("Could not install catalog mod", error)
                 return
@@ -934,7 +1188,7 @@ class MainWindow(QMainWindow):
             self.log_source.setText("No Azimuth installation connected")
             self.log_text.setPlainText("")
             return
-        log_path = latest_platform_log(self.root / "fh2-mods")
+        log_path = latest_platform_log(self._mods_dir())
         if not log_path:
             self.log_source.setText("No platform.log or session log found")
             self.log_text.setPlainText("Start the game through Azimuth with FH2 Mod Platform installed to create a log.")
@@ -946,7 +1200,7 @@ class MainWindow(QMainWindow):
     def _install_state_key(self) -> str:
         if not self.root:
             raise InstallationError("Select an Azimuth installation first.")
-        path = str(self.root).casefold().encode("utf-8")
+        path = (str(self.root).casefold() + ("" if self.game == "Forza Horizon 2" else "|" + self.game)).encode("utf-8")
         return hashlib.sha256(path).hexdigest()[:24]
 
     def _configured_registry_url(self) -> str:

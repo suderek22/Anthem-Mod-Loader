@@ -7,13 +7,23 @@ A portable desktop companion for FH2 Mod Platform installations. It can list ins
 1. Install Python 3.12 or later.
 2. Run `python -m pip install -r requirements.txt`.
 3. Run `python run.py`.
-4. Select the Azimuth folder containing `azimuth.exe` and `fh2-mods`.
+4. Select the Azimuth folder containing `azimuth.exe` and choose your game.
 
 The app uses PySide6 and follows Car Pack Studio's dark Qt look. Mod enable changes are written to `fh2-mods\platform-disabled.txt` and take effect the next time the game starts. INI edits update the existing file in place.
 
+At startup, the app refreshes the FH2 shop, checks installed-mod releases, and checks its own GitHub release version. Its version and update link are displayed in the bottom-right corner. The shop shows mods only, cover photos, and recorded creation dates; use the sort selector or click the Mod/Created headers to sort.
+
+## Game selection and root loaders
+
+Choose Forza Horizon 2, Forza Horizon 2 F&F, or Forza Horizon 3 on Installed Mods. Paths and cached versions are kept per game. FH2 and F&F use `fh2-mods`; FH3 uses `fh3-mods`. The shop installs only for FH2.
+
+The manager also discovers root loaders beside `azimuth.exe`: Extra Options (`winmm.dll`), FH2 Mod Platform (`DWrite.dll`), and FH3 Mod Platform (`DINPUT8.dll` in current releases; legacy DWrite installs are recognized when confirmed by the FH3 log). Their downloads and updates go to the Azimuth root, not the mod DLL folder. Use **Install loader** to download a missing platform or Extra Options. Root loaders cannot be toggled through the platform's per-mod disabled list.
+
+The generated application icon is used by the portable executable, main window, and dialogs; a matching favicon is bundled with the app assets.
+
 ## Portable Windows build
 
-Run `python build.py`. The folder `dist\Anthem Mod Loader` contains the standalone `Anthem Mod Loader.exe` and its bundled runtime. The build also creates a portable ZIP and SHA-256 checksum in `dist`. Copy the complete folder to another location to use the app.
+Run `python build.py`. The folder `dist\<version>\Anthem Mod Loader` contains the standalone `Anthem Mod Loader.exe` and its bundled runtime. The build also creates a portable ZIP and SHA-256 checksum in `dist`. Copy the complete folder to another location to use the app.
 
 ## Mod management and safety
 
