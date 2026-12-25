@@ -1,0 +1,50 @@
+# Anthem Mod Loader - Technical Specification
+
+## Purpose
+
+Provide a portable Windows desktop companion for FH2 Mod Platform installations. It manages files under a user-selected Azimuth directory and does not replace or modify Azimuth, the game, or the platform loader binaries.
+
+## First-release scope
+
+- Detect/select an Azimuth directory containing `azimuth.exe` and `fh2-mods`.
+- List installed `.dll` mods, using `platform-mods.txt` for names, versions, descriptions, and GitHub repository metadata; show unknown DLLs rather than hiding them.
+- Toggle a mod using the platform-native `fh2-mods\platform-disabled.txt` list. Changes take effect on the next game start.
+- Edit a selected mod's adjacent `.ini` file in a text editor and save it in place.
+- Read `platform.log` and session logs under `platform-logs`; identify each mod's last logged initialization outcome and expose relevant error/warning lines.
+- Check GitHub releases for installed mods with a repository, and provide an update action when a newer compatible release and downloadable asset are available.
+- Show a Mods Shop tab backed by the requested registry endpoint. Treat registry failures and unknown response shapes as visible errors; do not silently substitute fabricated listings. The API root returned HTTP 410 during initial verification, so live catalog/install support must be conditional on an available endpoint/schema.
+- Uninstall a selected mod only after confirmation, removing its DLL and matching INI while leaving unrelated files and platform metadata untouched.
+
+## Runtime and packaging
+
+- Python 3.12+ and PySide6, matching Car Pack Studio's Qt-for-Python stack.
+- Windows x64 desktop UI; PyInstaller one-folder portable distribution, with no service, installer, or elevation requirement.
+- Persist only application preferences (last Azimuth path and window state) in the user's local application data. Mod state remains in the selected Azimuth installation.
+- Reuse Car Pack Studio's dark Fusion/Segoe UI styling and palette; keep this project independent of Car Pack Studio source files.
+
+## Components
+
+- `anthem_mod_loader/platform.py`: installation validation, metadata parsing, disabled-list updates, safe mod discovery, INI access, and uninstall.
+- `anthem_mod_loader/logs.py`: session-log selection, per-mod outcome/error extraction, and useful excerpts.
+- `anthem_mod_loader/github.py`: release lookup, semantic version comparison, safe archive validation, and update installation.
+- `anthem_mod_loader/registry.py`: HTTP catalog client and explicit schema/error handling for the FH2Mods registry.
+- `anthem_mod_loader/ui/`: main window, installed-mods view, shop, log viewer, and INI editor.
+
+## Data and safety invariants
+
+- The selected Azimuth directory is the sole authority for managed paths; never infer paths by editing DLLs or game assets.
+- `platform-disabled.txt` is the platform's native enable switch: one DLL filename per line, case-insensitive. Preserve unrelated entries and comments when changing it.
+- Do not alter `platform-mods.txt`, loader/proxy DLLs, saves, game assets, or logs during ordinary management.
+- Only install archives after validating every destination remains under the selected Azimuth directory; refuse ambiguous, nested, or unsafe payloads and report failures to the user.
+- Never overwrite a mod's INI during update or uninstall. Uninstall removes only the selected mod's DLL and INI after confirmation.
+- Log health is based on the most recent available platform session log, not the age of `platform.log` alone; absence of an explicit error is not proof that a mod initialized successfully.
+
+## Initial acceptance checks
+
+- Discover all platform-managed mods and unmanaged DLLs in `azi_test1\fh2-mods`.
+- Toggle one mod off/on and verify the matching line in `platform-disabled.txt` without changing other lines.
+- Edit/save/reload an INI file.
+- Surface the test installation's per-mod log excerpts and distinguish explicit errors from no recorded failure.
+- Run GitHub release checks for a repository-backed mod and reject an unsafe ZIP path.
+- Show the registry's 410 response as an actionable shop error.
+- Start the GUI offscreen and run focused unit tests for parsing, toggle preservation, log classification, version comparison, and archive path validation.
