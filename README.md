@@ -52,7 +52,7 @@ There is no installer, and you do not need to copy this app into `fh2-mods`. The
 
 Each game keeps its own selected installation and cached mod state. **Play** starts Azimuth with `--game=fh2`, `--game=fh2-ff`, or `--game=fh3` and `--skip-launcher`. Add the game in Azimuth first. **Open Azimuth** opens the launcher without those arguments.
 
-Use **Install loader** if the platform or Extra Options is missing. Root loaders are installed beside `azimuth.exe`, not inside the mod folder:
+Use **Install loader** if the platform or Extra Options is missing. Loader downloads work for each selected game independently of the FH2-only shop. Root loaders are installed beside `azimuth.exe`, not inside the mod folder:
 
 - [FH2 Mod Platform](https://github.com/Trinculo54/fh2-mod-platform): `DWrite.dll`.
 - [Extra Options](https://github.com/RokkuDayo/ForzaHorizon2_ExtraOptions): `winmm.dll`.
@@ -119,7 +119,7 @@ cargo test --target x86_64-pc-windows-msvc
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.5.1` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
+`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.5.2` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
 
 ## Contributing
 

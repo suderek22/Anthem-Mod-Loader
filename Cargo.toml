@@ -1,6 +1,6 @@
 [package]
 name = "anthem-mod-loader"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 authors = ["suderek22"]
 description = "Portable companion for Azimuth and the Forza mod platforms"

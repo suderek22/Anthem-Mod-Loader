@@ -133,6 +133,7 @@ enum ShopSort {
 #[derive(Clone)]
 enum Dialog {
     ChooseLoader,
+    ConfirmLoader(CatalogMod),
     ConfirmShop(CatalogMod),
     ConfirmLink(CatalogMod),
     Overwrite(PendingInstall),
@@ -140,6 +141,38 @@ enum Dialog {
     Uninstall(InstalledMod),
     UpdateAll(u64, Vec<(InstalledMod, ReleaseUpdate)>),
     AppUpdate(String),
+}
+
+#[derive(Clone, Copy)]
+enum InstallSource {
+    Loader,
+    Shop,
+}
+
+fn install_loader_dll(
+    game: Game,
+    mod_info: &CatalogMod,
+    source: InstallSource,
+) -> Result<Option<&'static str>> {
+    let loader = loader_definitions(game)
+        .into_iter()
+        .find(|(_, _, repo)| repo.eq_ignore_ascii_case(&mod_info.repository));
+    match source {
+        InstallSource::Shop => {
+            anyhow::ensure!(
+                game == Game::Fh2,
+                "The Mods Shop is available for Forza Horizon 2 only."
+            );
+        }
+        InstallSource::Loader => {
+            anyhow::ensure!(
+                loader.is_some_and(|(dll, _, _)| dll.eq_ignore_ascii_case(&mod_info.dll_name))
+                    && mod_info.download_url.is_empty(),
+                "The selected loader does not match this game's loader definitions."
+            );
+        }
+    }
+    Ok(loader.map(|(dll, _, _)| dll))
 }
 
 #[derive(Clone)]
@@ -873,7 +906,7 @@ impl App {
         }
     }
 
-    fn start_catalog_install(&mut self, mod_info: CatalogMod) {
+    fn start_catalog_install(&mut self, mod_info: CatalogMod, source: InstallSource) {
         if self.installing {
             self.status = "An installation is already running.".into();
             return;
@@ -882,20 +915,20 @@ impl App {
             self.status = "Connect an Azimuth installation first.".into();
             return;
         };
-        if self.game != Game::Fh2 {
-            self.status = "The Mods Shop is available for Forza Horizon 2 only.".into();
-            return;
-        }
-        let loader = loader_definitions(self.game)
-            .into_iter()
-            .find(|(_, _, repo)| repo.eq_ignore_ascii_case(&mod_info.repository));
+        let loader = match install_loader_dll(self.game, &mod_info, source) {
+            Ok(loader) => loader,
+            Err(error) => {
+                self.status = format!("{error:#}");
+                return;
+            }
+        };
         let target_dir = if loader.is_some() {
             root.clone()
         } else {
             root.join(self.game.mods_folder())
         };
         let required_dll = loader
-            .map(|loader| loader.0.to_owned())
+            .map(str::to_owned)
             .or_else(|| (!mod_info.dll_name.is_empty()).then(|| mod_info.dll_name.clone()));
         let root_loader = loader.is_some();
         let manifest_dir = match self.manifest_dir(root_loader) {
@@ -1552,7 +1585,7 @@ impl App {
         let mut answer = None;
         let title = match &dialog {
             Dialog::ChooseLoader => self.t("Install Azimuth loader"),
-            Dialog::ConfirmShop(item) | Dialog::ConfirmLink(item) => {
+            Dialog::ConfirmLoader(item) | Dialog::ConfirmShop(item) | Dialog::ConfirmLink(item) => {
                 format!("{}: {}", self.t("Install catalog mod"), item.name)
             }
             Dialog::Overwrite(item) => format!(
@@ -1595,7 +1628,7 @@ impl App {
                             }
                         });
                     }
-                    Dialog::ConfirmShop(item) | Dialog::ConfirmLink(item) => {
+                    Dialog::ConfirmLoader(item) | Dialog::ConfirmShop(item) | Dialog::ConfirmLink(item) => {
                         let destination = if loader_definitions(self.game).iter().any(|(_, _, repo)| repo.eq_ignore_ascii_case(&item.repository)) {
                                 self.root.as_ref().map(|root| root.display().to_string()).unwrap_or_default()
                             } else {
@@ -1703,7 +1736,7 @@ impl App {
                         let loaders = loader_definitions(self.game);
                         let (dll, name, repository) =
                             loaders[self.loader_choice.min(loaders.len() - 1)];
-                        self.dialog = Some(Dialog::ConfirmShop(CatalogMod {
+                        self.dialog = Some(Dialog::ConfirmLoader(CatalogMod {
                             name: name.to_owned(),
                             repository: repository.to_owned(),
                             dll_name: dll.to_owned(),
@@ -1711,9 +1744,14 @@ impl App {
                         }));
                     }
                 }
+                Dialog::ConfirmLoader(item) => {
+                    if accepted {
+                        self.start_catalog_install(item, InstallSource::Loader);
+                    }
+                }
                 Dialog::ConfirmShop(item) | Dialog::ConfirmLink(item) => {
                     if accepted {
-                        self.start_catalog_install(item);
+                        self.start_catalog_install(item, InstallSource::Shop);
                     }
                 }
                 Dialog::Overwrite(pending) => {
@@ -2682,6 +2720,52 @@ fn match_catalog<'a>(catalog: &'a [CatalogMod], item: &InstalledMod) -> Option<&
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn loader_installation_is_independent_of_fh2_shop() {
+        for game in Game::ALL {
+            for (dll, name, repository) in loader_definitions(game) {
+                let item = CatalogMod {
+                    name: name.into(),
+                    repository: repository.into(),
+                    dll_name: dll.into(),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    install_loader_dll(game, &item, InstallSource::Loader).unwrap(),
+                    Some(dll)
+                );
+                assert_eq!(
+                    install_loader_dll(game, &item, InstallSource::Shop).is_ok(),
+                    game == Game::Fh2
+                );
+            }
+        }
+        let unrelated = CatalogMod {
+            repository: "someone/other-mod".into(),
+            dll_name: "DINPUT8.dll".into(),
+            ..Default::default()
+        };
+        assert!(install_loader_dll(Game::Fh3, &unrelated, InstallSource::Loader).is_err());
+        assert!(install_loader_dll(Game::Fh3, &unrelated, InstallSource::Shop).is_err());
+        assert_eq!(
+            install_loader_dll(Game::Fh2, &unrelated, InstallSource::Shop).unwrap(),
+            None
+        );
+        let wrong_dll = CatalogMod {
+            repository: "Levilente/FH3_ModPlatform".into(),
+            dll_name: "other.dll".into(),
+            ..Default::default()
+        };
+        assert!(install_loader_dll(Game::Fh3, &wrong_dll, InstallSource::Loader).is_err());
+        let external_url = CatalogMod {
+            repository: "Levilente/FH3_ModPlatform".into(),
+            dll_name: "DINPUT8.dll".into(),
+            download_url: "https://example.com/mod.zip".into(),
+            ..Default::default()
+        };
+        assert!(install_loader_dll(Game::Fh3, &external_url, InstallSource::Loader).is_err());
+    }
 
     #[test]
     fn update_events_from_a_previous_installation_are_discarded() {

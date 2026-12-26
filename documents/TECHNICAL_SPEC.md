@@ -42,7 +42,7 @@ Provide a portable Windows desktop companion for FH2 Mod Platform installations.
 
 - Source development requires stable Rust for `x86_64-pc-windows-msvc`, Visual Studio Build Tools with the C++ x64 workload, and the Windows SDK. `Cargo.toml` and `Cargo.lock` define the native application dependencies.
 - Windows 10/11 x64 desktop UI; build a native Rust executable with statically linked MSVC runtime, no service, installer, elevation, Python, Qt, or .NET runtime requirement. No adjacent runtime folder is required. Online features need outbound HTTPS; managing a game needs a working Azimuth installation and write access to managed files.
-- Embed file/product version `0.5.1`, author/company `suderek22`, application description, and icon in the Windows executable version resource.
+- Embed file/product version `0.5.2`, author/company `suderek22`, application description, and icon in the Windows executable version resource.
 - The Windows `build.ps1` runs target tests, builds the release executable, executes `--smoke-test`, validates executable properties, and produces a release folder and ZIP containing exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`, plus a SHA-256 file. Reject unexpected release-folder entries.
 - Keep persistent preferences, caches, and protocol registration in user-specific Windows locations. Forward protocol links to the installed executable.
 - Preserve existing FH2Mods colors, rounded surfaces, and interaction patterns in the native egui UI; keep this project independent of Car Pack Studio source files.
