@@ -1,6 +1,6 @@
 [package]
 name = "anthem-mod-loader"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 authors = ["suderek22"]
 description = "Portable companion for Azimuth and the Forza mod platforms"
@@ -27,12 +27,14 @@ url = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_Threading",

@@ -64,6 +64,8 @@ Root loaders cannot be disabled through the platform's per-mod switch list. Game
 
 Select a mod on **Installed Mods** to enable/disable it, edit its INI, check for updates, or uninstall it. Enable/disable changes apply on the next game launch. INI edits save directly to the existing file.
 
+When enough space is available, the game tile switches to its 16:9 splash artwork if present. **Report a bug** requires a platform log and a GitHub repository. It prepares an editable local draft with hardware details and log excerpts, including the latest crash text if present (which may be unrelated). Each log is limited to its final 12 KiB, and WMI may underreport GPU memory. Review and remove sensitive information before copying the draft; paste it into the GitHub issue form yourself. GitHub may not apply the requested bug label for users without repository permissions.
+
 Drag a local `.dll` or `.zip` onto the Installed Mods list to install it into the selected game's mod folder. Drop one file at a time. ZIPs must contain one installable mod DLL; bundled matching INIs and resources are handled like shop packages. Existing files are listed before replacement, and existing INIs are preserved. The original dropped file is never moved or deleted.
 
 Updates preserve existing INIs, replace the selected DLL, and synchronize bundled resources, including nested folders such as HonkHonk sound banks. A successful update immediately refreshes the displayed version and shows **Latest**.
@@ -86,9 +88,9 @@ Because the API can omit dependencies, the app verifies the selected mod's publi
 
 Without a saved language preference, the app starts in your supported system language: English, Polish, French, German, Spanish, Chinese, Portuguese, Russian, or Ukrainian. Other system languages fall back to English. Once you save a language, it always takes priority over the system language.
 
-**FH2Mods** is the default theme. **Classic** is the original Car Pack Studio-inspired look, and **Rusty** uses dark neutral surfaces with red accents; existing saved choices are preserved.
+**FH2Mods** is the default theme. **Classic**, **Rusty**, **Steam 2003**, **XONE**, **X360**, **Acrylic**, and **Frutiger Aero** offer alternative appearances; existing saved choices are preserved. Acrylic and Frutiger Aero use Windows transparency; Frutiger Aero adds teal glass gradients and glossy panels. If the effect cannot be changed, the app reports the error and restores the previous glass theme or FH2Mods.
 
-Open **Settings**, select **General** for language or **Appearance** for theme, and click **Save preferences** to keep your choices. Language and theme changes apply immediately. Settings also has **Integrations** and **Updates** sections. Missing translations fall back to English; mod descriptions, names, logs, and upstream diagnostic details are kept as provided.
+Open **Settings**, select **General** for language or **Appearance** for theme, and click **Save preferences** to keep your choices. Language and theme changes apply immediately. **About** offers version copying, update checks, GitHub links, community links, credits, and the license. Bug reports open an editable GitHub issue with the app version, operating system, and architecture prefilled. Missing translations fall back to English; mod descriptions, names, logs, and upstream diagnostic details are kept as provided.
 
 ## Update checks and troubleshooting
 
@@ -119,7 +121,7 @@ cargo test --target x86_64-pc-windows-msvc
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.5.2` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
+`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.5.3` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
 
 ## Contributing
 

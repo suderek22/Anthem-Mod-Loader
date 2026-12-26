@@ -59,8 +59,20 @@ impl App {
             250.0,
             palette.border,
         );
+        if self.active_theme == "frutiger_aero" {
+            super::paint_aero_panel(ui, game);
+            super::paint_aero_panel(ui, detail);
+        }
         self.draw_game_info(&mut pane_ui(ui, game.shrink2(egui::vec2(4.0, 0.0))));
         ui.painter().rect_filled(list, 8.0, palette.editor);
+        if self.active_theme == "frutiger_aero" {
+            ui.painter().rect_stroke(
+                list,
+                8.0,
+                egui::Stroke::new(1.0_f32, palette.border),
+                egui::StrokeKind::Inside,
+            );
+        }
         self.draw_mod_list(&mut pane_ui(ui, list));
         self.draw_drop_target(ui, list);
         let mut detail_ui = pane_ui(ui, detail.shrink2(egui::vec2(6.0, 0.0)));
@@ -138,10 +150,19 @@ impl App {
             self.change_game(game);
         }
         let cover_width = ui.available_width().min(220.0);
-        if let Some(texture) = &self.game_texture {
+        let splash = self
+            .splash_texture
+            .as_ref()
+            .filter(|_| ui.available_width() >= 280.0);
+        if let Some(texture) = splash.or(self.game_texture.as_ref()) {
+            let size = if splash.is_some() {
+                egui::vec2(ui.available_width(), ui.available_width() * 9.0 / 16.0)
+            } else {
+                egui::vec2(cover_width, 220.0)
+            };
             ui.add(
                 egui::Image::new(texture)
-                    .fit_to_exact_size(egui::vec2(cover_width, 220.0))
+                    .fit_to_exact_size(size)
                     .maintain_aspect_ratio(true),
             );
         } else {
@@ -468,6 +489,28 @@ impl App {
             {
                 self.dialog = Some(Dialog::Uninstall(item.clone()));
             }
+            let has_log = self.root.as_ref().is_some_and(|root| {
+                crate::logs::latest_platform_log(&root.join(self.game.mods_folder())).is_some()
+            });
+            let response = ui.add_enabled(
+                has_log
+                    && !item.repository.is_empty()
+                    && !self.bug_report_pending
+                    && !self.installing,
+                egui::Button::new(self.t("Report a bug")).min_size(egui::vec2(button_width, 34.0)),
+            );
+            if response.clicked() {
+                if let Some(root) = self.root.clone() {
+                    let game = self.game;
+                    let report_item = item.clone();
+                    self.bug_report_pending = self.worker(move |sender| {
+                        let result = super::bug_report::prepare(&root, game, &report_item)
+                            .map_err(|error| format!("{error:#}"));
+                        let _ = sender.send(super::UiEvent::BugReport(result));
+                    });
+                }
+            }
+            response.on_disabled_hover_text("A platform log and GitHub repository are required.");
         });
         let used_height = ui.cursor().top() - ui.max_rect().top();
         ui.add_space((viewport_height - used_height - 90.0).max(0.0));
