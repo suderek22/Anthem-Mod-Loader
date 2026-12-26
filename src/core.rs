@@ -1628,6 +1628,44 @@ mod tests {
     }
 
     #[test]
+    fn fh3_platform_archive_installs_at_azimuth_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("azimuth");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("winmm.dll"), b"existing loader").unwrap();
+        let archive = temp.path().join("platform.zip");
+        make_archive(
+            &archive,
+            &[
+                ("DINPUT8.dll", b"platform"),
+                ("examples/HelloMod.dll", b"example"),
+                ("README.txt", b"documentation"),
+            ],
+        );
+        install_mod_archive(
+            &archive,
+            &root,
+            &root,
+            Some("DINPUT8.dll"),
+            false,
+            None,
+            true,
+            "fh3-mods",
+        )
+        .unwrap();
+        assert_eq!(fs::read(root.join("DINPUT8.dll")).unwrap(), b"platform");
+        assert_eq!(
+            fs::read(root.join("winmm.dll")).unwrap(),
+            b"existing loader"
+        );
+        assert!(!root.join("fh3-mods").exists());
+        assert_eq!(
+            archive_conflicts(&archive, &root, Some("DINPUT8.dll"), true, "fh3-mods").unwrap(),
+            vec!["DINPUT8.dll"]
+        );
+    }
+
+    #[test]
     fn archive_entry_limit_rejects_excessive_empty_files() {
         let temp = tempfile::tempdir().unwrap();
         let mods = temp.path().join("fh2-mods");
