@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use zip::ZipArchive;
@@ -167,11 +167,7 @@ pub fn validate_installation_directory(installation_root: &Path, target: &Path) 
 }
 
 #[cfg(windows)]
-fn lock_installation_directory(
-    installation_root: &Path,
-    target: &Path,
-    create: bool,
-) -> Result<Vec<std::os::windows::io::OwnedHandle>> {
+fn lock_directory(path: &Path) -> Result<std::os::windows::io::OwnedHandle> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -182,40 +178,44 @@ fn lock_installation_directory(
         OPEN_EXISTING,
     };
 
-    fn lock(path: &Path) -> Result<OwnedHandle> {
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("Could not lock installation folder {}", path.display()));
-        }
-        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0 {
-            return Err(std::io::Error::last_os_error()).with_context(|| {
-                format!("Could not inspect installation folder {}", path.display())
-            });
-        }
-        ensure!(
-            info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-            "Installation folders cannot be junctions or symbolic links: {}",
-            path.display()
-        );
-        Ok(handle)
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("Could not lock installation folder {}", path.display()));
     }
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("Could not inspect installation folder {}", path.display()));
+    }
+    ensure!(
+        info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "Installation folders cannot be junctions or symbolic links: {}",
+        path.display()
+    );
+    Ok(handle)
+}
 
+#[cfg(windows)]
+fn lock_installation_directory(
+    installation_root: &Path,
+    target: &Path,
+    create: bool,
+) -> Result<Vec<std::os::windows::io::OwnedHandle>> {
     let root = installation_root.canonicalize()?;
-    let mut handles = vec![lock(&root)?];
+    let mut handles = vec![lock_directory(&root)?];
     validate_installation_directory(installation_root, target)?;
     if target != installation_root {
         if create {
@@ -228,10 +228,63 @@ fn lock_installation_directory(
                 }
             }
         }
-        handles.push(lock(target)?);
+        handles.push(lock_directory(target)?);
         validate_installation_directory(installation_root, target)?;
     }
     Ok(handles)
+}
+
+#[cfg(windows)]
+type PackageLocks = BTreeMap<PathBuf, std::os::windows::io::OwnedHandle>;
+
+#[cfg(not(windows))]
+type PackageLocks = ();
+
+#[cfg(windows)]
+fn lock_package_parent(
+    root: &Path,
+    relative: &str,
+    create: bool,
+    handles: &mut PackageLocks,
+) -> Result<()> {
+    let parts = archive_parts(relative)?;
+    ensure!(!parts.is_empty(), "An empty package path is not valid.");
+    let mut current = root.to_path_buf();
+    for part in &parts[..parts.len() - 1] {
+        current.push(part);
+        if handles.contains_key(&current) {
+            continue;
+        }
+        if create {
+            match fs::create_dir(&current) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("Could not create {}", current.display()));
+                }
+            }
+        } else if !current.exists() {
+            break;
+        }
+        handles.insert(current.clone(), lock_directory(&current)?);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn lock_package_parent(
+    root: &Path,
+    relative: &str,
+    create: bool,
+    _: &mut PackageLocks,
+) -> Result<()> {
+    let target = safe_target(root, relative)?;
+    if create {
+        fs::create_dir_all(target.parent().context("Package target has no parent")?)?;
+    }
+    safe_target(root, relative)?;
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -314,6 +367,11 @@ pub fn list_installed_mods(root: &Path, game: Game) -> Result<Vec<InstalledMod>>
         .canonicalize()
         .context("Could not resolve Azimuth folder")?;
     let mods_dir = root.join(game.mods_folder());
+    let _guard = match fs::symlink_metadata(&mods_dir) {
+        Ok(_) => Some(lock_installation_directory(&root, &mods_dir, false)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).context("Could not inspect the mod folder"),
+    };
     let metadata = mod_metadata(&mods_dir)?;
     let disabled = disabled_mods(&mods_dir)?;
     let mut files = Vec::new();
@@ -475,7 +533,17 @@ pub fn list_installed_mods(root: &Path, game: Game) -> Result<Vec<InstalledMod>>
     Ok(result)
 }
 
-pub fn set_mod_enabled(mods_dir: &Path, dll_name: &str, enabled: bool) -> Result<()> {
+pub fn set_mod_enabled(
+    installation_root: &Path,
+    mods_dir: &Path,
+    dll_name: &str,
+    enabled: bool,
+) -> Result<()> {
+    let _guard = lock_installation_directory(installation_root, mods_dir, false)?;
+    set_mod_enabled_locked(mods_dir, dll_name, enabled)
+}
+
+fn set_mod_enabled_locked(mods_dir: &Path, dll_name: &str, enabled: bool) -> Result<()> {
     ensure!(
         Path::new(dll_name)
             .file_name()
@@ -545,7 +613,7 @@ pub fn uninstall_mod(
     ensure!(dll.is_file(), "The selected mod DLL no longer exists.");
     let disabled_path = mods_dir.join("platform-disabled.txt");
     if disabled_path.exists() {
-        set_mod_enabled(mods_dir, dll_name, true)?;
+        set_mod_enabled_locked(mods_dir, dll_name, true)?;
     }
 
     let mut candidates = BTreeSet::new();
@@ -582,13 +650,16 @@ pub fn uninstall_mod(
 
     let mut removed = Vec::new();
     for relative in candidates {
+        let mut parent_guard = PackageLocks::default();
+        lock_package_parent(mods_dir, &relative, false, &mut parent_guard)?;
         let target = safe_target(mods_dir, &relative)?;
         if target.is_file() {
             fs::remove_file(&target)
                 .with_context(|| format!("Could not remove {}", target.display()))?;
             removed.push(target.clone());
         }
-        remove_empty_parents(target.parent(), mods_dir);
+        drop(parent_guard);
+        remove_empty_parents(target.parent(), &mods_dir.canonicalize()?);
     }
     if let Some(manifest_dir) = manifest_dir {
         let manifest = manifest_path(manifest_dir, dll_name);
@@ -691,7 +762,7 @@ struct PackageEntry {
 }
 
 fn package_payload(
-    archive: &mut ZipArchive<File>,
+    archive: &mut ZipArchive<impl Read + Seek>,
     required_dll: Option<&str>,
     root_loader: bool,
     mod_folder: &str,
@@ -877,7 +948,24 @@ pub fn archive_conflicts(
     root_loader: bool,
     mod_folder: &str,
 ) -> Result<Vec<String>> {
-    let mut archive = ZipArchive::new(File::open(archive_path)?)?;
+    archive_conflicts_file(
+        &mut File::open(archive_path)?,
+        mods_dir,
+        required_dll,
+        root_loader,
+        mod_folder,
+    )
+}
+
+pub fn archive_conflicts_file(
+    file: &mut File,
+    mods_dir: &Path,
+    required_dll: Option<&str>,
+    root_loader: bool,
+    mod_folder: &str,
+) -> Result<Vec<String>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut archive = ZipArchive::new(file)?;
     let (selected, _) = package_payload(&mut archive, required_dll, root_loader, mod_folder)?;
     let mut conflicts = Vec::new();
     for entry in selected {
@@ -923,13 +1011,24 @@ pub fn install_local_dll(
     dll_name: &str,
     overwrite: bool,
 ) -> Result<InstallResult> {
+    let mut input =
+        File::open(source).with_context(|| format!("Could not read {}", source.display()))?;
+    install_local_dll_file(&mut input, installation_root, mods_dir, dll_name, overwrite)
+}
+
+pub fn install_local_dll_file(
+    input: &mut File,
+    installation_root: &Path,
+    mods_dir: &Path,
+    dll_name: &str,
+    overwrite: bool,
+) -> Result<InstallResult> {
     validate_local_dll_name(dll_name)?;
     let _guard = lock_installation_directory(installation_root, mods_dir, true)?;
     let target = safe_target(mods_dir, dll_name)?;
-    let mut input =
-        File::open(source).with_context(|| format!("Could not read {}", source.display()))?;
+    input.seek(SeekFrom::Start(0))?;
     let mut staged = tempfile::NamedTempFile::new_in(mods_dir)?;
-    let copied = std::io::copy(&mut (&mut input).take(ARCHIVE_LIMIT + 1), &mut staged)?;
+    let copied = std::io::copy(&mut input.take(ARCHIVE_LIMIT + 1), &mut staged)?;
     ensure!(
         copied <= ARCHIVE_LIMIT,
         "DLL exceeds the 200 MiB safety limit."
@@ -959,6 +1058,51 @@ pub fn install_mod_archive(
     root_loader: bool,
     mod_folder: &str,
 ) -> Result<InstallResult> {
+    install_mod_archive_file(
+        &mut File::open(archive_path)?,
+        installation_root,
+        mods_dir,
+        required_dll,
+        overwrite,
+        manifest_dir,
+        root_loader,
+        mod_folder,
+    )
+}
+
+fn copy_archive_entry(
+    source: &mut impl Read,
+    output: &mut impl Write,
+    total: &mut u64,
+    limit: u64,
+) -> Result<()> {
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = source.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(());
+        }
+        *total = total
+            .checked_add(count as u64)
+            .context("Archive size overflow")?;
+        ensure!(
+            *total <= limit,
+            "Archive expands beyond the 200 MiB safety limit."
+        );
+        output.write_all(&buffer[..count])?;
+    }
+}
+
+pub fn install_mod_archive_file(
+    archive_file: &mut File,
+    installation_root: &Path,
+    mods_dir: &Path,
+    required_dll: Option<&str>,
+    overwrite: bool,
+    manifest_dir: Option<&Path>,
+    root_loader: bool,
+    mod_folder: &str,
+) -> Result<InstallResult> {
     if let Some(dll) = required_dll {
         ensure!(
             Path::new(dll).file_name().is_some_and(|name| name == dll)
@@ -968,7 +1112,8 @@ pub fn install_mod_archive(
     }
     let _guard = lock_installation_directory(installation_root, mods_dir, true)?;
     let root = mods_dir.canonicalize()?;
-    let mut archive = ZipArchive::new(File::open(archive_path)?)?;
+    archive_file.seek(SeekFrom::Start(0))?;
+    let mut archive = ZipArchive::new(archive_file)?;
     let (entries, primary_dll) =
         package_payload(&mut archive, required_dll, root_loader, mod_folder)?;
     let previous = manifest_dir
@@ -993,6 +1138,7 @@ pub fn install_mod_archive(
     );
 
     let mut staged = Vec::<(PathBuf, PathBuf)>::new();
+    let mut parent_guards = PackageLocks::default();
     let mut preserved_ini = Vec::new();
     let mut owned = BTreeSet::new();
     for previous_path in &previous {
@@ -1005,7 +1151,9 @@ pub fn install_mod_archive(
         }
     }
     let staging_result = (|| -> Result<()> {
+        let mut total_size = 0u64;
         for entry in &entries {
+            lock_package_parent(&root, &entry.relative, true, &mut parent_guards)?;
             let target = safe_target(&root, &entry.relative)?;
             if target.exists()
                 && Path::new(&entry.relative)
@@ -1019,7 +1167,6 @@ pub fn install_mod_archive(
                 continue;
             }
             let parent = target.parent().unwrap();
-            fs::create_dir_all(parent)?;
             ensure!(
                 parent.canonicalize()?.starts_with(&root),
                 "Package destination escapes the selected installation: {}",
@@ -1036,20 +1183,7 @@ pub fn install_mod_archive(
                 .open(&temp)?;
             staged.push((temp, target));
             let mut source = archive.by_index(entry.index)?;
-            let mut buffer = [0u8; 64 * 1024];
-            let mut file_size = 0u64;
-            loop {
-                let count = source.read(&mut buffer)?;
-                if count == 0 {
-                    break;
-                }
-                file_size += count as u64;
-                ensure!(
-                    file_size <= ARCHIVE_LIMIT,
-                    "An archive file expands beyond the 200 MiB safety limit."
-                );
-                output.write_all(&buffer[..count])?;
-            }
+            copy_archive_entry(&mut source, &mut output, &mut total_size, ARCHIVE_LIMIT)?;
             output.sync_all()?;
             owned.insert(entry.relative.clone());
         }
@@ -1073,14 +1207,19 @@ pub fn install_mod_archive(
         }
     }
     let mut removed_files = Vec::new();
+    let mut removed_parents = Vec::new();
     if let Some(manifest_dir) = manifest_dir {
         for stale in previous.difference(&owned) {
+            let mut parent_guard = PackageLocks::default();
+            lock_package_parent(&root, stale, false, &mut parent_guard)?;
             let target = safe_target(&root, stale)?;
             if target.is_file() {
                 fs::remove_file(&target)?;
                 removed_files.push(stale.clone());
             }
-            remove_empty_parents(target.parent(), &root);
+            if let Some(parent) = target.parent() {
+                removed_parents.push(parent.to_path_buf());
+            }
         }
         fs::create_dir_all(manifest_dir)?;
         let manifest = AssetManifest {
@@ -1091,6 +1230,10 @@ pub fn install_mod_archive(
             &manifest_path(manifest_dir, &primary_dll),
             &serde_json::to_vec_pretty(&manifest)?,
         )?;
+    }
+    drop(parent_guards);
+    for parent in &removed_parents {
+        remove_empty_parents(Some(parent), &root);
     }
     Ok(InstallResult {
         installed: vec![primary_dll],
@@ -1151,6 +1294,17 @@ fn remove_empty_parents(start: Option<&Path>, root: &Path) {
         return;
     };
     while current != root && current.starts_with(root) {
+        #[cfg(windows)]
+        let _parent_guard = {
+            let Some(relative) = current.strip_prefix(root).ok().and_then(Path::to_str) else {
+                break;
+            };
+            let mut guard = PackageLocks::default();
+            if lock_package_parent(root, relative, false, &mut guard).is_err() {
+                break;
+            }
+            guard
+        };
         if fs::remove_dir(&current).is_err() {
             break;
         }
@@ -1400,12 +1554,12 @@ mod tests {
             "# keep this\nOther.dll\n",
         )
         .unwrap();
-        set_mod_enabled(&mods, "one.dll", false).unwrap();
+        set_mod_enabled(temp.path(), &mods, "one.dll", false).unwrap();
         let disabled = fs::read_to_string(mods.join("platform-disabled.txt")).unwrap();
         assert!(disabled.contains("# keep this"));
         assert!(disabled.contains("Other.dll"));
         assert!(disabled.contains("one.dll"));
-        set_mod_enabled(&mods, "one.dll", true).unwrap();
+        set_mod_enabled(temp.path(), &mods, "one.dll", true).unwrap();
         assert!(
             !fs::read_to_string(mods.join("platform-disabled.txt"))
                 .unwrap()
@@ -1465,6 +1619,34 @@ mod tests {
         assert!(!mods.join("sounds/old.bank").exists());
         assert!(mods.join("sounds/new.bank").exists());
         assert!(result.preserved_ini.contains(&"sample.ini".to_owned()));
+    }
+
+    #[test]
+    fn uninstall_removes_empty_tracked_resource_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let mods = temp.path().join("fh2-mods");
+        let manifests = temp.path().join("state");
+        let archive = temp.path().join("package.zip");
+        make_archive(
+            &archive,
+            &[
+                ("fh2-mods/sample.dll", b"mod"),
+                ("fh2-mods/sounds/nested/asset.bank", b"asset"),
+            ],
+        );
+        install_mod_archive(
+            &archive,
+            temp.path(),
+            &mods,
+            None,
+            true,
+            Some(&manifests),
+            false,
+            "fh2-mods",
+        )
+        .unwrap();
+        uninstall_mod(temp.path(), &mods, "sample.dll", Some(&manifests), None).unwrap();
+        assert!(!mods.join("sounds").exists());
     }
 
     #[test]
@@ -1707,6 +1889,30 @@ mod tests {
         assert!(!mods.join("sample.dll").exists());
     }
 
+    #[test]
+    fn archive_limit_counts_actual_bytes_across_entries() {
+        let mut total = 0;
+        let mut output = std::io::sink();
+        copy_archive_entry(
+            &mut std::io::repeat(0).take(ARCHIVE_LIMIT / 2),
+            &mut output,
+            &mut total,
+            ARCHIVE_LIMIT,
+        )
+        .unwrap();
+        copy_archive_entry(
+            &mut std::io::repeat(0).take(ARCHIVE_LIMIT / 2),
+            &mut output,
+            &mut total,
+            ARCHIVE_LIMIT,
+        )
+        .unwrap();
+        assert_eq!(total, ARCHIVE_LIMIT);
+        assert!(
+            copy_archive_entry(&mut &b"x"[..], &mut output, &mut total, ARCHIVE_LIMIT).is_err()
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn mod_directory_junction_cannot_redirect_install_or_uninstall() {
@@ -1731,7 +1937,58 @@ mod tests {
                 .is_err()
         );
         assert!(uninstall_mod(&root, &mods, "sample.dll", None, None).is_err());
+        assert!(set_mod_enabled(&root, &mods, "sample.dll", false).is_err());
+        assert!(list_installed_mods(&root, Game::Fh2).is_err());
         assert_eq!(fs::read(outside.join("sample.dll")).unwrap(), b"existing");
+        assert!(!outside.join("platform-disabled.txt").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nested_package_directories_are_locked_and_junctions_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("game");
+        let mods = root.join("fh2-mods");
+        let resources = mods.join("resources");
+        let real = mods.join("real");
+        fs::create_dir_all(&resources).unwrap();
+        fs::create_dir_all(&real).unwrap();
+        let root_guard = lock_installation_directory(&root, &mods, false).unwrap();
+        let mut guard = PackageLocks::default();
+        lock_package_parent(&mods, "resources/asset.bin", false, &mut guard).unwrap();
+        assert!(fs::rename(&resources, mods.join("renamed")).is_err());
+        drop(guard);
+        fs::remove_dir(&resources).unwrap();
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&resources)
+            .arg(&real)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(
+            lock_package_parent(
+                &mods,
+                "resources/asset.bin",
+                true,
+                &mut PackageLocks::default()
+            )
+            .is_err()
+        );
+        let archive = temp.path().join("mod.zip");
+        make_archive(
+            &archive,
+            &[
+                ("fh2-mods/sample.dll", b"mod"),
+                ("fh2-mods/resources/asset.bin", b"asset"),
+            ],
+        );
+        assert!(
+            install_mod_archive(&archive, &root, &mods, None, true, None, false, "fh2-mods")
+                .is_err()
+        );
+        assert!(!real.join("asset.bin").exists());
+        drop(root_guard);
     }
 
     #[cfg(windows)]

@@ -408,6 +408,7 @@ impl App {
                     .as_ref()
                     .map(|root| {
                         core::set_mod_enabled(
+                            root,
                             &root.join(self.game.mods_folder()),
                             &item.dll_name,
                             !item.enabled,

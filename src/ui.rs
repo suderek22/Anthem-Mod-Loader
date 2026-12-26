@@ -18,11 +18,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use tempfile::NamedTempFile;
 
 const MAX_COVER_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_COVER_FRAMES: usize = 2000;
@@ -249,7 +248,7 @@ fn install_loader_dll(
 
 #[derive(Clone)]
 struct PendingInstall {
-    archive: PathBuf,
+    archive: Arc<Mutex<fs::File>>,
     mod_info: CatalogMod,
     root: PathBuf,
     target_dir: PathBuf,
@@ -268,7 +267,7 @@ enum LocalPackageKind {
 
 #[derive(Clone)]
 struct PendingLocalInstall {
-    source: Arc<NamedTempFile>,
+    source: Arc<Mutex<fs::File>>,
     name: String,
     kind: LocalPackageKind,
     root: PathBuf,
@@ -979,25 +978,31 @@ impl App {
         self.installing = true;
         self.status = self.translator.format("Installing {p0}…", &[&pending.name]);
         if !self.worker(move |sender| {
-            let result = match &pending.kind {
-                LocalPackageKind::Dll(name) => core::install_local_dll(
-                    pending.source.path(),
-                    &pending.root,
-                    &pending.target_dir,
-                    name,
-                    overwrite,
-                ),
-                LocalPackageKind::Zip => core::install_mod_archive(
-                    pending.source.path(),
-                    &pending.root,
-                    &pending.target_dir,
-                    None,
-                    overwrite,
-                    Some(&pending.manifest_dir),
-                    false,
-                    pending.game.mods_folder(),
-                ),
-            }
+            let result = (|| -> Result<InstallResult> {
+                let mut source = pending
+                    .source
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Package lock was poisoned"))?;
+                match &pending.kind {
+                    LocalPackageKind::Dll(name) => core::install_local_dll_file(
+                        &mut source,
+                        &pending.root,
+                        &pending.target_dir,
+                        name,
+                        overwrite,
+                    ),
+                    LocalPackageKind::Zip => core::install_mod_archive_file(
+                        &mut source,
+                        &pending.root,
+                        &pending.target_dir,
+                        None,
+                        overwrite,
+                        Some(&pending.manifest_dir),
+                        false,
+                        pending.game.mods_folder(),
+                    ),
+                }
+            })()
             .map_err(|error| format!("{error:#}"));
             let _ = sender.send(UiEvent::LocalInstalled {
                 root: pending.root.clone(),
@@ -1047,43 +1052,29 @@ impl App {
         self.status = format!("Downloading {} package…", mod_info.name);
         self.worker(move |sender| {
             let result = (|| -> Result<PendingInstall> {
-                let archive_file =
-                    NamedTempFile::new().context("Could not create temporary package file")?;
-                let archive = archive_file.into_temp_path().keep()?;
-                let download = if !mod_info.download_url.is_empty() {
-                    github::download_catalog_asset(&mod_info.download_url, &archive)
+                let mut archive =
+                    tempfile::tempfile().context("Could not create temporary package file")?;
+                if !mod_info.download_url.is_empty() {
+                    github::download_catalog_asset(&mod_info.download_url, &mut archive)?
                 } else if !mod_info.repository.is_empty() {
                     let update = github::latest_release(&mod_info.repository, None, false)?
                         .context(
                             "No downloadable ZIP release is available for this catalog entry",
                         )?;
-                    github::download_release(&update, &archive)
+                    github::download_release(&update, &mut archive)?
                 } else {
                     anyhow::bail!("This catalog entry has no usable package or GitHub repository.")
-                };
-                if let Err(error) = download {
-                    let _ = fs::remove_file(&archive);
-                    return Err(error);
                 }
-                if let Err(error) = core::validate_installation_directory(&root, &target_dir) {
-                    let _ = fs::remove_file(&archive);
-                    return Err(error);
-                }
-                let conflicts = match core::archive_conflicts(
-                    &archive,
+                core::validate_installation_directory(&root, &target_dir)?;
+                let conflicts = core::archive_conflicts_file(
+                    &mut archive,
                     &target_dir,
                     required_dll.as_deref(),
                     root_loader,
                     &mod_folder,
-                ) {
-                    Ok(conflicts) => conflicts,
-                    Err(error) => {
-                        let _ = fs::remove_file(&archive);
-                        return Err(error);
-                    }
-                };
+                )?;
                 Ok(PendingInstall {
-                    archive,
+                    archive: Arc::new(Mutex::new(archive)),
                     mod_info: mod_info.clone(),
                     root,
                     target_dir,
@@ -1103,18 +1094,23 @@ impl App {
         self.installing = true;
         self.status = format!("Installing {}…", pending.mod_info.name);
         self.worker(move |sender| {
-            let result = core::install_mod_archive(
-                &pending.archive,
-                &pending.root,
-                &pending.target_dir,
-                pending.required_dll.as_deref(),
-                true,
-                Some(&pending.manifest_dir),
-                pending.root_loader,
-                &pending.mod_folder,
-            )
+            let result = (|| -> Result<InstallResult> {
+                let mut archive = pending
+                    .archive
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Package lock was poisoned"))?;
+                core::install_mod_archive_file(
+                    &mut archive,
+                    &pending.root,
+                    &pending.target_dir,
+                    pending.required_dll.as_deref(),
+                    true,
+                    Some(&pending.manifest_dir),
+                    pending.root_loader,
+                    &pending.mod_folder,
+                )
+            })()
             .map_err(|error| format!("{error:#}"));
-            let _ = fs::remove_file(&pending.archive);
             let _ = sender.send(UiEvent::PackageInstalled {
                 mod_info: pending.mod_info,
                 result,
@@ -1149,12 +1145,8 @@ impl App {
             let mut failures = Vec::new();
             for (item, update) in updates {
                 let result = (|| -> Result<()> {
-                    let archive_file = NamedTempFile::new()?;
-                    let archive = archive_file.into_temp_path().keep()?;
-                    if let Err(error) = github::download_release(&update, &archive) {
-                        let _ = fs::remove_file(&archive);
-                        return Err(error);
-                    }
+                    let mut archive = tempfile::tempfile()?;
+                    github::download_release(&update, &mut archive)?;
                     let definitions = loader_definitions(game);
                     let required = if item.root_loader {
                         definitions
@@ -1179,8 +1171,8 @@ impl App {
                     } else {
                         &manifest
                     };
-                    let install = core::install_mod_archive(
-                        &archive,
+                    core::install_mod_archive_file(
+                        &mut archive,
                         &root,
                         target,
                         Some(required),
@@ -1188,9 +1180,7 @@ impl App {
                         Some(manifest_dir),
                         item.root_loader,
                         game.mods_folder(),
-                    );
-                    let _ = fs::remove_file(&archive);
-                    install?;
+                    )?;
                     Ok(())
                 })();
                 match result {
@@ -1880,7 +1870,6 @@ impl App {
                     if accepted {
                         self.install_prepared(pending);
                     } else {
-                        let _ = fs::remove_file(&pending.archive);
                         self.status =
                             "Installation cancelled; existing files were not changed.".into();
                     }
@@ -2483,7 +2472,7 @@ fn prepare_local_install(
         input.metadata()?.is_file(),
         "The dropped item is not a file."
     );
-    let mut snapshot = NamedTempFile::new().context("Could not create temporary package file")?;
+    let mut snapshot = tempfile::tempfile().context("Could not create temporary package file")?;
     let copied = std::io::copy(&mut (&mut input).take(LIMIT + 1), &mut snapshot)?;
     anyhow::ensure!(
         copied <= LIMIT,
@@ -2494,8 +2483,8 @@ fn prepare_local_install(
     core::validate_installation_directory(&root, &target_dir)?;
     let conflicts = match &kind {
         LocalPackageKind::Dll(dll) => core::local_dll_conflicts(&target_dir, dll)?,
-        LocalPackageKind::Zip => core::archive_conflicts(
-            snapshot.path(),
+        LocalPackageKind::Zip => core::archive_conflicts_file(
+            &mut snapshot,
             &target_dir,
             None,
             false,
@@ -2503,7 +2492,7 @@ fn prepare_local_install(
         )?,
     };
     Ok(PendingLocalInstall {
-        source: Arc::new(snapshot),
+        source: Arc::new(Mutex::new(snapshot)),
         name,
         kind,
         root,
@@ -3299,8 +3288,8 @@ mod layout_tests {
         .unwrap();
         assert!(pending.conflicts.is_empty());
         fs::write(&archive, b"source changed").unwrap();
-        core::install_mod_archive(
-            pending.source.path(),
+        core::install_mod_archive_file(
+            &mut pending.source.lock().unwrap(),
             &pending.root,
             &pending.target_dir,
             None,
@@ -3320,6 +3309,40 @@ mod layout_tests {
         assert!(archive.exists());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn prepared_package_cannot_be_replaced_before_installation() {
+        use std::os::windows::ffi::OsStringExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("game");
+        fs::create_dir(&root).unwrap();
+        let source = temp.path().join("sample.dll");
+        fs::write(&source, b"mod").unwrap();
+        let pending =
+            prepare_local_install(&source, root, Game::Fh2, temp.path().join("state")).unwrap();
+        let snapshot = {
+            let file = pending.source.lock().unwrap();
+            let mut path = vec![0u16; 32768];
+            let len = unsafe {
+                GetFinalPathNameByHandleW(
+                    file.as_raw_handle(),
+                    path.as_mut_ptr(),
+                    path.len() as u32,
+                    0,
+                )
+            };
+            assert!(len > 0 && (len as usize) < path.len());
+            PathBuf::from(std::ffi::OsString::from_wide(&path[..len as usize]))
+        };
+        assert!(fs::write(&snapshot, b"attacker").is_err());
+        assert!(fs::rename(&snapshot, temp.path().join("moved")).is_err());
+        drop(pending);
+        assert!(!snapshot.exists());
+    }
+
     #[test]
     fn dropped_dll_is_prepared_and_installed_for_each_game() {
         let temp = tempfile::tempdir().unwrap();
@@ -3335,8 +3358,8 @@ mod layout_tests {
             let LocalPackageKind::Dll(name) = &pending.kind else {
                 panic!("expected DLL");
             };
-            core::install_local_dll(
-                pending.source.path(),
+            core::install_local_dll_file(
+                &mut pending.source.lock().unwrap(),
                 &pending.root,
                 &pending.target_dir,
                 name,
