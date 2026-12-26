@@ -59,8 +59,20 @@ impl App {
             250.0,
             palette.border,
         );
+        if self.active_theme == "frutiger_aero" {
+            super::paint_aero_panel(ui, game);
+            super::paint_aero_panel(ui, detail);
+        }
         self.draw_game_info(&mut pane_ui(ui, game.shrink2(egui::vec2(4.0, 0.0))));
         ui.painter().rect_filled(list, 8.0, palette.editor);
+        if self.active_theme == "frutiger_aero" {
+            ui.painter().rect_stroke(
+                list,
+                8.0,
+                egui::Stroke::new(1.0_f32, palette.border),
+                egui::StrokeKind::Inside,
+            );
+        }
         self.draw_mod_list(&mut pane_ui(ui, list));
         self.draw_drop_target(ui, list);
         let mut detail_ui = pane_ui(ui, detail.shrink2(egui::vec2(6.0, 0.0)));

@@ -1,6 +1,7 @@
 mod installed;
 mod settings;
 mod shop;
+mod window_effect;
 
 use crate::core::{self, Game, GameInfo, InstallResult, InstalledMod, loader_definitions};
 use crate::github::{self, ReleaseUpdate};
@@ -64,7 +65,77 @@ mod colors {
 
     impl Palette {
         pub fn for_theme(name: &str) -> Self {
-            if name == "rusty" {
+            if name == "steam2003" {
+                Self {
+                    bg: Color32::from_rgb(76, 88, 68),
+                    panel: Color32::from_rgb(65, 77, 59),
+                    editor: Color32::from_rgb(49, 59, 45),
+                    border: Color32::from_rgb(112, 124, 101),
+                    fg: Color32::from_rgb(235, 236, 218),
+                    dim: Color32::from_rgb(188, 195, 175),
+                    accent: Color32::from_rgb(111, 101, 42),
+                    select: Color32::from_rgb(101, 114, 77),
+                    green: Color32::from_rgb(181, 200, 125),
+                    red: Color32::from_rgb(255, 164, 151),
+                    orange: Color32::from_rgb(235, 197, 121),
+                }
+            } else if name == "xone" {
+                Self {
+                    bg: Color32::from_rgb(13, 16, 13),
+                    panel: Color32::from_rgb(26, 34, 26),
+                    editor: Color32::from_rgb(18, 24, 18),
+                    border: Color32::from_rgb(62, 87, 59),
+                    fg: Color32::from_rgb(245, 248, 242),
+                    dim: Color32::from_rgb(170, 185, 165),
+                    accent: Color32::from_rgb(16, 124, 16),
+                    select: Color32::from_rgb(40, 100, 34),
+                    green: Color32::from_rgb(124, 218, 96),
+                    red: Color32::from_rgb(255, 145, 145),
+                    orange: Color32::from_rgb(242, 190, 110),
+                }
+            } else if name == "x360" {
+                Self {
+                    bg: Color32::from_rgb(142, 145, 145),
+                    panel: Color32::from_rgb(205, 207, 204),
+                    editor: Color32::from_rgb(235, 237, 233),
+                    border: Color32::from_rgb(105, 114, 103),
+                    fg: Color32::from_rgb(25, 30, 25),
+                    dim: Color32::from_rgb(65, 73, 65),
+                    accent: Color32::from_rgb(92, 170, 35),
+                    select: Color32::from_rgb(159, 204, 139),
+                    green: Color32::from_rgb(33, 111, 21),
+                    red: Color32::from_rgb(160, 25, 25),
+                    orange: Color32::from_rgb(137, 79, 10),
+                }
+            } else if name == "acrylic" {
+                Self {
+                    bg: Color32::from_rgba_unmultiplied(25, 29, 34, 75),
+                    panel: Color32::from_rgba_unmultiplied(39, 43, 48, 130),
+                    editor: Color32::from_rgba_unmultiplied(29, 34, 39, 160),
+                    border: Color32::from_rgb(95, 101, 106),
+                    fg: Color32::from_rgb(244, 246, 248),
+                    dim: Color32::from_rgb(196, 201, 205),
+                    accent: Color32::from_rgb(238, 91, 94),
+                    select: Color32::from_rgb(73, 75, 79),
+                    green: Color32::from_rgb(135, 218, 147),
+                    red: Color32::from_rgb(255, 145, 145),
+                    orange: Color32::from_rgb(244, 192, 126),
+                }
+            } else if name == "frutiger_aero" {
+                Self {
+                    bg: Color32::from_rgba_unmultiplied(100, 177, 195, 145),
+                    panel: Color32::from_rgba_unmultiplied(217, 240, 246, 205),
+                    editor: Color32::from_rgba_unmultiplied(244, 252, 255, 220),
+                    border: Color32::from_rgb(64, 135, 158),
+                    fg: Color32::from_rgb(14, 43, 56),
+                    dim: Color32::from_rgb(35, 75, 89),
+                    accent: Color32::from_rgb(44, 131, 77),
+                    select: Color32::from_rgb(160, 211, 186),
+                    green: Color32::from_rgb(25, 113, 69),
+                    red: Color32::from_rgb(150, 34, 34),
+                    orange: Color32::from_rgb(133, 82, 16),
+                }
+            } else if name == "rusty" {
                 Self {
                     bg: Color32::from_rgb(24, 24, 24),
                     panel: Color32::from_rgb(34, 34, 34),
@@ -298,6 +369,9 @@ pub struct App {
     language_choice: String,
     theme_choice: String,
     active_theme: String,
+    window_effect: Option<window_effect::Effect>,
+    about_update_status: String,
+    show_license: bool,
     edit_ini: Option<(PathBuf, String)>,
     dialog: Option<Dialog>,
     pending_slug: Option<String>,
@@ -349,6 +423,7 @@ pub fn run() -> Result<()> {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_transparent(true)
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([920.0, 620.0])
             .with_drag_and_drop(true)
@@ -438,6 +513,9 @@ impl App {
             settings_topic: 0,
             language_choice,
             active_theme: theme_choice.clone(),
+            window_effect: None,
+            about_update_status: String::new(),
+            show_license: false,
             theme_choice,
             edit_ini: None,
             dialog: None,
@@ -638,6 +716,7 @@ impl App {
     }
 
     fn check_app_update(&mut self) {
+        self.about_update_status = self.t("Checking for updates…");
         self.worker(|sender| {
             let result =
                 github::latest_release("suderek22/Anthem-Mod-Loader", Some(APP_VERSION), true)
@@ -1406,10 +1485,19 @@ impl App {
                 }
                 UiEvent::AppUpdate(result) => match result {
                     Ok(Some(update)) => {
+                        self.about_update_status = self
+                            .translator
+                            .format("Version {p0} is available.", &[&update.version]);
                         self.dialog = Some(Dialog::AppUpdate(update.version));
                     }
-                    Ok(None) => self.status = format!("v{APP_VERSION} · Latest"),
-                    Err(error) => self.status = format!("App update check failed: {error}"),
+                    Ok(None) => {
+                        self.about_update_status = self.t("Anthem Mod Loader is up to date.");
+                        self.status = format!("v{APP_VERSION} · Latest");
+                    }
+                    Err(error) => {
+                        self.about_update_status = format!("Update check failed: {error}");
+                        self.status = format!("App update check failed: {error}");
+                    }
                 },
                 UiEvent::PackagePrepared(result) => match result {
                     Ok(pending) => {
@@ -1901,7 +1989,14 @@ impl App {
                 let response = ui.add_enabled(
                     tab != Tab::Shop || self.game == Game::Fh2,
                     egui::Button::new(RichText::new(label).color(if selected {
-                        palette.accent
+                        if matches!(
+                            self.active_theme.as_str(),
+                            "steam2003" | "xone" | "x360" | "frutiger_aero"
+                        ) {
+                            palette.fg
+                        } else {
+                            palette.accent
+                        }
                     } else {
                         palette.dim
                     }))
@@ -2058,7 +2153,41 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.window_effect.is_some_and(|effect| {
+            effect != window_effect::Effect::None
+                && effect == window_effect::Effect::for_theme(&self.active_theme)
+        }) {
+            [0.0, 0.0, 0.0, 0.0]
+        } else if self.active_theme == "x360" {
+            egui::Rgba::from(colors::Palette::for_theme("x360").bg).to_array()
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        }
+    }
+
+    fn update(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
+        let effect = window_effect::Effect::for_theme(&self.active_theme);
+        if self.window_effect != Some(effect) {
+            let previous = self.window_effect.unwrap_or(window_effect::Effect::None);
+            let result = if effect != window_effect::Effect::None
+                || previous != window_effect::Effect::None
+            {
+                window_effect::set_effect(frame, effect)
+            } else {
+                Ok(())
+            };
+            match result {
+                Ok(()) => self.window_effect = Some(effect),
+                Err(error) => {
+                    self.status = format!("Could not change window transparency: {error:#}");
+                    self.active_theme = previous.theme().into();
+                    self.theme_choice.clone_from(&self.active_theme);
+                    configure_theme(context, &self.active_theme);
+                    self.window_effect = Some(previous);
+                }
+            }
+        }
         let palette = self.palette();
         self.last_context = Some(context.clone());
         self.handle_events(context);
@@ -2071,10 +2200,21 @@ impl eframe::App for App {
         egui::TopBottomPanel::bottom("status-bar")
             .frame(
                 egui::Frame::new()
-                    .fill(palette.bg)
+                    .fill(
+                        if matches!(self.active_theme.as_str(), "x360" | "frutiger_aero") {
+                            Color32::TRANSPARENT
+                        } else {
+                            palette.bg
+                        },
+                    )
                     .inner_margin(egui::Margin::symmetric(8, 4)),
             )
             .show(context, |ui| {
+                if self.active_theme == "x360" {
+                    paint_x360_background(ui);
+                } else if self.active_theme == "frutiger_aero" {
+                    paint_aero_background(ui);
+                }
                 ui.horizontal(|ui| {
                     let width = (ui.available_width() - 125.0).max(0.0);
                     let (rect, _) =
@@ -2096,8 +2236,23 @@ impl eframe::App for App {
                 });
             });
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(palette.bg).inner_margin(12.0))
+            .frame(
+                egui::Frame::new()
+                    .fill(
+                        if matches!(self.active_theme.as_str(), "x360" | "frutiger_aero") {
+                            Color32::TRANSPARENT
+                        } else {
+                            palette.bg
+                        },
+                    )
+                    .inner_margin(12.0),
+            )
             .show(context, |ui| {
+                if self.active_theme == "x360" {
+                    paint_x360_background(ui);
+                } else if self.active_theme == "frutiger_aero" {
+                    paint_aero_background(ui);
+                }
                 self.draw_top(ui);
                 match self.tab {
                     Tab::Installed => self.draw_installed(ui),
@@ -2108,8 +2263,113 @@ impl eframe::App for App {
                 }
             });
         self.draw_ini_editor(context);
+        if self.show_license {
+            egui::Window::new(self.t("License"))
+                .open(&mut self.show_license)
+                .default_size([640.0, 440.0])
+                .show(context, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.label(include_str!("../LICENSE"));
+                    });
+                });
+        }
         self.update_dialog();
     }
+}
+
+fn paint_x360_background(ui: &egui::Ui) {
+    let screen = ui.ctx().screen_rect();
+    let rect = ui.max_rect();
+    let color_at = |y: f32| {
+        let t = ((y - screen.top()) / screen.height().max(1.0)).clamp(0.0, 1.0);
+        let gray = (140.0 + 70.0 * t) as u8;
+        Color32::from_rgb(gray, gray.saturating_add(2), gray.saturating_add(1))
+    };
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), color_at(rect.top()));
+    mesh.colored_vertex(rect.right_top(), color_at(rect.top()));
+    mesh.colored_vertex(rect.right_bottom(), color_at(rect.bottom()));
+    mesh.colored_vertex(rect.left_bottom(), color_at(rect.bottom()));
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().add(egui::Shape::mesh(mesh));
+}
+
+fn paint_aero_background(ui: &egui::Ui) {
+    let screen = ui.ctx().screen_rect();
+    let rect = ui.max_rect();
+    let color_at = |y: f32| {
+        let t = ((y - screen.top()) / screen.height().max(1.0)).clamp(0.0, 1.0);
+        Color32::from_rgba_unmultiplied(
+            (53.0 + 122.0 * t) as u8,
+            (141.0 + 87.0 * t) as u8,
+            (163.0 + 58.0 * t) as u8,
+            (165.0 - 40.0 * t) as u8,
+        )
+    };
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), color_at(rect.top()));
+    mesh.colored_vertex(rect.right_top(), color_at(rect.top()));
+    mesh.colored_vertex(rect.right_bottom(), color_at(rect.bottom()));
+    mesh.colored_vertex(rect.left_bottom(), color_at(rect.bottom()));
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().add(egui::Shape::mesh(mesh));
+
+    let shine = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(rect.right(), (screen.top() + 110.0).min(rect.bottom())),
+    );
+    if shine.is_positive() {
+        paint_aero_gradient(
+            ui.painter(),
+            shine,
+            Color32::from_white_alpha(70),
+            Color32::TRANSPARENT,
+        );
+    }
+}
+
+fn paint_aero_gradient(painter: &egui::Painter, rect: egui::Rect, top: Color32, bottom: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+fn paint_aero_panel(ui: &egui::Ui, rect: egui::Rect) {
+    let rect = rect.shrink(1.0);
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        7.0,
+        Color32::from_rgba_unmultiplied(218, 241, 245, 170),
+    );
+    let shine = egui::Rect::from_min_max(
+        rect.min + egui::vec2(4.0, 2.0),
+        egui::pos2(
+            rect.right() - 4.0,
+            (rect.top() + 55.0).min(rect.bottom() - 2.0),
+        ),
+    );
+    if shine.is_positive() {
+        paint_aero_gradient(
+            painter,
+            shine,
+            Color32::from_white_alpha(80),
+            Color32::TRANSPARENT,
+        );
+    }
+    painter.rect_stroke(
+        rect,
+        7.0,
+        egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(66, 131, 151, 190)),
+        egui::StrokeKind::Inside,
+    );
 }
 
 fn prepare_local_install(
@@ -2254,7 +2514,7 @@ fn configure_fonts(_context: &egui::Context) -> Result<()> {
 
 fn initialize_theme(context: &egui::Context, saved: &str) -> String {
     let theme = match saved {
-        "default" | "rusty" => saved,
+        "default" | "rusty" | "steam2003" | "xone" | "x360" | "acrylic" | "frutiger_aero" => saved,
         _ => "fh2mods",
     };
     configure_theme(context, theme);
@@ -2263,7 +2523,11 @@ fn initialize_theme(context: &egui::Context, saved: &str) -> String {
 
 fn configure_theme(context: &egui::Context, name: &str) {
     let palette = colors::Palette::for_theme(name);
-    let mut visuals = egui::Visuals::dark();
+    let mut visuals = if matches!(name, "x360" | "frutiger_aero") {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
     visuals.window_fill = palette.bg;
     visuals.panel_fill = palette.bg;
     visuals.extreme_bg_color = palette.editor;
@@ -2273,10 +2537,10 @@ fn configure_theme(context: &egui::Context, name: &str) {
     visuals.widgets.noninteractive.bg_fill = palette.bg;
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, palette.border);
     visuals.widgets.inactive.fg_stroke.color = palette.fg;
-    visuals.widgets.inactive.bg_fill = if name == "default" || name == "rusty" {
-        palette.panel
-    } else {
+    visuals.widgets.inactive.bg_fill = if name == "fh2mods" {
         Color32::from_rgb(21, 30, 41)
+    } else {
+        palette.panel
     };
     visuals.widgets.inactive.weak_bg_fill = visuals.widgets.inactive.bg_fill;
     visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, palette.border);
@@ -2286,6 +2550,8 @@ fn configure_theme(context: &egui::Context, name: &str) {
     visuals.widgets.active.fg_stroke.color = palette.fg;
     visuals.widgets.active.bg_fill = palette.select;
     visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, palette.accent);
+    visuals.widgets.open.fg_stroke.color = palette.fg;
+    visuals.widgets.open.bg_fill = palette.panel;
     visuals.selection.bg_fill = palette.select;
     visuals.hyperlink_color = palette.accent;
     let mut style = (*context.style()).clone();
@@ -2299,10 +2565,10 @@ fn configure_theme(context: &egui::Context, name: &str) {
         &mut visuals.widgets.active,
         &mut visuals.widgets.open,
     ] {
-        widget.corner_radius = egui::CornerRadius::same(if name == "default" || name == "rusty" {
-            5
-        } else {
-            9
+        widget.corner_radius = egui::CornerRadius::same(match name {
+            "steam2003" | "xone" | "x360" => 1,
+            "default" | "rusty" => 5,
+            _ => 9,
         });
     }
     style.visuals = visuals;
@@ -2791,7 +3057,17 @@ mod layout_tests {
     #[test]
     fn saved_theme_restores_matching_palette_and_controls_after_switching() {
         let context = egui::Context::default();
-        for theme in ["rusty", "fh2mods", "default", "rusty"] {
+        for theme in [
+            "rusty",
+            "fh2mods",
+            "default",
+            "steam2003",
+            "xone",
+            "x360",
+            "acrylic",
+            "frutiger_aero",
+            "rusty",
+        ] {
             configure_theme(&context, theme);
             let prefs = Preferences {
                 theme: theme.to_owned(),
@@ -2811,6 +3087,28 @@ mod layout_tests {
                 context.style().visuals.widgets.inactive.bg_fill
             );
         }
+    }
+
+    #[test]
+    fn glass_themes_use_translucent_backgrounds_and_distinct_window_effects() {
+        let acrylic = colors::Palette::for_theme("acrylic");
+        let aero = colors::Palette::for_theme("frutiger_aero");
+        assert!(acrylic.bg.a() < 155);
+        assert!(acrylic.panel.a() < 205);
+        assert!(aero.bg.a() < 255);
+        assert!(aero.panel.a() < 255);
+        assert_eq!(
+            window_effect::Effect::for_theme("acrylic"),
+            window_effect::Effect::Acrylic
+        );
+        assert_eq!(
+            window_effect::Effect::for_theme("frutiger_aero"),
+            window_effect::Effect::FrutigerAero
+        );
+        assert_eq!(
+            window_effect::Effect::for_theme("x360"),
+            window_effect::Effect::None
+        );
     }
 
     #[test]
