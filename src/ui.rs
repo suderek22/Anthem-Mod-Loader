@@ -2154,12 +2154,7 @@ impl App {
                 "Editing the existing INI in place: {}",
                 path.display()
             ));
-            ui.add(
-                egui::TextEdit::multiline(text)
-                    .font(egui::TextStyle::Monospace)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(25),
-            );
+            draw_ini_text(ui, text);
             ui.horizontal(|ui| {
                 if ui.button("Cancel").clicked() {
                     close = true;
@@ -2184,6 +2179,27 @@ impl App {
         self.drain_events(context);
         self.check_app_link_messages();
     }
+}
+
+fn draw_ini_text(
+    ui: &mut egui::Ui,
+    text: &mut String,
+) -> egui::scroll_area::ScrollAreaOutput<egui::Response> {
+    let height = (ui.available_height() - 48.0)
+        .min(ui.ctx().screen_rect().height() - 160.0)
+        .max(80.0);
+    egui::ScrollArea::vertical()
+        .id_salt("ini-editor-scroll")
+        .max_height(height)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(text)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(1),
+            )
+        })
 }
 
 impl eframe::App for App {
@@ -3053,6 +3069,57 @@ fn match_catalog<'a>(catalog: &'a [CatalogMod], item: &InstalledMod) -> Option<&
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn long_ini_can_scroll_without_hiding_save_controls() {
+        let context = egui::Context::default();
+        let mut text = (0..400)
+            .map(|i| format!("setting{i}=value\n"))
+            .collect::<String>();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let inner_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let content_height = std::cell::Cell::new(0.0);
+        let offset = std::cell::Cell::new(0.0);
+        let save_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let mut draw = |ctx: &egui::Context| {
+            egui::Window::new("Edit INI")
+                .default_size([760.0, 540.0])
+                .show(ctx, |ui| {
+                    ui.label("Editing INI");
+                    let scroll = draw_ini_text(ui, &mut text);
+                    inner_rect.set(scroll.inner_rect);
+                    content_height.set(scroll.content_size.y);
+                    offset.set(scroll.state.offset.y);
+                    save_rect.set(ui.button("Save").rect);
+                });
+        };
+        let _ = context.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            &mut draw,
+        );
+        assert!(content_height.get() > inner_rect.get().height());
+        assert!(screen.contains_rect(save_rect.get()));
+        let pointer = inner_rect.get().center();
+        let _ = context.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(pointer),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -180.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            &mut draw,
+        );
+        assert!(offset.get() > 0.0);
+    }
 
     #[test]
     fn loader_installation_is_independent_of_fh2_shop() {
