@@ -1895,7 +1895,7 @@ impl App {
         for (heading, body) in [
             (
                 "1. Connect your game",
-                "Choose your game on Installed Mods, browse to the folder containing azimuth.exe and click Connect. Play starts FH2/FH3 directly; Open Azimuth opens the launcher. F&F direct Play is coming later.",
+                "Choose your game on Installed Mods, browse to the folder containing azimuth.exe and click Connect. Play starts the selected game directly; Open Azimuth opens the launcher.",
             ),
             (
                 "2. Manage installed mods",

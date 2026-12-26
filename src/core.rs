@@ -70,7 +70,7 @@ impl Game {
     pub fn title_id(self) -> &'static str {
         match self {
             Self::Fh2 => "1A96545B",
-            Self::Fh2FastFurious => "",
+            Self::Fh2FastFurious => "5A9771A4",
             Self::Fh3 => "4CE1DFAB",
         }
     }
@@ -79,7 +79,7 @@ impl Game {
         match self {
             Self::Fh2 => Some("fh2"),
             Self::Fh3 => Some("fh3"),
-            Self::Fh2FastFurious => None,
+            Self::Fh2FastFurious => Some("fh2-ff"),
         }
     }
 }
@@ -1054,67 +1054,47 @@ pub fn read_game_info(root: &Path, game: Game) -> Result<GameInfo> {
         title_id: game.title_id().to_owned(),
         ..Default::default()
     };
-    let titles = root.join("data").join("titles");
-    let mut folders = Vec::new();
-    if !info.title_id.is_empty() {
-        folders.push(titles.join(&info.title_id));
-    } else if let Ok(entries) = fs::read_dir(&titles) {
-        folders.extend(entries.filter_map(Result::ok).map(|entry| entry.path()));
-        folders.sort();
-    }
-    for folder in folders {
-        let mut arts = fs::read_dir(folder.join("art"))
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
-            .collect::<Vec<_>>();
-        arts.sort_by_key(|path| {
-            fs::metadata(path)
-                .and_then(|metadata| metadata.modified())
-                .ok()
-        });
-        arts.reverse();
-        for art in arts {
-            let manifest = art.join("AppxManifest.xml");
-            let tile = art.join("tile.png");
-            if !manifest.is_file() && !tile.is_file() {
-                continue;
-            }
-            let mut version = String::new();
-            let mut name = String::new();
-            if manifest.is_file() {
-                let content = fs::read_to_string(&manifest).with_context(|| {
-                    format!("Could not read game metadata {}", manifest.display())
-                })?;
-                let document = roxmltree::Document::parse(&content).with_context(|| {
-                    format!("Could not parse game metadata {}", manifest.display())
-                })?;
-                for node in document.descendants() {
-                    if node.tag_name().name() == "Identity" {
-                        version = node.attribute("Version").unwrap_or_default().to_owned();
-                    }
-                    if node.tag_name().name() == "DisplayName" {
-                        name = node.text().unwrap_or_default().to_lowercase();
-                    }
+    let folder = root.join("data").join("titles").join(&info.title_id);
+    let mut arts = fs::read_dir(folder.join("art"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect::<Vec<_>>();
+    arts.sort_by_key(|path| {
+        fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+    });
+    arts.reverse();
+    for art in arts {
+        let manifest = art.join("AppxManifest.xml");
+        let tile = art.join("tile.png");
+        let splash = art.join("splash.jpg");
+        let has_splash = game == Game::Fh2FastFurious && splash.is_file();
+        if !manifest.is_file() && !tile.is_file() && !has_splash {
+            continue;
+        }
+        let mut version = String::new();
+        if manifest.is_file() {
+            let content = fs::read_to_string(&manifest)
+                .with_context(|| format!("Could not read game metadata {}", manifest.display()))?;
+            let document = roxmltree::Document::parse(&content)
+                .with_context(|| format!("Could not parse game metadata {}", manifest.display()))?;
+            for node in document.descendants() {
+                if node.tag_name().name() == "Identity" {
+                    version = node.attribute("Version").unwrap_or_default().to_owned();
                 }
             }
-            if game == Game::Fh2FastFurious && !(name.contains("fast") && name.contains("furious"))
-            {
-                continue;
-            }
-            info.title_id = folder
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            info.version = version;
-            if tile.is_file() {
-                info.cover_path = Some(tile);
-            }
-            return Ok(info);
         }
+        info.version = version;
+        if tile.is_file() {
+            info.cover_path = Some(tile);
+        } else if has_splash {
+            info.cover_path = Some(splash);
+        }
+        return Ok(info);
     }
     Ok(info)
 }
@@ -1493,15 +1473,52 @@ mod tests {
         assert!(fh3.version.is_empty());
         let ff = read_game_info(temp.path(), Game::Fh2FastFurious).unwrap();
         assert!(ff.cover_path.is_none());
-        assert!(ff.title_id.is_empty());
+        assert_eq!(ff.title_id, "5A9771A4");
     }
 
     #[test]
-    fn game_definitions_keep_horizon_three_separate() {
+    fn fast_furious_uses_its_own_art_and_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let art = temp
+            .path()
+            .join("data")
+            .join("titles")
+            .join("5A9771A4")
+            .join("art")
+            .join("v1");
+        fs::create_dir_all(&art).unwrap();
+        fs::write(art.join("tile.png"), b"ff-tile").unwrap();
+        fs::write(art.join("splash.jpg"), b"ff-splash").unwrap();
+        fs::write(art.join("AppxManifest.xml"), r#"<Package><Identity Version="1.0.0.6"/><DisplayName>Localized title</DisplayName></Package>"#).unwrap();
+
+        let info = read_game_info(temp.path(), Game::Fh2FastFurious).unwrap();
+        assert_eq!(info.title_id, "5A9771A4");
+        assert_eq!(info.version, "1.0.0.6");
+        assert_eq!(info.cover_path, Some(art.join("tile.png")));
+
+        fs::remove_file(art.join("tile.png")).unwrap();
+        assert_eq!(
+            read_game_info(temp.path(), Game::Fh2FastFurious)
+                .unwrap()
+                .cover_path,
+            Some(art.join("splash.jpg"))
+        );
+        fs::remove_file(art.join("AppxManifest.xml")).unwrap();
+        assert_eq!(
+            read_game_info(temp.path(), Game::Fh2FastFurious)
+                .unwrap()
+                .cover_path,
+            Some(art.join("splash.jpg"))
+        );
+    }
+
+    #[test]
+    fn game_definitions_keep_titles_separate() {
         assert_eq!(Game::Fh3.mods_folder(), "fh3-mods");
         assert_eq!(Game::Fh2FastFurious.mods_folder(), "fh2ff-mods");
         assert_eq!(Game::Fh3.command_id(), Some("fh3"));
-        assert_eq!(Game::Fh2FastFurious.command_id(), None);
+        assert_eq!(Game::Fh2.command_id(), Some("fh2"));
+        assert_eq!(Game::Fh2FastFurious.command_id(), Some("fh2-ff"));
         assert_eq!(loader_definitions(Game::Fh3)[0].0, "DINPUT8.dll");
     }
 }
