@@ -72,6 +72,8 @@ Close the game before installing, updating, or uninstalling mods. When a new sho
 
 Downloads and archive destinations are validated. The manager does not edit saves or distribute game data. Back up anything important before changing your installation.
 
+Mod ZIP packages are limited to 4,096 entries and 200 MiB of expanded data. Mod folders must be inside the selected Azimuth installation and cannot be junctions or symbolic links.
+
 ## Mods Shop and requirements
 
 The shop is for FH2 only and reads the official [FH2Mods](https://fh2mods.com/) catalog. Search or sort by name/creation date, select a mod, inspect its version, author, source, and requirements, then click **Download and install**.

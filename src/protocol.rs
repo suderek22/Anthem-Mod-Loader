@@ -71,28 +71,101 @@ pub struct LinkReceiver {
     pipe_name: String,
 }
 
+#[cfg(windows)]
+fn create_link_pipe(name: &[u16]) -> Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+    };
+    use windows_sys::Win32::System::Pipes::{
+        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+
+    let descriptor_text: Vec<u16> = "D:P(A;;GA;;;SY)(A;;GA;;;OW)"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mut descriptor = std::ptr::null_mut();
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            descriptor_text.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    if converted == 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("Could not create FH2Mods link receiver security descriptor");
+    }
+    let security = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let pipe = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            4096,
+            4096,
+            5000,
+            &security,
+        )
+    };
+    let error = std::io::Error::last_os_error();
+    unsafe { LocalFree(descriptor) };
+    ensure!(
+        pipe != INVALID_HANDLE_VALUE,
+        "Could not create FH2Mods link receiver: {error}"
+    );
+    Ok(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(pipe) })
+}
+
+#[cfg(windows)]
+fn open_link_pipe(name: &[u16]) -> Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING, SECURITY_IDENTIFICATION,
+        SECURITY_SQOS_PRESENT,
+    };
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            0x80000000 | 0x40000000,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error()).context("Could not contact the running app");
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
 impl LinkReceiver {
     pub fn start() -> Result<Option<Self>> {
         #[cfg(windows)]
         {
+            use std::os::windows::io::AsRawHandle;
             use std::sync::Arc;
             use std::sync::atomic::AtomicBool;
-            use windows_sys::Win32::Foundation::LocalFree;
             use windows_sys::Win32::Foundation::{
                 CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED, GetLastError,
-                INVALID_HANDLE_VALUE,
             };
-            use windows_sys::Win32::Security::Authorization::{
-                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-            };
-            use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-            use windows_sys::Win32::Storage::FileSystem::{
-                PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
-            };
-            use windows_sys::Win32::System::Pipes::{
-                ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-                PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-            };
+            use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+            use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, DisconnectNamedPipe};
             use windows_sys::Win32::System::Threading::CreateMutexW;
 
             let identity = format!(
@@ -122,64 +195,25 @@ impl LinkReceiver {
 
             let pipe_name = format!(r"\\.\pipe\{name}");
             let wide_pipe: Vec<u16> = pipe_name.encode_utf16().chain(Some(0)).collect();
+            let pipe = match create_link_pipe(&wide_pipe) {
+                Ok(pipe) => pipe,
+                Err(error) => {
+                    unsafe { CloseHandle(mutex) };
+                    return Err(error);
+                }
+            };
             let running = Arc::new(AtomicBool::new(true));
             let (sender, receiver) = mpsc::channel();
             let thread_running = Arc::clone(&running);
-            std::thread::Builder::new()
+            let thread = std::thread::Builder::new()
                 .name("anthem-link-receiver".into())
                 .spawn(move || {
+                    let pipe_owner = pipe;
+                    let pipe = pipe_owner.as_raw_handle();
                     while thread_running.load(std::sync::atomic::Ordering::Acquire) {
-                        let descriptor_text: Vec<u16> = "D:P(A;;GA;;;SY)(A;;GA;;;OW)"
-                            .encode_utf16()
-                            .chain(Some(0))
-                            .collect();
-                        let mut descriptor = std::ptr::null_mut();
-                        let converted = unsafe {
-                            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                                descriptor_text.as_ptr(),
-                                SDDL_REVISION_1,
-                                &mut descriptor,
-                                std::ptr::null_mut(),
-                            )
-                        };
-                        if converted == 0 {
-                            eprintln!(
-                                "Could not create FH2Mods link receiver security descriptor."
-                            );
-                            break;
-                        }
-                        let mut security = SECURITY_ATTRIBUTES {
-                            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                            lpSecurityDescriptor: descriptor,
-                            bInheritHandle: 0,
-                        };
-                        let pipe = unsafe {
-                            CreateNamedPipeW(
-                                wide_pipe.as_ptr(),
-                                PIPE_ACCESS_DUPLEX,
-                                PIPE_TYPE_BYTE
-                                    | PIPE_READMODE_BYTE
-                                    | PIPE_WAIT
-                                    | PIPE_REJECT_REMOTE_CLIENTS,
-                                PIPE_UNLIMITED_INSTANCES,
-                                4096,
-                                4096,
-                                5000,
-                                &mut security,
-                            )
-                        };
-                        unsafe { LocalFree(descriptor) };
-                        if pipe == INVALID_HANDLE_VALUE {
-                            eprintln!(
-                                "Could not create FH2Mods link receiver: {}",
-                                std::io::Error::last_os_error()
-                            );
-                            break;
-                        }
                         let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
                         let connect_error = unsafe { GetLastError() };
                         if connected == 0 && connect_error != ERROR_PIPE_CONNECTED {
-                            unsafe { CloseHandle(pipe) };
                             continue;
                         }
                         let mut request = Vec::new();
@@ -243,11 +277,13 @@ impl LinkReceiver {
                         }
                         unsafe {
                             DisconnectNamedPipe(pipe);
-                            CloseHandle(pipe);
                         }
                     }
-                })
-                .context("Could not start FH2Mods link receiver thread")?;
+                });
+            if let Err(error) = thread {
+                unsafe { CloseHandle(mutex) };
+                return Err(error).context("Could not start FH2Mods link receiver thread");
+            }
             Ok(Some(Self {
                 receiver,
                 running,
@@ -270,10 +306,8 @@ impl LinkReceiver {
         parse_mod_link(link)?;
         #[cfg(windows)]
         {
-            use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-            use windows_sys::Win32::Storage::FileSystem::{
-                CreateFileW, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING, ReadFile, WriteFile,
-            };
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 
             let identity = format!(
                 "{}\\{}",
@@ -288,27 +322,13 @@ impl LinkReceiver {
             let name = format!("AnthemModLoader-{suffix}");
             let pipe_name = format!(r"\\.\pipe\{name}");
             let wide_pipe: Vec<u16> = pipe_name.encode_utf16().chain(Some(0)).collect();
-            let handle = unsafe {
-                CreateFileW(
-                    wide_pipe.as_ptr(),
-                    0x80000000 | 0x40000000,
-                    0,
-                    std::ptr::null(),
-                    OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL,
-                    std::ptr::null_mut(),
-                )
-            };
-            ensure!(
-                handle != INVALID_HANDLE_VALUE,
-                "Could not contact the running app: {}",
-                std::io::Error::last_os_error()
-            );
+            let handle = open_link_pipe(&wide_pipe)?;
+            let raw = handle.as_raw_handle();
             let request = format!("{link}\n");
             let mut written = 0;
             let sent = unsafe {
                 WriteFile(
-                    handle,
+                    raw,
                     request.as_ptr(),
                     request.len() as u32,
                     &mut written,
@@ -316,21 +336,19 @@ impl LinkReceiver {
                 )
             };
             if sent == 0 || written as usize != request.len() {
-                unsafe { CloseHandle(handle) };
                 bail!("Could not send the FH2Mods link to the running app.");
             }
             let mut response = [0u8; 4];
             let mut read = 0;
             let received = unsafe {
                 ReadFile(
-                    handle,
+                    raw,
                     response.as_mut_ptr(),
                     response.len() as u32,
                     &mut read,
                     std::ptr::null_mut(),
                 )
             };
-            unsafe { CloseHandle(handle) };
             ensure!(
                 received != 0 && &response[..read as usize] == b"OK\n",
                 "The running app rejected the FH2Mods link."
@@ -347,36 +365,23 @@ impl LinkReceiver {
 #[cfg(windows)]
 impl Drop for LinkReceiver {
     fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
         use std::sync::atomic::Ordering;
         use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            CreateFileW, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING, WriteFile,
-        };
+        use windows_sys::Win32::Storage::FileSystem::WriteFile;
         use windows_sys::Win32::System::Threading::ReleaseMutex;
         self.running.store(false, Ordering::Release);
         let pipe: Vec<u16> = self.pipe_name.encode_utf16().chain(Some(0)).collect();
-        let client = unsafe {
-            CreateFileW(
-                pipe.as_ptr(),
-                0x80000000 | 0x40000000,
-                0,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                std::ptr::null_mut(),
-            )
-        };
-        if !client.is_null() {
+        if let Ok(client) = open_link_pipe(&pipe) {
             let mut written = 0;
             unsafe {
                 WriteFile(
-                    client,
+                    client.as_raw_handle(),
                     b"\n".as_ptr(),
                     1,
                     &mut written,
                     std::ptr::null_mut(),
                 );
-                CloseHandle(client);
             }
         }
         unsafe {
@@ -389,6 +394,89 @@ impl Drop for LinkReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn link_receiver_rejects_an_existing_pipe_instance() {
+        let name: Vec<u16> = format!(r"\\.\pipe\AnthemModLoader-test-{}", std::process::id())
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let pipe = create_link_pipe(&name).unwrap();
+        assert!(create_link_pipe(&name).is_err());
+        drop(pipe);
+        assert!(create_link_pipe(&name).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn link_client_limits_the_server_to_identification() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::{ERROR_PIPE_CONNECTED, GetLastError};
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, RevertToSelf, SecurityIdentification, TOKEN_QUERY,
+            TokenImpersonationLevel,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+        use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, ImpersonateNamedPipeClient};
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+        let name: Vec<u16> = format!(r"\\.\pipe\AnthemModLoader-sqos-{}", std::process::id())
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let server = create_link_pipe(&name).unwrap();
+        let (done, wait) = mpsc::channel::<()>();
+        let client = std::thread::spawn(move || {
+            let handle = open_link_pipe(&name).unwrap();
+            let mut written = 0;
+            let sent = unsafe {
+                WriteFile(
+                    handle.as_raw_handle(),
+                    b"x".as_ptr(),
+                    1,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(sent, 0);
+            wait.recv().unwrap();
+        });
+        let pipe = server.as_raw_handle();
+        let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
+        assert!(connected != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED);
+        let mut byte = 0u8;
+        let mut read = 0;
+        assert_ne!(
+            unsafe { ReadFile(pipe, &mut byte, 1, &mut read, std::ptr::null_mut()) },
+            0
+        );
+        assert_ne!(unsafe { ImpersonateNamedPipeClient(pipe) }, 0);
+        let mut token = std::ptr::null_mut();
+        let opened = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) };
+        let mut level = -1i32;
+        let mut length = 0;
+        let queried = if opened != 0 {
+            let token = unsafe { OwnedHandle::from_raw_handle(token) };
+            unsafe {
+                GetTokenInformation(
+                    token.as_raw_handle(),
+                    TokenImpersonationLevel,
+                    (&mut level as *mut i32).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                    &mut length,
+                )
+            }
+        } else {
+            0
+        };
+        let reverted = unsafe { RevertToSelf() };
+        done.send(()).unwrap();
+        client.join().unwrap();
+        assert_ne!(reverted, 0);
+        assert_ne!(queried, 0);
+        assert_eq!(level, SecurityIdentification);
+    }
 
     #[test]
     fn links_accept_only_official_catalog_slugs() {

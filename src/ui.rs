@@ -138,7 +138,7 @@ enum Dialog {
     Overwrite(PendingInstall),
     LocalOverwrite(PendingLocalInstall),
     Uninstall(InstalledMod),
-    UpdateAll(Vec<(InstalledMod, ReleaseUpdate)>),
+    UpdateAll(u64, Vec<(InstalledMod, ReleaseUpdate)>),
     AppUpdate(String),
 }
 
@@ -146,6 +146,7 @@ enum Dialog {
 struct PendingInstall {
     archive: PathBuf,
     mod_info: CatalogMod,
+    root: PathBuf,
     target_dir: PathBuf,
     required_dll: Option<String>,
     root_loader: bool,
@@ -184,10 +185,12 @@ enum UiEvent {
         result: Result<Vec<ModRequirement>, String>,
     },
     UpdateCheck {
+        generation: u64,
         dll_name: String,
         result: Result<Option<ReleaseUpdate>, String>,
     },
     UpdateAll {
+        generation: u64,
         available: Vec<(InstalledMod, ReleaseUpdate)>,
         latest: Vec<String>,
         failures: Vec<String>,
@@ -212,6 +215,18 @@ enum UiEvent {
     },
 }
 
+fn update_event_is_current(event: &UiEvent, generation: u64) -> bool {
+    match event {
+        UiEvent::UpdateCheck {
+            generation: origin, ..
+        }
+        | UiEvent::UpdateAll {
+            generation: origin, ..
+        } => *origin == generation,
+        _ => true,
+    }
+}
+
 pub struct App {
     prefs: Preferences,
     translator: Translator,
@@ -224,6 +239,7 @@ pub struct App {
     selected_dll: Option<String>,
     updates: HashMap<String, ReleaseUpdate>,
     latest_mods: HashSet<String>,
+    installation_generation: u64,
     catalog: Vec<CatalogMod>,
     selected_catalog: Option<String>,
     catalog_loading: bool,
@@ -364,6 +380,7 @@ impl App {
             selected_dll: None,
             updates: HashMap::new(),
             latest_mods: HashSet::new(),
+            installation_generation: 0,
             catalog: Vec::new(),
             selected_catalog: None,
             catalog_loading: false,
@@ -597,6 +614,7 @@ impl App {
     }
 
     fn check_all_updates(&mut self, force: bool, ask_before_install: bool) {
+        let generation = self.installation_generation;
         let targets: Vec<_> = self
             .mods
             .iter()
@@ -623,6 +641,7 @@ impl App {
                 }
             }
             let _ = sender.send(UiEvent::UpdateAll {
+                generation,
                 available,
                 latest,
                 failures,
@@ -637,13 +656,18 @@ impl App {
             return;
         }
         let dll_name = item.dll_name.clone();
+        let generation = self.installation_generation;
         self.status = self
             .translator
             .format("Checking GitHub releases for {p0}…", &[&item.name]);
         self.worker(move |sender| {
             let result = github::latest_release(&item.repository, Some(&item.version), force)
                 .map_err(|error| format!("{error:#}"));
-            let _ = sender.send(UiEvent::UpdateCheck { dll_name, result });
+            let _ = sender.send(UiEvent::UpdateCheck {
+                generation,
+                dll_name,
+                result,
+            });
         });
     }
 
@@ -697,6 +721,7 @@ impl App {
         if self.game == game {
             return;
         }
+        self.invalidate_installation_updates();
         self.game = game;
         self.prefs.game = game;
         self.path_input = self.prefs.installation(game);
@@ -711,8 +736,6 @@ impl App {
                 }
             }
         };
-        self.updates.clear();
-        self.latest_mods.clear();
         self.selected_dll = None;
         if let Err(error) = self.prefs.save() {
             self.status = format!("Could not save game preference: {error:#}");
@@ -732,6 +755,7 @@ impl App {
                 "Wait for the current installation to finish before changing paths.".into();
             return;
         }
+        self.invalidate_installation_updates();
         match core::validate_azimuth(&self.path_input) {
             Ok(root) => {
                 self.path_input = root.display().to_string();
@@ -745,8 +769,6 @@ impl App {
                             format!("Connected, but could not save preferences: {error:#}")
                     }
                 }
-                self.updates.clear();
-                self.latest_mods.clear();
                 self.refresh_all();
                 self.check_all_updates(false, false);
             }
@@ -755,6 +777,15 @@ impl App {
                 self.refresh_all();
                 self.status = format!("Invalid Azimuth folder: {error:#}");
             }
+        }
+    }
+
+    fn invalidate_installation_updates(&mut self) {
+        self.installation_generation = self.installation_generation.wrapping_add(1);
+        self.updates.clear();
+        self.latest_mods.clear();
+        if matches!(self.dialog, Some(Dialog::UpdateAll(..))) {
+            self.dialog = None;
         }
     }
 
@@ -814,12 +845,14 @@ impl App {
             let result = match &pending.kind {
                 LocalPackageKind::Dll(name) => core::install_local_dll(
                     pending.source.path(),
+                    &pending.root,
                     &pending.target_dir,
                     name,
                     overwrite,
                 ),
                 LocalPackageKind::Zip => core::install_mod_archive(
                     pending.source.path(),
+                    &pending.root,
                     &pending.target_dir,
                     None,
                     overwrite,
@@ -895,6 +928,10 @@ impl App {
                     let _ = fs::remove_file(&archive);
                     return Err(error);
                 }
+                if let Err(error) = core::validate_installation_directory(&root, &target_dir) {
+                    let _ = fs::remove_file(&archive);
+                    return Err(error);
+                }
                 let conflicts = match core::archive_conflicts(
                     &archive,
                     &target_dir,
@@ -911,6 +948,7 @@ impl App {
                 Ok(PendingInstall {
                     archive,
                     mod_info: mod_info.clone(),
+                    root,
                     target_dir,
                     required_dll,
                     root_loader,
@@ -930,6 +968,7 @@ impl App {
         self.worker(move |sender| {
             let result = core::install_mod_archive(
                 &pending.archive,
+                &pending.root,
                 &pending.target_dir,
                 pending.required_dll.as_deref(),
                 true,
@@ -1005,6 +1044,7 @@ impl App {
                     };
                     let install = core::install_mod_archive(
                         &archive,
+                        &root,
                         target,
                         Some(required),
                         true,
@@ -1168,6 +1208,9 @@ impl App {
 
     fn drain_events(&mut self, context: &egui::Context) {
         while let Ok(event) = self.rx.try_recv() {
+            if !update_event_is_current(&event, self.installation_generation) {
+                continue;
+            }
             match event {
                 UiEvent::Catalog(result) => {
                     self.catalog_loading = false;
@@ -1265,7 +1308,11 @@ impl App {
                         }
                     }
                 }
-                UiEvent::UpdateCheck { dll_name, result } => match result {
+                UiEvent::UpdateCheck {
+                    generation: _,
+                    dll_name,
+                    result,
+                } => match result {
                     Ok(Some(update)) => {
                         self.latest_mods.remove(&dll_name.to_lowercase());
                         self.updates.insert(dll_name.to_lowercase(), update.clone());
@@ -1281,6 +1328,7 @@ impl App {
                     Err(error) => self.status = format!("Update check failed: {error}"),
                 },
                 UiEvent::UpdateAll {
+                    generation,
                     available,
                     latest,
                     failures,
@@ -1315,7 +1363,7 @@ impl App {
                                 format!(" {} check(s) failed.", failures.len())
                             }
                         );
-                        self.dialog = Some(Dialog::UpdateAll(available));
+                        self.dialog = Some(Dialog::UpdateAll(generation, available));
                     } else {
                         self.status = format!(
                             "Found {} update(s). Review them on Installed Mods.",
@@ -1516,7 +1564,7 @@ impl App {
                 format!("{}: {}", self.t("Mod files already exist"), item.name)
             }
             Dialog::Uninstall(item) => format!("{}: {}", self.t("Uninstall mod"), item.name),
-            Dialog::UpdateAll(_) => self.t("Update all mods"),
+            Dialog::UpdateAll(..) => self.t("Update all mods"),
             Dialog::AppUpdate(version) => format!(
                 "{}: {version}",
                 self.t("Anthem Mod Loader update available")
@@ -1618,7 +1666,7 @@ impl App {
                             }
                         });
                     }
-                    Dialog::UpdateAll(items) => {
+                    Dialog::UpdateAll(_, items) => {
                         ui.label(self.t("Download and install all available updates now? Existing INI files will be preserved."));
                         egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                             for (item, update) in items {
@@ -1691,8 +1739,8 @@ impl App {
                         self.perform_uninstall(item);
                     }
                 }
-                Dialog::UpdateAll(items) => {
-                    if accepted {
+                Dialog::UpdateAll(generation, items) => {
+                    if accepted && generation == self.installation_generation {
                         self.update_mods(items);
                     }
                 }
@@ -1724,6 +1772,7 @@ impl App {
             }
         };
         match core::uninstall_mod(
+            root,
             &target,
             &item.dll_name,
             Some(&manifest),
@@ -2061,6 +2110,7 @@ fn prepare_local_install(
     );
     snapshot.flush()?;
     let target_dir = root.join(game.mods_folder());
+    core::validate_installation_directory(&root, &target_dir)?;
     let conflicts = match &kind {
         LocalPackageKind::Dll(dll) => core::local_dll_conflicts(&target_dir, dll)?,
         LocalPackageKind::Zip => core::archive_conflicts(
@@ -2634,6 +2684,27 @@ mod layout_tests {
     use super::*;
 
     #[test]
+    fn update_events_from_a_previous_installation_are_discarded() {
+        let single = UiEvent::UpdateCheck {
+            generation: 1,
+            dll_name: "sample.dll".into(),
+            result: Ok(None),
+        };
+        let all = UiEvent::UpdateAll {
+            generation: 1,
+            available: Vec::new(),
+            latest: vec!["sample.dll".into()],
+            failures: Vec::new(),
+            ask_before_install: true,
+        };
+        assert!(update_event_is_current(&single, 1));
+        assert!(update_event_is_current(&all, 1));
+        assert!(!update_event_is_current(&single, 2));
+        assert!(!update_event_is_current(&all, 2));
+        assert!(!update_event_is_current(&single, 3));
+    }
+
+    #[test]
     fn saved_theme_restores_matching_palette_and_controls_after_switching() {
         let context = egui::Context::default();
         for theme in ["rusty", "fh2mods", "default", "rusty"] {
@@ -2714,6 +2785,7 @@ mod layout_tests {
         fs::write(&archive, b"source changed").unwrap();
         core::install_mod_archive(
             pending.source.path(),
+            &pending.root,
             &pending.target_dir,
             None,
             false,
@@ -2747,8 +2819,14 @@ mod layout_tests {
             let LocalPackageKind::Dll(name) = &pending.kind else {
                 panic!("expected DLL");
             };
-            core::install_local_dll(pending.source.path(), &pending.target_dir, name, false)
-                .unwrap();
+            core::install_local_dll(
+                pending.source.path(),
+                &pending.root,
+                &pending.target_dir,
+                name,
+                false,
+            )
+            .unwrap();
             assert_eq!(
                 fs::read(root.join(game.mods_folder()).join("example.DLL")).unwrap(),
                 b"mod"
