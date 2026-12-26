@@ -14,7 +14,7 @@ This is a standalone Windows app, not a replacement for Azimuth or an in-game mo
 - Marks already-installed shop mods with a green checkmark.
 - Shows dependency requirements and checks for missing, disabled, or outdated dependencies.
 - Reads platform logs and shows relevant warnings/errors for the selected mod. The Platform Log tab can copy the entire selected log to the clipboard.
-- Launches FH2 or FH3 directly, or opens the Azimuth launcher.
+- Launches FH2, FH2 F&F, or FH3 directly, or opens the Azimuth launcher.
 
 ## Requirements for the portable EXE
 
@@ -47,10 +47,10 @@ There is no installer, and you do not need to copy this app into `fh2-mods`. The
 | Game | Installed-mod folder | Shop | Direct Play |
 | --- | --- | --- | --- |
 | Forza Horizon 2 | `fh2-mods` | Yes | Yes |
-| Forza Horizon 2 F&F | `fh2ff-mods` | No | Not yet; use Open Azimuth |
+| Forza Horizon 2 F&F | `fh2ff-mods` | No | Yes |
 | Forza Horizon 3 | `fh3-mods` | No | Yes |
 
-Each game keeps its own selected installation and cached mod state. **Play** starts Azimuth with `--game=fh2 --skip-launcher` or `--game=fh3 --skip-launcher`. **Open Azimuth** opens the launcher without those arguments.
+Each game keeps its own selected installation and cached mod state. **Play** starts Azimuth with `--game=fh2`, `--game=fh2-ff`, or `--game=fh3` and `--skip-launcher`. Add the game in Azimuth first. **Open Azimuth** opens the launcher without those arguments.
 
 Use **Install loader** if the platform or Extra Options is missing. Root loaders are installed beside `azimuth.exe`, not inside the mod folder:
 
@@ -117,7 +117,7 @@ cargo test --target x86_64-pc-windows-msvc
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.5.0` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
+`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.5.1` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
 
 ## Contributing
 

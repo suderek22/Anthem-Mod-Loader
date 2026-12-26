@@ -189,10 +189,7 @@ impl App {
             .clicked()
         {
             if let (Some(root), Some(command_id)) = (&self.root, self.game.command_id()) {
-                if self.game == Game::Fh2FastFurious {
-                    self.status =
-                        "Direct Play support for F&F is not available. Use Open Azimuth.".into();
-                } else if self.installing {
+                if self.installing {
                     self.status = "Wait for the installation to finish before playing.".into();
                 } else if let Err(error) = std::process::Command::new(root.join("azimuth.exe"))
                     .args([format!("--game={command_id}"), "--skip-launcher".into()])
@@ -204,9 +201,6 @@ impl App {
                     self.status = "Azimuth started.".into();
                 }
             }
-        }
-        if self.game == Game::Fh2FastFurious {
-            ui.label(RichText::new("F&F direct Play is unavailable.").color(palette.dim));
         }
         if ui
             .add_enabled_ui(self.root.is_some() && !self.installing, |ui| {
