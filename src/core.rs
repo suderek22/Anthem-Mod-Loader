@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zip::ZipArchive;
 
 const ARCHIVE_LIMIT: u64 = 200 * 1024 * 1024;
+const ARCHIVE_ENTRY_LIMIT: usize = 4096;
 const PLATFORM_FILES: &[&str] = &[
     "platform-disabled.txt",
     "platform-online.txt",
@@ -137,6 +138,112 @@ pub fn validate_azimuth(path: impl AsRef<Path>) -> Result<PathBuf> {
         "Select the folder containing azimuth.exe."
     );
     Ok(root)
+}
+
+pub fn validate_installation_directory(installation_root: &Path, target: &Path) -> Result<()> {
+    let root = installation_root
+        .canonicalize()
+        .with_context(|| format!("Could not resolve {}", installation_root.display()))?;
+    if target == installation_root {
+        return Ok(());
+    }
+    let parent = target
+        .parent()
+        .context("Installation folder has no parent")?;
+    ensure!(
+        parent.canonicalize()? == root,
+        "The mod folder must be directly inside the selected Azimuth installation."
+    );
+    match fs::symlink_metadata(target) {
+        Ok(_) => ensure!(
+            target.canonicalize()?.starts_with(&root),
+            "The mod folder resolves outside the selected Azimuth installation."
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("Could not inspect the mod folder"),
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn lock_installation_directory(
+    installation_root: &Path,
+    target: &Path,
+    create: bool,
+) -> Result<Vec<std::os::windows::io::OwnedHandle>> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+        OPEN_EXISTING,
+    };
+
+    fn lock(path: &Path) -> Result<OwnedHandle> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("Could not lock installation folder {}", path.display()));
+        }
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!("Could not inspect installation folder {}", path.display())
+            });
+        }
+        ensure!(
+            info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "Installation folders cannot be junctions or symbolic links: {}",
+            path.display()
+        );
+        Ok(handle)
+    }
+
+    let root = installation_root.canonicalize()?;
+    let mut handles = vec![lock(&root)?];
+    validate_installation_directory(installation_root, target)?;
+    if target != installation_root {
+        if create {
+            match fs::create_dir(target) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("Could not create {}", target.display()));
+                }
+            }
+        }
+        handles.push(lock(target)?);
+        validate_installation_directory(installation_root, target)?;
+    }
+    Ok(handles)
+}
+
+#[cfg(not(windows))]
+fn lock_installation_directory(
+    installation_root: &Path,
+    target: &Path,
+    create: bool,
+) -> Result<()> {
+    validate_installation_directory(installation_root, target)?;
+    if create {
+        fs::create_dir_all(target)?;
+    }
+    validate_installation_directory(installation_root, target)
 }
 
 fn read_lines(path: &Path) -> Result<Vec<String>> {
@@ -419,11 +526,13 @@ pub fn save_ini(path: &Path, text: &str) -> Result<()> {
 }
 
 pub fn uninstall_mod(
+    installation_root: &Path,
     mods_dir: &Path,
     dll_name: &str,
     manifest_dir: Option<&Path>,
     ini_path: Option<&Path>,
 ) -> Result<Vec<PathBuf>> {
+    let _guard = lock_installation_directory(installation_root, mods_dir, false)?;
     ensure!(
         Path::new(dll_name)
             .file_name()
@@ -586,6 +695,10 @@ fn package_payload(
     root_loader: bool,
     mod_folder: &str,
 ) -> Result<(Vec<PackageEntry>, String)> {
+    ensure!(
+        archive.len() <= ARCHIVE_ENTRY_LIMIT,
+        "Archive contains more than {ARCHIVE_ENTRY_LIMIT} entries."
+    );
     let mut files = BTreeMap::<String, PackageEntry>::new();
     let mut root_dlls = BTreeMap::<String, PackageEntry>::new();
     let mut expanded_size = 0u64;
@@ -804,12 +917,13 @@ fn validate_local_dll_name(dll_name: &str) -> Result<()> {
 
 pub fn install_local_dll(
     source: &Path,
+    installation_root: &Path,
     mods_dir: &Path,
     dll_name: &str,
     overwrite: bool,
 ) -> Result<InstallResult> {
     validate_local_dll_name(dll_name)?;
-    fs::create_dir_all(mods_dir)?;
+    let _guard = lock_installation_directory(installation_root, mods_dir, true)?;
     let target = safe_target(mods_dir, dll_name)?;
     let mut input =
         File::open(source).with_context(|| format!("Could not read {}", source.display()))?;
@@ -836,6 +950,7 @@ pub fn install_local_dll(
 
 pub fn install_mod_archive(
     archive_path: &Path,
+    installation_root: &Path,
     mods_dir: &Path,
     required_dll: Option<&str>,
     overwrite: bool,
@@ -850,7 +965,7 @@ pub fn install_mod_archive(
             "The requested mod must be a DLL filename."
         );
     }
-    fs::create_dir_all(mods_dir)?;
+    let _guard = lock_installation_directory(installation_root, mods_dir, true)?;
     let root = mods_dir.canonicalize()?;
     let mut archive = ZipArchive::new(File::open(archive_path)?)?;
     let (entries, primary_dll) =
@@ -1311,7 +1426,17 @@ mod tests {
                 ("package/fh2-mods/sounds/old.bank", b"stale"),
             ],
         );
-        install_mod_archive(&old, &mods, None, true, Some(&manifests), false, "fh2-mods").unwrap();
+        install_mod_archive(
+            &old,
+            temp.path(),
+            &mods,
+            None,
+            true,
+            Some(&manifests),
+            false,
+            "fh2-mods",
+        )
+        .unwrap();
         let fresh = temp.path().join("fresh.zip");
         make_archive(
             &fresh,
@@ -1323,6 +1448,7 @@ mod tests {
         );
         let result = install_mod_archive(
             &fresh,
+            temp.path(),
             &mods,
             Some("sample.dll"),
             true,
@@ -1364,7 +1490,19 @@ mod tests {
         bytes[position] ^= 1;
         fs::write(&archive, bytes).unwrap();
 
-        assert!(install_mod_archive(&archive, &mods, None, true, None, false, "fh2-mods").is_err());
+        assert!(
+            install_mod_archive(
+                &archive,
+                temp.path(),
+                &mods,
+                None,
+                true,
+                None,
+                false,
+                "fh2-mods"
+            )
+            .is_err()
+        );
         assert_eq!(fs::read(mods.join("sample.dll")).unwrap(), b"existing");
         assert_eq!(fs::read_dir(&mods).unwrap().count(), 2);
         assert_eq!(fs::read_dir(mods.join("sounds")).unwrap().count(), 0);
@@ -1376,7 +1514,17 @@ mod tests {
                 ("fh2-mods/sounds/asset.bank", payload),
             ],
         );
-        install_mod_archive(&archive, &mods, None, true, None, false, "fh2-mods").unwrap();
+        install_mod_archive(
+            &archive,
+            temp.path(),
+            &mods,
+            None,
+            true,
+            None,
+            false,
+            "fh2-mods",
+        )
+        .unwrap();
         assert_eq!(fs::read(mods.join("sample.dll")).unwrap(), b"new");
         assert_eq!(fs::read(mods.join("sounds/asset.bank")).unwrap(), payload);
     }
@@ -1391,7 +1539,19 @@ mod tests {
         let archive = temp.path().join("package.zip");
         make_archive(&archive, &[("fh2-mods/sample.dll", b"new")]);
 
-        assert!(install_mod_archive(&archive, &mods, None, true, None, false, "fh2-mods").is_err());
+        assert!(
+            install_mod_archive(
+                &archive,
+                temp.path(),
+                &mods,
+                None,
+                true,
+                None,
+                false,
+                "fh2-mods"
+            )
+            .is_err()
+        );
         assert_eq!(fs::read(&existing).unwrap(), b"not ours");
     }
 
@@ -1431,7 +1591,17 @@ mod tests {
             ],
         );
         assert!(
-            install_mod_archive(&ambiguous, &mods, None, true, None, false, "fh2-mods").is_err()
+            install_mod_archive(
+                &ambiguous,
+                temp.path(),
+                &mods,
+                None,
+                true,
+                None,
+                false,
+                "fh2-mods"
+            )
+            .is_err()
         );
         assert!(!mods.join("one.dll").exists());
     }
@@ -1458,6 +1628,85 @@ mod tests {
     }
 
     #[test]
+    fn archive_entry_limit_rejects_excessive_empty_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let mods = temp.path().join("fh2-mods");
+        let archive = temp.path().join("many.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&archive).unwrap());
+        let options = SimpleFileOptions::default();
+        writer.start_file("fh2-mods/sample.dll", options).unwrap();
+        writer.write_all(b"mod").unwrap();
+        for index in 0..ARCHIVE_ENTRY_LIMIT - 1 {
+            writer
+                .start_file(format!("fh2-mods/assets/{index}"), options)
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        assert!(archive_conflicts(&archive, &mods, None, false, "fh2-mods").is_ok());
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&archive)
+            .unwrap();
+        let mut writer = zip::ZipWriter::new_append(file).unwrap();
+        writer.start_file("fh2-mods/assets/extra", options).unwrap();
+        writer.finish().unwrap();
+        let error = install_mod_archive(
+            &archive,
+            temp.path(),
+            &mods,
+            None,
+            false,
+            None,
+            false,
+            "fh2-mods",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("entries"));
+        assert!(!mods.join("sample.dll").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mod_directory_junction_cannot_redirect_install_or_uninstall() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("game");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("sample.dll"), b"existing").unwrap();
+        let mods = root.join("fh2-mods");
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&mods)
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let archive = temp.path().join("mod.zip");
+        make_archive(&archive, &[("fh2-mods/sample.dll", b"new")]);
+        assert!(
+            install_mod_archive(&archive, &root, &mods, None, true, None, false, "fh2-mods")
+                .is_err()
+        );
+        assert!(uninstall_mod(&root, &mods, "sample.dll", None, None).is_err());
+        assert_eq!(fs::read(outside.join("sample.dll")).unwrap(), b"existing");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installation_lock_prevents_directory_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("game");
+        let mods = root.join("fh2-mods");
+        fs::create_dir_all(&mods).unwrap();
+        let guard = lock_installation_directory(&root, &mods, false).unwrap();
+        assert!(fs::rename(&mods, root.join("renamed")).is_err());
+        drop(guard);
+        fs::rename(&mods, root.join("renamed")).unwrap();
+    }
+
+    #[test]
     fn archive_selects_only_the_requested_game_folder() {
         let temp = tempfile::tempdir().unwrap();
         let mods = temp.path().join("fh2-mods");
@@ -1472,6 +1721,7 @@ mod tests {
         );
         install_mod_archive(
             &archive,
+            temp.path(),
             &mods,
             Some("FH2ANNA.dll"),
             true,
@@ -1484,6 +1734,7 @@ mod tests {
         let ff = temp.path().join("fh2ff-mods");
         install_mod_archive(
             &archive,
+            temp.path(),
             &ff,
             Some("FH2ANNA.dll"),
             false,
@@ -1537,14 +1788,14 @@ mod tests {
             local_dll_conflicts(&mods, "sample.dll").unwrap(),
             vec!["sample.dll"]
         );
-        assert!(install_local_dll(&source, &mods, "sample.dll", false).is_err());
+        assert!(install_local_dll(&source, temp.path(), &mods, "sample.dll", false).is_err());
         assert_eq!(fs::read(mods.join("sample.dll")).unwrap(), b"old");
-        install_local_dll(&source, &mods, "sample.dll", true).unwrap();
+        install_local_dll(&source, temp.path(), &mods, "sample.dll", true).unwrap();
         assert_eq!(fs::read(mods.join("sample.dll")).unwrap(), b"new");
         assert_eq!(fs::read(&source).unwrap(), b"new");
         assert_eq!(fs::read(mods.join("sample.ini")).unwrap(), b"settings");
         assert_eq!(fs::read(mods.join("resource.bank")).unwrap(), b"resource");
-        assert!(install_local_dll(&source, &mods, "../evil.dll", true).is_err());
+        assert!(install_local_dll(&source, temp.path(), &mods, "../evil.dll", true).is_err());
     }
 
     #[test]
