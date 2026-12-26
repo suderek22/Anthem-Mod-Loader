@@ -1119,28 +1119,40 @@ pub fn read_game_info(root: &Path, game: Game) -> Result<GameInfo> {
     Ok(info)
 }
 
+#[cfg(windows)]
+fn version_from_resource(buffer: &[u8], value: *const u8, length: u32) -> Result<String> {
+    const FIXED_FILE_INFO_SIZE: usize = 13 * std::mem::size_of::<u32>();
+
+    ensure!(
+        !value.is_null() && length as usize >= FIXED_FILE_INFO_SIZE,
+        "Incomplete version resource"
+    );
+    let offset = (value as usize)
+        .checked_sub(buffer.as_ptr() as usize)
+        .context("Version resource pointer is outside its buffer")?;
+    let info = buffer
+        .get(offset..)
+        .and_then(|remaining| remaining.get(..FIXED_FILE_INFO_SIZE))
+        .context("Version resource pointer is outside its buffer")?;
+    let signature = u32::from_le_bytes(info[0..4].try_into()?);
+    ensure!(signature == 0xFEEF04BD, "Invalid version resource");
+    let version_ms = u32::from_le_bytes(info[8..12].try_into()?);
+    let version_ls = u32::from_le_bytes(info[12..16].try_into()?);
+    Ok(format!(
+        "{}.{}.{}.{}",
+        version_ms >> 16,
+        version_ms & 0xffff,
+        version_ls >> 16,
+        version_ls & 0xffff
+    ))
+}
+
 pub fn file_version(path: &Path) -> Result<String> {
     #[cfg(windows)]
     {
         use std::ffi::c_void;
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Foundation::GetLastError;
-        #[repr(C)]
-        struct FixedFileInfo {
-            signature: u32,
-            structure_version: u32,
-            file_version_ms: u32,
-            file_version_ls: u32,
-            product_version_ms: u32,
-            product_version_ls: u32,
-            flags_mask: u32,
-            flags: u32,
-            file_os: u32,
-            file_type: u32,
-            file_subtype: u32,
-            file_date_ms: u32,
-            file_date_ls: u32,
-        }
         #[link(name = "version")]
         unsafe extern "system" {
             fn GetFileVersionInfoSizeW(file_name: *const u16, handle: *mut u32) -> u32;
@@ -1197,36 +1209,9 @@ pub fn file_version(path: &Path) -> Result<String> {
                 &mut length,
             )
         };
-        ensure!(
-            ok != 0 && length as usize >= std::mem::size_of::<FixedFileInfo>(),
-            "Incomplete version resource in {}",
-            path.display()
-        );
-        let info = unsafe { &*value.cast::<FixedFileInfo>() };
-        ensure!(
-            info.signature == 0xFEEF04BD,
-            "Invalid version resource in {}",
-            path.display()
-        );
-        let _ = (
-            info.structure_version,
-            info.product_version_ms,
-            info.product_version_ls,
-            info.flags_mask,
-            info.flags,
-            info.file_os,
-            info.file_type,
-            info.file_subtype,
-            info.file_date_ms,
-            info.file_date_ls,
-        );
-        Ok(format!(
-            "{}.{}.{}.{}",
-            info.file_version_ms >> 16,
-            info.file_version_ms & 0xffff,
-            info.file_version_ls >> 16,
-            info.file_version_ls & 0xffff
-        ))
+        ensure!(ok != 0, "Incomplete version resource in {}", path.display());
+        version_from_resource(&buffer, value.cast::<u8>(), length)
+            .with_context(|| format!("Could not parse version resource in {}", path.display()))
     }
     #[cfg(not(windows))]
     {
@@ -1240,6 +1225,40 @@ mod tests {
     use super::*;
     use std::io::Write;
     use zip::write::SimpleFileOptions;
+
+    #[cfg(windows)]
+    #[test]
+    fn version_resource_checks_pointer_length_and_signature() {
+        let mut buffer = [0u8; 53];
+        buffer[1..5].copy_from_slice(&0xFEEF04BDu32.to_le_bytes());
+        buffer[9..13].copy_from_slice(&0x0001_0002u32.to_le_bytes());
+        buffer[13..17].copy_from_slice(&0x0003_0004u32.to_le_bytes());
+        let value = buffer.as_ptr().wrapping_add(1);
+
+        assert_eq!(
+            version_from_resource(&buffer, value, 52).unwrap(),
+            "1.2.3.4"
+        );
+        assert!(version_from_resource(&buffer, std::ptr::null(), 52).is_err());
+        assert!(version_from_resource(&buffer, value, 51).is_err());
+        assert!(version_from_resource(&buffer, buffer.as_ptr().wrapping_sub(1), 52).is_err());
+        assert!(version_from_resource(&buffer, value.wrapping_add(1), 52).is_err());
+        assert!(version_from_resource(&buffer, buffer.as_ptr().wrapping_add(53), 52).is_err());
+
+        buffer[1] = 0;
+        assert!(version_from_resource(&buffer, buffer.as_ptr().wrapping_add(1), 52).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_version_reads_a_windows_version_resource() {
+        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot is missing");
+        let version =
+            file_version(&PathBuf::from(system_root).join("System32\\kernel32.dll")).unwrap();
+        let components: Vec<_> = version.split('.').collect();
+        assert_eq!(components.len(), 4);
+        assert!(components.iter().all(|part| part.parse::<u16>().is_ok()));
+    }
 
     fn make_archive(path: &Path, files: &[(&str, &[u8])]) {
         let file = File::create(path).unwrap();
