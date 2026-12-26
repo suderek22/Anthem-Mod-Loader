@@ -232,7 +232,7 @@ fn read_bounded(response: Response, limit: u64, purpose: &str) -> Result<Vec<u8>
     Ok(bytes)
 }
 
-fn validate_repository(repository: &str) -> Result<()> {
+pub(crate) fn validate_repository(repository: &str) -> Result<()> {
     let parts: Vec<_> = repository.split('/').collect();
     ensure!(
         parts.len() == 2

@@ -64,6 +64,8 @@ Root loaders cannot be disabled through the platform's per-mod switch list. Game
 
 Select a mod on **Installed Mods** to enable/disable it, edit its INI, check for updates, or uninstall it. Enable/disable changes apply on the next game launch. INI edits save directly to the existing file.
 
+When enough space is available, the game tile switches to its 16:9 splash artwork if present. **Report a bug** requires a platform log and a GitHub repository. It prepares an editable local draft with hardware details and log excerpts, including the latest crash text if present (which may be unrelated). Each log is limited to its final 12 KiB, and WMI may underreport GPU memory. Review and remove sensitive information before copying the draft; paste it into the GitHub issue form yourself. GitHub may not apply the requested bug label for users without repository permissions.
+
 Drag a local `.dll` or `.zip` onto the Installed Mods list to install it into the selected game's mod folder. Drop one file at a time. ZIPs must contain one installable mod DLL; bundled matching INIs and resources are handled like shop packages. Existing files are listed before replacement, and existing INIs are preserved. The original dropped file is never moved or deleted.
 
 Updates preserve existing INIs, replace the selected DLL, and synchronize bundled resources, including nested folders such as HonkHonk sound banks. A successful update immediately refreshes the displayed version and shows **Latest**.

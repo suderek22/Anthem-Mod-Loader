@@ -1,3 +1,4 @@
+mod bug_report;
 mod installed;
 mod settings;
 mod shop;
@@ -278,6 +279,7 @@ struct PendingLocalInstall {
 }
 
 enum UiEvent {
+    BugReport(Result<bug_report::BugReport, String>),
     Catalog(Result<Vec<CatalogMod>, String>),
     Cover {
         url: String,
@@ -361,6 +363,7 @@ pub struct App {
     cover_cache_sizes: HashMap<String, usize>,
     cover_cache_bytes: usize,
     game_texture: Option<TextureHandle>,
+    splash_texture: Option<TextureHandle>,
     game_info: GameInfo,
     log_text: String,
     log_path: Option<PathBuf>,
@@ -372,6 +375,8 @@ pub struct App {
     window_effect: Option<window_effect::Effect>,
     about_update_status: String,
     show_license: bool,
+    bug_report: Option<bug_report::BugReport>,
+    bug_report_pending: bool,
     edit_ini: Option<(PathBuf, String)>,
     dialog: Option<Dialog>,
     pending_slug: Option<String>,
@@ -506,6 +511,7 @@ impl App {
             cover_cache_sizes: HashMap::new(),
             cover_cache_bytes: 0,
             game_texture: None,
+            splash_texture: None,
             game_info: GameInfo::default(),
             log_text: String::new(),
             log_path: None,
@@ -516,6 +522,8 @@ impl App {
             window_effect: None,
             about_update_status: String::new(),
             show_license: false,
+            bug_report: None,
+            bug_report_pending: false,
             theme_choice,
             edit_ini: None,
             dialog: None,
@@ -673,6 +681,7 @@ impl App {
 
     fn refresh_game_info(&mut self) {
         self.game_texture = None;
+        self.splash_texture = None;
         let Some(root) = &self.root else {
             self.game_info = GameInfo::default();
             return;
@@ -689,6 +698,22 @@ impl App {
                         image.width() as usize,
                         image.height() as usize,
                     ));
+                }
+                if let Some(path) = &info.splash_path {
+                    match image::open(path) {
+                        Ok(image) => {
+                            self.splash_texture = Some(load_texture(
+                                &self.ctx(),
+                                "game-splash",
+                                image.to_rgba8().into_raw(),
+                                image.width() as usize,
+                                image.height() as usize,
+                            ));
+                        }
+                        Err(error) => {
+                            self.status = format!("Could not read game splash: {error}");
+                        }
+                    }
                 }
                 self.game_info = info;
             }
@@ -1324,6 +1349,15 @@ impl App {
                 continue;
             }
             match event {
+                UiEvent::BugReport(result) => {
+                    self.bug_report_pending = false;
+                    match result {
+                        Ok(report) => self.bug_report = Some(report),
+                        Err(error) => {
+                            self.status = format!("Could not prepare bug report: {error}")
+                        }
+                    }
+                }
                 UiEvent::Catalog(result) => {
                     self.catalog_loading = false;
                     match result {
@@ -2263,6 +2297,39 @@ impl eframe::App for App {
                 }
             });
         self.draw_ini_editor(context);
+        if let Some(report) = &mut self.bug_report {
+            let mut open = true;
+            let mut open_issue = false;
+            egui::Window::new("Review bug report")
+                .open(&mut open)
+                .default_size([760.0, 560.0])
+                .resizable(true)
+                .show(context, |ui| {
+                    ui.label("Review and remove sensitive information before copying. Logs are not sent automatically.");
+                    egui::ScrollArea::vertical().max_height(430.0).show(ui, |ui| {
+                        ui.add(egui::TextEdit::multiline(&mut report.body).desired_width(f32::INFINITY).desired_rows(22));
+                    });
+                    if ui.button("Copy report and open GitHub issue").clicked() {
+                        context.copy_text(report.body.clone());
+                        open_issue = true;
+                    }
+                });
+            if open_issue {
+                let url = format!(
+                    "https://github.com/{}/issues/new?labels=bug",
+                    report.repository
+                );
+                if let Err(error) = open::that(url) {
+                    self.status = format!("Report copied, but could not open GitHub: {error}");
+                } else {
+                    self.status =
+                        "Report copied. Paste and review it in the GitHub issue form.".into();
+                }
+            }
+            if !open {
+                self.bug_report = None;
+            }
+        }
         if self.show_license {
             egui::Window::new(self.t("License"))
                 .open(&mut self.show_license)

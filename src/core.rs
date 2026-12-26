@@ -110,6 +110,7 @@ pub struct GameInfo {
     pub version: String,
     pub azimuth_version: String,
     pub cover_path: Option<PathBuf>,
+    pub splash_path: Option<PathBuf>,
     pub title_id: String,
 }
 
@@ -1205,9 +1206,10 @@ pub fn read_game_info(root: &Path, game: Game) -> Result<GameInfo> {
     for art in arts {
         let manifest = art.join("AppxManifest.xml");
         let tile = art.join("tile.png");
-        let splash = art.join("splash.jpg");
-        let has_splash = game == Game::Fh2FastFurious && splash.is_file();
-        if !manifest.is_file() && !tile.is_file() && !has_splash {
+        let splash = [art.join("splash.png"), art.join("splash.jpg")]
+            .into_iter()
+            .find(|path| path.is_file());
+        if !manifest.is_file() && !tile.is_file() && splash.is_none() {
             continue;
         }
         let mut version = String::new();
@@ -1225,9 +1227,10 @@ pub fn read_game_info(root: &Path, game: Game) -> Result<GameInfo> {
         info.version = version;
         if tile.is_file() {
             info.cover_path = Some(tile);
-        } else if has_splash {
-            info.cover_path = Some(splash);
+        } else if game == Game::Fh2FastFurious {
+            info.cover_path.clone_from(&splash);
         }
+        info.splash_path = splash;
         return Ok(info);
     }
     Ok(info)
@@ -1877,6 +1880,7 @@ mod tests {
         assert_eq!(info.title_id, "5A9771A4");
         assert_eq!(info.version, "1.0.0.6");
         assert_eq!(info.cover_path, Some(art.join("tile.png")));
+        assert_eq!(info.splash_path, Some(art.join("splash.jpg")));
 
         fs::remove_file(art.join("tile.png")).unwrap();
         assert_eq!(
@@ -1890,6 +1894,30 @@ mod tests {
             read_game_info(temp.path(), Game::Fh2FastFurious)
                 .unwrap()
                 .cover_path,
+            Some(art.join("splash.jpg"))
+        );
+    }
+
+    #[test]
+    fn game_splash_is_selected_from_same_art_directory_and_prefers_png() {
+        let temp = tempfile::tempdir().unwrap();
+        let art = temp
+            .path()
+            .join("data")
+            .join("titles")
+            .join(Game::Fh2.title_id())
+            .join("art")
+            .join("v1");
+        fs::create_dir_all(&art).unwrap();
+        fs::write(art.join("tile.png"), b"tile").unwrap();
+        fs::write(art.join("splash.jpg"), b"jpg").unwrap();
+        fs::write(art.join("splash.png"), b"png").unwrap();
+        let info = read_game_info(temp.path(), Game::Fh2).unwrap();
+        assert_eq!(info.cover_path, Some(art.join("tile.png")));
+        assert_eq!(info.splash_path, Some(art.join("splash.png")));
+        fs::remove_file(art.join("splash.png")).unwrap();
+        assert_eq!(
+            read_game_info(temp.path(), Game::Fh2).unwrap().splash_path,
             Some(art.join("splash.jpg"))
         );
     }
