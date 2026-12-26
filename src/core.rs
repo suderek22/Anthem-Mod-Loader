@@ -918,6 +918,7 @@ pub fn install_mod_archive(
                 .write(true)
                 .create_new(true)
                 .open(&temp)?;
+            staged.push((temp, target));
             let mut source = archive.by_index(entry.index)?;
             let mut buffer = [0u8; 64 * 1024];
             let mut file_size = 0u64;
@@ -934,24 +935,25 @@ pub fn install_mod_archive(
                 output.write_all(&buffer[..count])?;
             }
             output.sync_all()?;
-            staged.push((temp, target));
             owned.insert(entry.relative.clone());
         }
         Ok(())
     })();
     if let Err(error) = staging_result {
-        for (temp, _) in staged {
-            let _ = fs::remove_file(temp);
+        if let Err(cleanup_error) = cleanup_staged(&staged) {
+            return Err(error.context(format!("{cleanup_error:#}")));
         }
         return Err(error);
     }
 
     for (temp, target) in &staged {
         if let Err(error) = replace_file(temp, target) {
-            for (temp, _) in &staged {
-                let _ = fs::remove_file(temp);
+            let error = anyhow::Error::from(error)
+                .context(format!("Could not install {}", target.display()));
+            if let Err(cleanup_error) = cleanup_staged(&staged) {
+                return Err(error.context(format!("{cleanup_error:#}")));
             }
-            return Err(error).with_context(|| format!("Could not install {}", target.display()));
+            return Err(error);
         }
     }
     let mut removed_files = Vec::new();
@@ -980,6 +982,23 @@ pub fn install_mod_archive(
         files: entries.into_iter().map(|entry| entry.relative).collect(),
         removed_files,
     })
+}
+
+fn cleanup_staged(staged: &[(PathBuf, PathBuf)]) -> Result<()> {
+    let mut errors = Vec::new();
+    for (temp, _) in staged {
+        if let Err(error) = fs::remove_file(temp)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            errors.push(format!("{}: {error}", temp.display()));
+        }
+    }
+    ensure!(
+        errors.is_empty(),
+        "Could not clean up staged files: {}",
+        errors.join("; ")
+    );
+    Ok(())
 }
 
 fn manifest_path(manifest_dir: &Path, dll_name: &str) -> PathBuf {
@@ -1317,6 +1336,80 @@ mod tests {
         assert!(!mods.join("sounds/old.bank").exists());
         assert!(mods.join("sounds/new.bank").exists());
         assert!(result.preserved_ini.contains(&"sample.ini".to_owned()));
+    }
+
+    #[test]
+    fn archive_extraction_failure_cleans_all_staged_files_and_allows_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let mods = temp.path().join("fh2-mods");
+        fs::create_dir_all(&mods).unwrap();
+        fs::write(mods.join("sample.dll"), b"existing").unwrap();
+        let archive = temp.path().join("package.zip");
+        let payload = b"unique asset payload to corrupt";
+        let mut writer = zip::ZipWriter::new(File::create(&archive).unwrap());
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("fh2-mods/sample.dll", options).unwrap();
+        writer.write_all(b"new").unwrap();
+        writer
+            .start_file("fh2-mods/sounds/asset.bank", options)
+            .unwrap();
+        writer.write_all(payload).unwrap();
+        writer.finish().unwrap();
+        let mut bytes = fs::read(&archive).unwrap();
+        let position = bytes
+            .windows(payload.len())
+            .position(|window| window == payload)
+            .expect("fixture payload must be stored uncompressed");
+        bytes[position] ^= 1;
+        fs::write(&archive, bytes).unwrap();
+
+        assert!(install_mod_archive(&archive, &mods, None, true, None, false, "fh2-mods").is_err());
+        assert_eq!(fs::read(mods.join("sample.dll")).unwrap(), b"existing");
+        assert_eq!(fs::read_dir(&mods).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(mods.join("sounds")).unwrap().count(), 0);
+
+        make_archive(
+            &archive,
+            &[
+                ("fh2-mods/sample.dll", b"new"),
+                ("fh2-mods/sounds/asset.bank", payload),
+            ],
+        );
+        install_mod_archive(&archive, &mods, None, true, None, false, "fh2-mods").unwrap();
+        assert_eq!(fs::read(mods.join("sample.dll")).unwrap(), b"new");
+        assert_eq!(fs::read(mods.join("sounds/asset.bank")).unwrap(), payload);
+    }
+
+    #[test]
+    fn archive_install_does_not_remove_a_preexisting_temporary_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let mods = temp.path().join("fh2-mods");
+        fs::create_dir_all(&mods).unwrap();
+        let existing = mods.join(format!(".sample.dll.{}.tmp", std::process::id()));
+        fs::write(&existing, b"not ours").unwrap();
+        let archive = temp.path().join("package.zip");
+        make_archive(&archive, &[("fh2-mods/sample.dll", b"new")]);
+
+        assert!(install_mod_archive(&archive, &mods, None, true, None, false, "fh2-mods").is_err());
+        assert_eq!(fs::read(&existing).unwrap(), b"not ours");
+    }
+
+    #[test]
+    fn staged_cleanup_reports_errors_and_continues_removing_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("not-a-file");
+        let file = temp.path().join("staged.tmp");
+        fs::create_dir(&directory).unwrap();
+        fs::write(&file, b"staged").unwrap();
+        let staged = vec![
+            (directory.clone(), PathBuf::new()),
+            (file.clone(), PathBuf::new()),
+        ];
+
+        let error = cleanup_staged(&staged).unwrap_err().to_string();
+        assert!(error.contains(&directory.display().to_string()));
+        assert!(!file.exists());
     }
 
     #[test]
