@@ -74,7 +74,7 @@ Close the game before installing, updating, or uninstalling mods. When a new sho
 
 Downloads and archive destinations are validated. The manager does not edit saves or distribute game data. Back up anything important before changing your installation.
 
-Mod ZIP packages are limited to 4,096 entries and 200 MiB of expanded data. Mod folders must be inside the selected Azimuth installation and cannot be junctions or symbolic links.
+Mod ZIP packages are limited to 4,096 entries and 200 MiB of expanded data. Mod folders must be inside the selected Azimuth installation; they and package resource folders cannot be junctions or symbolic links.
 
 ## Mods Shop and requirements
 
@@ -121,7 +121,7 @@ cargo test --target x86_64-pc-windows-msvc
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.5.3` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
+`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.5.4` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
 
 ## Contributing
 

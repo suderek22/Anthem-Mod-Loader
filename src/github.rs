@@ -414,7 +414,7 @@ pub fn latest_release(
     )
 }
 
-pub fn download_release(update: &ReleaseUpdate, destination: &Path) -> Result<()> {
+pub fn download_release(update: &ReleaseUpdate, output: &mut File) -> Result<()> {
     let url = Url::parse(&update.download_url).context("Invalid GitHub release URL")?;
     ensure!(
         url.scheme() == "https" && url.host_str() == Some("github.com"),
@@ -440,9 +440,8 @@ pub fn download_release(update: &ReleaseUpdate, destination: &Path) -> Result<()
     {
         bail!("The release archive is larger than the 200 MiB safety limit.");
     }
-    let mut output = File::create(destination)?;
     let mut limited = response.take(ARCHIVE_LIMIT + 1);
-    let copied = std::io::copy(&mut limited, &mut output)?;
+    let copied = std::io::copy(&mut limited, &mut *output)?;
     ensure!(
         copied <= ARCHIVE_LIMIT,
         "The release archive is larger than the 200 MiB safety limit."
@@ -451,7 +450,7 @@ pub fn download_release(update: &ReleaseUpdate, destination: &Path) -> Result<()
     Ok(())
 }
 
-pub fn download_catalog_asset(url: &str, destination: &Path) -> Result<()> {
+pub fn download_catalog_asset(url: &str, output: &mut File) -> Result<()> {
     let url = Url::parse(url).context("Catalog package URL is invalid")?;
     ensure!(url.scheme() == "https", "Catalog packages must use HTTPS.");
     let host = url.host_str().context("Catalog package URL has no host")?;
@@ -488,9 +487,8 @@ pub fn download_catalog_asset(url: &str, destination: &Path) -> Result<()> {
     {
         bail!("The catalog package is larger than the 200 MiB safety limit.");
     }
-    let mut output = File::create(destination)?;
     let mut limited = response.take(ARCHIVE_LIMIT + 1);
-    let copied = std::io::copy(&mut limited, &mut output)?;
+    let copied = std::io::copy(&mut limited, &mut *output)?;
     ensure!(
         copied <= ARCHIVE_LIMIT,
         "The catalog package is larger than the 200 MiB safety limit."
