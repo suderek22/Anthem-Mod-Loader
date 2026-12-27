@@ -1,0 +1,106 @@
+# Plugin interface v1
+
+Plugins are trusted native Windows x64 DLLs. They execute with the launcher's
+permissions, can access user files and the network, and can crash the launcher.
+Install plugins only from sources you trust. A plugin is loaded automatically
+at startup from `%APPDATA%\AnthemModLoader\plugins\<folder>\plugin.dll`, unless
+that folder is disabled in the launcher. Enable/disable changes require a
+restart. Plugin resources may be kept alongside the DLL.
+
+## ABI
+
+`plugins\sdk\anthem_plugin.h` defines the versioned C ABI. Export
+`anthem_plugin_v1`, returning a pointer to a descriptor valid until the DLL is
+unloaded. The descriptor contains its size, ABI version, ID, name, author,
+version, GitHub `owner/repository` (or an empty string), description, and
+callback. Strings are NUL-terminated UTF-8. IDs use lowercase ASCII letters,
+digits, and hyphens. The callback receives a NUL-terminated UTF-8 JSON request
+and returns a NUL-terminated UTF-8 JSON response. The response remains valid
+until the next callback. Calls currently occur on the UI thread, so callbacks
+must return promptly. Do not unwind exceptions across the ABI.
+
+ABI v1 descriptor fields and documented request and response meanings are
+compatibility commitments. New optional JSON fields and contributions may be
+added without changing existing fields; plugins should ignore unknown request
+fields. Breaking ABI changes require a new version and entry point.
+
+The callback must return an object. Return `{"error":"description"}` to report
+an error. Host requests and plugin responses are limited to 1 MiB.
+
+## Implemented contributions
+
+For `{"method":"contributions"}`, return arrays named `tabs`, `settings`,
+`actions`, `panels`, `themes`, `fonts`, `languages`, and `games`. The first two contain objects with `id` and `label`.
+Actions and panels additionally specify a `surface`.
+
+The host requests panel contents using `{"method":"render","surface":...,
+"panel":...,"context":...}`. Return `{"widgets":[...]}`. Supported widget
+types are `heading` and `label` (`text`); `button` (`id`, `label`); `checkbox`
+(`id`, `label`, `value`); `text_input` (`id`, `label`, `value`); and
+`separator`. An interaction invokes `{"method":"event","surface":...,
+"panel":...,"id":...,"value":...,"context":...}`. Return an object,
+optionally containing a `status` string. The plugin owns its widget state.
+
+Action surfaces are `installed_toolbar`, `installed_game`, `installed_detail`,
+`installed_context`, `installed_requirements`, `shop_context`, and
+`shop_requirements`. A button click invokes `{"method":"action","surface":...,
+"id":...,"context":...}`. Requirement panels support
+`installed_requirements` and `shop_requirements`. Context includes the current
+game and installation root, and the selected mod where applicable.
+
+Themes contain `id`, `label`, `colors`, and optional `layout` (`standard`,
+`compact`, or `spacious`). `colors` uses the Custom theme fields `opacity`
+(0–100), `accent`, `background`, `text`, `secondary_text`, `success_text`,
+`warning_text`, and `error_text`; RGB colours are arrays of three bytes.
+Omitted color fields use the Custom theme defaults. Layout changes control
+spacing and installed-mod pane proportions.
+
+Languages contain `id`, `label`, and a `translations` object mapping English
+strings to translated strings. Missing entries fall back to English; format
+placeholders such as `{p0}` must be preserved.
+
+Fonts contain `id`, `label`, and either `file` (a relative path to a TTF/OTF
+file in the plugin folder) or `builtin` (`monospace` or `proportional`). Font
+files must be valid and at most 32 MiB. Theme, font, and language IDs use
+lowercase ASCII letters, digits, and hyphens; the launcher namespaces them
+by plugin ID and preserves selections across restarts.
+
+Games contain `id`, `name`, `mods_folder`, `title_id`, and optional
+`command_id`. IDs, folder names, and commands use lowercase ASCII letters,
+digits, and hyphens; title IDs are eight hexadecimal digits. Built-in title
+IDs, mod folders, and launch commands are reserved, as are collisions between
+plugin games. A game is displayed in the main game selector with a separately
+saved Azimuth path, installation manifests, and profiles. Its mod folder uses
+the launcher's existing platform metadata and `platform-disabled.txt` format;
+plugin authors must supply a compatible mod platform. Local DLL/ZIP installs,
+mod management, logs, and profiles operate on that folder. If `command_id` is
+provided, Play invokes Azimuth with `--game=<command_id>`; otherwise Play is
+disabled. The FH2Mods shop and built-in FH2/FH3 loader installers are not
+assumed to support plugin games. If a selected provider is unavailable, the
+launcher requires an explicit game selection before connecting an installation.
+
+Plugins with a GitHub repository can check for a newer ZIP release and open
+its release page. A release ZIP must contain `plugin.dll` at its root and may
+include resources relative to that root. Its descriptor ID and repository must
+match the installed plugin and its version must match the release tag (with
+an optional `v` prefix). The release asset must belong to that repository.
+
+Manual updates and per-plugin opt-in automatic downloads are staged while the
+launcher is running and installed on restart. Both automatic checks and
+automatic downloads are off by default. A disabled plugin is not executed for
+validation and its update remains staged until it is enabled and restarted.
+Update failures appear in the Plugins tab, and an uninstalled staged update
+can be discarded there.
+
+Files not present in the ZIP are preserved. The first update cannot overwrite
+existing resource files other than `plugin.dll`; subsequent updates may replace
+files previously installed by the updater only if they have not been modified.
+Keep writable plugin settings outside the package, preferably under
+`%APPDATA%\AnthemModLoader\plugin-data\<plugin-id>`. Previous plugin folders
+are retained under `%APPDATA%\AnthemModLoader\plugin-update-backups\<plugin-id>`.
+Backups can contain user data and are not deleted automatically.
+
+## Not implemented yet
+
+The FH2Mods plugin catalog is not implemented because no public plugin catalog
+endpoint is currently documented.

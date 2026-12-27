@@ -77,13 +77,15 @@ dependencies = [
 
 [[package]]
 name = "anthem-mod-loader"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "chrono",
  "dirs",
  "eframe",
  "image",
+ "libloading",
  "open",
  "percent-encoding",
  "raw-window-handle",

@@ -34,13 +34,28 @@ if (-not (Test-Path -LiteralPath $vsDevCmd)) {
     throw "VsDevCmd.bat was not found in the Visual Studio installation."
 }
 
-$command = 'call "' + $vsDevCmd + '" -arch=x64 >nul && set PATH=%USERPROFILE%\.cargo\bin;%PATH% && cd /d "' + $root + '" && cargo test --target ' + $target + ' && cargo build --release --target ' + $target
-& $env:ComSpec /c $command
+$command = 'call "' + $vsDevCmd + '" -arch=x64 >nul && cd /d "' + $root + '" && cargo test --target ' + $target + ' && cargo build --release --target ' + $target
+$originalPath = $env:PATH
+try {
+    $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+    & $env:ComSpec /c $command
+} finally {
+    $env:PATH = $originalPath
+}
 if ($LASTEXITCODE -ne 0) {
     throw "Rust tests or the release build failed with exit code $LASTEXITCODE."
 }
 
-$exe = Join-Path $root "target\$target\release\anthem-mod-loader.exe"
+$targetRoot = if ($env:CARGO_TARGET_DIR) {
+    if ([System.IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) {
+        $env:CARGO_TARGET_DIR
+    } else {
+        Join-Path $root $env:CARGO_TARGET_DIR
+    }
+} else {
+    Join-Path $root "target"
+}
+$exe = Join-Path $targetRoot "$target\release\anthem-mod-loader.exe"
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
     throw "The release executable was not produced."
 }

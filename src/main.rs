@@ -2,7 +2,12 @@
 
 fn main() {
     if let Err(error) = anthem_mod_loader::ui::run() {
-        report_error(&format!("{error:#}"));
+        if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--validate-plugin"))
+        {
+            eprintln!("{error:#}");
+        } else {
+            report_error(&format!("{error:#}"));
+        }
         std::process::exit(1);
     }
 }

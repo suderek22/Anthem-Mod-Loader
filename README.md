@@ -17,6 +17,7 @@ This is a standalone Windows app, not a replacement for Azimuth or an in-game mo
 - Offers to install verified required dependencies before installing an FH2Mods catalog mod.
 - Reads platform logs and shows relevant warnings/errors for the selected mod. The Platform Log tab can copy the bounded log excerpt to the clipboard.
 - Launches FH2, FH2 F&F, or FH3 directly, or opens the Azimuth launcher.
+- Loads optional native plugins that can extend the interface and add compatible Azimuth games.
 
 ## Requirements for the portable EXE
 
@@ -63,6 +64,31 @@ Use **Install loader** if the platform or Extra Options is missing. Loader downl
 Recognized root loaders are always downloaded from their official GitHub releases, including when selected in the shop; a catalog-provided package URL is not used for root installation.
 
 Root loaders cannot be disabled through the platform's per-mod switch list. Game covers and version information are read from your local Azimuth data; no game art is bundled.
+
+## Plugins
+
+The **Plugins** tab manages native DLL plugins stored in
+`%APPDATA%\AnthemModLoader\plugins\<folder>\plugin.dll`. Plugins execute with
+the launcher's full permissions; install only plugins you trust. Enable or
+disable changes take effect after restarting. **Settings > Plugins** opens the
+plugins folder and shows settings contributed by loaded plugins.
+
+Plugins may add tabs, actions, requirement panels, themes, fonts, languages,
+and compatible Azimuth games. Plugin games keep separate paths, mod state,
+and profiles; they do not automatically gain access to the FH2Mods shop or
+built-in FH2/FH3 loaders. If a selected game provider is unavailable, choose
+an available game before reconnecting.
+
+Plugins with GitHub repositories can check and stage updates. Automatic
+download is individually opt-in and off by default; updates install after a
+restart. Disabled plugins are updated only after they are enabled. Previous
+plugin folders are retained in
+`%APPDATA%\AnthemModLoader\plugin-update-backups`; these backups can contain
+personal settings. The FH2Mods plugin catalog is not available yet.
+
+The [plugin specification](https://github.com/suderek22/Anthem-Mod-Loader/blob/main/documents/plugin_specification.md) and
+[creation guide](https://github.com/suderek22/Anthem-Mod-Loader/blob/main/documents/plugin_creation.md) describe the versioned C
+interface and the Hello Plugin example.
 
 ## Managing mods
 
@@ -145,7 +171,7 @@ cargo test --target x86_64-pc-windows-msvc
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.6.1` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
+`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.7.0` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
 
 ## Contributing
 

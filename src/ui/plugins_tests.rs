@@ -1,0 +1,272 @@
+use super::*;
+
+#[test]
+fn automatic_update_checks_are_opt_in_and_deduplicated() {
+    let metadata = |id: &str, repository: &str| crate::plugins::Metadata {
+        id: id.into(),
+        name: id.into(),
+        author: "Example".into(),
+        version: "1.0".into(),
+        repository: repository.into(),
+        description: String::new(),
+    };
+    let active = metadata("active", "owner/active");
+    let disabled = metadata("disabled", "owner/disabled");
+    let no_repository = metadata("missing", "");
+    let not_selected = metadata("other", "owner/other");
+    let legacy: crate::settings::Preferences = serde_json::from_str("{}").unwrap();
+    assert!(legacy.plugin_auto_check_updates.is_empty());
+    assert!(legacy.plugin_auto_install_updates.is_empty());
+    let prefs = crate::settings::Preferences {
+        plugin_auto_check_updates: ["active", "disabled", "missing"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        plugin_auto_install_updates: ["active".to_owned()].into_iter().collect(),
+        ..legacy
+    };
+    let restored: crate::settings::Preferences =
+        serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+    assert!(restored.plugin_auto_install_updates.contains("active"));
+    let targets = automatic_update_targets(
+        &restored.plugin_auto_check_updates,
+        [&active, &disabled, &active, &no_repository, &not_selected],
+    );
+    assert_eq!(
+        targets
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["active", "disabled"]
+    );
+}
+
+#[test]
+#[ignore = "requires a separately built Hello Plugin DLL"]
+fn plugin_game_restores_and_manages_only_its_own_mods() {
+    let directory = std::env::var_os("ANTHEM_TEST_PLUGIN_DIR")
+        .expect("ANTHEM_TEST_PLUGIN_DIR must point to a built plugin folder");
+    let plugin = crate::plugins::load(std::path::Path::new(&directory)).unwrap();
+    let game = plugin.contributions.games[0].game(&plugin.metadata.id);
+    let saved: crate::core::Game =
+        serde_json::from_slice(&serde_json::to_vec(&game).unwrap()).unwrap();
+    assert!(super::super::resolve_saved_game(&saved, &[]).is_none());
+    let resolved = super::super::resolve_saved_game(&saved, &[plugin]).unwrap();
+    assert_eq!(resolved.mods_folder(), "hello-mods");
+    assert_eq!(resolved.title_id(), "DEADBEEF");
+    assert_eq!(resolved.command_id(), None);
+    assert!(!resolved.supports_shop());
+    assert!(crate::core::loader_definitions(resolved.clone()).is_empty());
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir(root.join("hello-mods")).unwrap();
+    std::fs::create_dir(root.join("fh2-mods")).unwrap();
+    std::fs::write(root.join("fh2-mods").join("other.dll"), b"mod").unwrap();
+    let source = root.join("example.dll");
+    std::fs::write(&source, b"mod").unwrap();
+    let pending = super::super::prepare_local_install(
+        &source,
+        root.to_owned(),
+        resolved.clone(),
+        root.join("manifests"),
+    )
+    .unwrap();
+    crate::core::install_local_dll_file(
+        &mut pending.source.lock().unwrap(),
+        &pending.root,
+        &pending.target_dir,
+        "example.dll",
+        false,
+    )
+    .unwrap();
+    let installed = crate::core::list_installed_mods(root, resolved.clone()).unwrap();
+    assert_eq!(installed.len(), 1);
+    assert_eq!(installed[0].dll_name, "example.dll");
+    let profile = crate::profiles::capture(
+        "Example",
+        root,
+        resolved.clone(),
+        &installed,
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    crate::core::set_mod_states(
+        root,
+        &root.join("hello-mods"),
+        &[("example.dll".into(), false)],
+    )
+    .unwrap();
+    let disabled = crate::core::list_installed_mods(root, resolved.clone()).unwrap();
+    assert!(!disabled[0].enabled);
+    crate::profiles::apply(root, resolved.clone(), &profile, &disabled).unwrap();
+    assert!(crate::core::list_installed_mods(root, resolved.clone()).unwrap()[0].enabled);
+    let art = root.join("data\\titles\\DEADBEEF\\art\\current");
+    std::fs::create_dir_all(&art).unwrap();
+    std::fs::write(
+        art.join("AppxManifest.xml"),
+        b"<Package><Identity Version=\"1.2.3.4\"/></Package>",
+    )
+    .unwrap();
+    let info = crate::core::read_game_info(root, resolved.clone()).unwrap();
+    assert_eq!(info.version, "1.2.3.4");
+    assert_eq!(info.title_id, "DEADBEEF");
+    crate::core::uninstall_mod(root, &root.join("hello-mods"), "example.dll", None, None).unwrap();
+    assert!(root.join("fh2-mods").join("other.dll").is_file());
+    let mut prefs = crate::settings::Preferences::default();
+    prefs.set_installation(crate::core::Game::Fh2, "builtin".into());
+    assert_eq!(prefs.installation(resolved.clone()), "");
+    prefs.set_installation(resolved.clone(), "plugin".into());
+    assert_eq!(prefs.installation(crate::core::Game::Fh2), "builtin");
+    assert_eq!(prefs.installation(resolved.clone()), "plugin");
+    assert_ne!(
+        crate::settings::install_state_key(root, resolved),
+        crate::settings::install_state_key(root, crate::core::Game::Fh2)
+    );
+}
+
+#[test]
+#[ignore = "requires a separately built Hello Plugin DLL"]
+fn plugin_action_is_rendered_and_invoked() {
+    let directory = std::env::var_os("ANTHEM_TEST_PLUGIN_DIR")
+        .expect("ANTHEM_TEST_PLUGIN_DIR must point to a built plugin folder");
+    let plugin = crate::plugins::load(std::path::Path::new(&directory)).unwrap();
+    let plugins = [plugin];
+    let context = egui::Context::default();
+    let mut status = None;
+    let mut draw = |ctx: &egui::Context| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if let Some(message) = draw_plugin_actions(
+                ui,
+                &plugins,
+                "installed_detail",
+                &serde_json::json!({"game": "Forza Horizon 2"}),
+            ) {
+                status = Some(message);
+            }
+        });
+    };
+    let input = |events| egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(500.0, 300.0),
+        )),
+        events,
+        ..Default::default()
+    };
+    let output = context.run(input(vec![]), &mut draw);
+    let position = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "Hello detail" => {
+                Some(text.pos + text.galley.size() / 2.0)
+            }
+            _ => None,
+        })
+        .expect("plugin button should be displayed");
+    for pressed in [true, false] {
+        let _ = context.run(
+            input(vec![
+                egui::Event::PointerMoved(position),
+                egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            &mut draw,
+        );
+    }
+    assert_eq!(status.as_deref(), Some("Hello from a plugin action!"));
+}
+
+#[test]
+#[ignore = "requires a separately built Hello Plugin DLL"]
+fn plugin_theme_restores_its_colors_and_layout() {
+    let directory = std::env::var_os("ANTHEM_TEST_PLUGIN_DIR")
+        .expect("ANTHEM_TEST_PLUGIN_DIR must point to a built plugin folder");
+    let plugins = [crate::plugins::load(std::path::Path::new(&directory)).unwrap()];
+    let id = crate::plugins::contribution_id("hello-plugin", "hello-theme");
+    let prefs = crate::settings::Preferences {
+        theme: id.clone(),
+        ..Default::default()
+    };
+    let prefs: crate::settings::Preferences =
+        serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+    let context = egui::Context::default();
+    super::super::configure_theme_with_plugins(
+        &context,
+        &prefs.theme,
+        &prefs.custom_theme,
+        &plugins,
+    );
+    assert_eq!(
+        context.style().visuals.hyperlink_color,
+        egui::Color32::from_rgb(60, 180, 200)
+    );
+    assert_eq!(context.style().spacing.interact_size.y, 28.0);
+    assert_eq!(super::super::background_clear_color(&id, None), [0.0; 4]);
+    super::super::configure_theme_with_plugins(&context, "rusty", &prefs.custom_theme, &plugins);
+    assert_eq!(context.style().spacing.interact_size.y, 34.0);
+}
+
+#[test]
+#[ignore = "requires a separately built Hello Plugin DLL"]
+fn plugin_language_translates_and_preserves_format_placeholders() {
+    let directory = std::env::var_os("ANTHEM_TEST_PLUGIN_DIR")
+        .expect("ANTHEM_TEST_PLUGIN_DIR must point to a built plugin folder");
+    let plugins = [crate::plugins::load(std::path::Path::new(&directory)).unwrap()];
+    let id = crate::plugins::contribution_id("hello-plugin", "hello-language");
+    let translator = super::super::translator_with_plugins(&id, &plugins).unwrap();
+    assert_eq!(translator.translate("Settings"), "Hello settings");
+    assert_eq!(translator.translate("Unknown text"), "Unknown text");
+    assert_eq!(
+        translator.format("Game version: {p0}", &["1.2"]),
+        "Hello version: 1.2"
+    );
+    assert!(super::super::translator_with_plugins(&id, &[]).is_err());
+    let invalid = std::collections::HashMap::from([("Value: {p0}".into(), "Missing".into())]);
+    assert!(crate::settings::Translator::for_plugin(&id, &invalid).is_err());
+}
+
+#[test]
+#[ignore = "requires a separately built Hello Plugin DLL"]
+fn plugin_fonts_apply_and_reject_unsafe_or_invalid_files() {
+    let directory = std::env::var_os("ANTHEM_TEST_PLUGIN_DIR")
+        .expect("ANTHEM_TEST_PLUGIN_DIR must point to a built plugin folder");
+    let mut plugin = crate::plugins::load(std::path::Path::new(&directory)).unwrap();
+    let id = crate::plugins::contribution_id("hello-plugin", "hello-font");
+    let context = egui::Context::default();
+    super::super::configure_fonts_with_plugins(&context, &id, std::slice::from_ref(&plugin))
+        .unwrap();
+    let _ = context.run(egui::RawInput::default(), |ctx| {
+        ctx.fonts(|fonts| {
+            let font = egui::FontId::proportional(14.0);
+            assert!((fonts.glyph_width(&font, 'i') - fonts.glyph_width(&font, 'W')).abs() < 0.1);
+        });
+    });
+
+    let temporary = tempfile::tempdir().unwrap();
+    plugin.directory = temporary.path().to_owned();
+    let font = &mut plugin.contributions.fonts[0];
+    font.builtin = None;
+    font.file = Some("../outside.ttf".into());
+    assert!(
+        super::super::configure_fonts_with_plugins(&context, &id, std::slice::from_ref(&plugin))
+            .is_err()
+    );
+    let path = temporary.path().join("test.ttf");
+    std::fs::write(&path, b"not a font").unwrap();
+    plugin.contributions.fonts[0].file = Some("test.ttf".into());
+    assert!(
+        super::super::configure_fonts_with_plugins(&context, &id, std::slice::from_ref(&plugin))
+            .is_err()
+    );
+    let definitions = egui::FontDefinitions::default();
+    std::fs::write(&path, &definitions.font_data["Hack"].font).unwrap();
+    super::super::configure_fonts_with_plugins(&context, &id, std::slice::from_ref(&plugin))
+        .unwrap();
+    assert!(super::super::configure_fonts_with_plugins(&context, &id, &[]).is_err());
+}

@@ -52,6 +52,9 @@ fn mod_row_context_menu(
     installing: bool,
     translator: &crate::settings::Translator,
     selected_dll: &mut Option<String>,
+    plugins: &[crate::plugins::Plugin],
+    context: &serde_json::Value,
+    plugin_status: &mut Option<String>,
 ) -> Option<ModAction> {
     if response.secondary_clicked() {
         *selected_dll = Some(item.dll_name.clone());
@@ -60,6 +63,11 @@ fn mod_row_context_menu(
     let mut action = None;
     response.context_menu(|ui| {
         action = mod_context_menu(ui, item, installing, translator);
+        if let Some(message) =
+            super::plugins::draw_plugin_actions(ui, plugins, "installed_context", context)
+        {
+            *plugin_status = Some(message);
+        }
     });
     action
 }
@@ -75,9 +83,131 @@ fn installed_action_buttons(
     (loader, profiles)
 }
 
+fn game_selector(
+    ui: &mut egui::Ui,
+    current: &Game,
+    unavailable: Option<&str>,
+    contributed: &[Game],
+    translator: &crate::settings::Translator,
+) -> Option<Game> {
+    let selected_text = unavailable
+        .map(|name| {
+            format!(
+                "{}: {name}",
+                translator.translate("Unavailable plugin game")
+            )
+        })
+        .unwrap_or_else(|| current.name().to_owned());
+    let mut selected = None;
+    egui::ComboBox::from_id_salt("game-select")
+        .width((ui.available_width() - 24.0).max(0.0))
+        .selected_text(selected_text)
+        .show_ui(ui, |ui| {
+            for candidate in Game::ALL.into_iter().chain(contributed.iter().cloned()) {
+                if ui
+                    .selectable_label(
+                        unavailable.is_none() && *current == candidate,
+                        candidate.name(),
+                    )
+                    .clicked()
+                {
+                    selected = Some(candidate);
+                }
+            }
+        });
+    selected
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_selector_exposes_plugin_games_and_allows_explicit_missing_game_fallback() {
+        fn choose(unavailable: Option<&str>, target: &str) -> Option<Game> {
+            let context = egui::Context::default();
+            let translator = crate::settings::Translator::new("en").unwrap();
+            let contributed = [crate::plugins::PluginGame {
+                id: "example".into(),
+                name: "Example game".into(),
+                mods_folder: "example-mods".into(),
+                title_id: "DEADBEEF".into(),
+                command_id: None,
+            }
+            .game("example-plugin")];
+            let mut selected = None;
+            let mut draw = |ctx: &egui::Context| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if let Some(game) =
+                        game_selector(ui, &Game::Fh2, unavailable, &contributed, &translator)
+                    {
+                        selected = Some(game);
+                    }
+                });
+            };
+            let input = |events| egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 500.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let position = |output: &egui::FullOutput, text: &str| {
+                output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(label) if label.galley.job.text == text => {
+                        Some(label.pos + label.galley.size() / 2.0)
+                    }
+                    _ => None,
+                })
+            };
+            let output = context.run(input(vec![]), &mut draw);
+            let label = if unavailable.is_some() {
+                "Unavailable plugin game: Missing"
+            } else {
+                "Forza Horizon 2"
+            };
+            let opener = position(&output, label).expect("game selector should be visible");
+            for pressed in [true, false] {
+                let _ = context.run(
+                    input(vec![
+                        egui::Event::PointerMoved(opener),
+                        egui::Event::PointerButton {
+                            pos: opener,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]),
+                    &mut draw,
+                );
+            }
+            let output = context.run(input(vec![]), &mut draw);
+            let choice = position(&output, target).expect("game choice should be visible");
+            for pressed in [true, false] {
+                let _ = context.run(
+                    input(vec![
+                        egui::Event::PointerMoved(choice),
+                        egui::Event::PointerButton {
+                            pos: choice,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]),
+                    &mut draw,
+                );
+            }
+            drop(draw);
+            selected
+        }
+
+        assert!(matches!(
+            choose(None, "Example game"),
+            Some(Game::Plugin(_))
+        ));
+        assert_eq!(choose(Some("Missing"), "Forza Horizon 2"), Some(Game::Fh2));
+    }
 
     fn click_menu_item(
         item: &core::InstalledMod,
@@ -195,9 +325,16 @@ mod tests {
                     if item.dll_name == "second.dll" {
                         second_row.set(response.rect);
                     }
-                    if let Some(action) =
-                        mod_row_context_menu(&response, item, false, &translator, &mut selected)
-                    {
+                    if let Some(action) = mod_row_context_menu(
+                        &response,
+                        item,
+                        false,
+                        &translator,
+                        &mut selected,
+                        &[],
+                        &serde_json::Value::Null,
+                        &mut None,
+                    ) {
                         chosen = Some((item.dll_name.clone(), action));
                     }
                 }
@@ -312,7 +449,9 @@ impl App {
                 self.root.is_some() && !self.installing,
             );
             if loader.clicked() {
-                if self.root.is_some() {
+                if matches!(self.game, Game::Plugin(_)) {
+                    self.status = self.t("No built-in loader is available for this plugin game.");
+                } else if self.root.is_some() {
                     self.dialog = Some(Dialog::ChooseLoader);
                 } else {
                     self.status = "Connect an Azimuth installation first.".into();
@@ -320,6 +459,14 @@ impl App {
             }
             if profiles.clicked() {
                 self.open_profiles();
+            }
+            if let Some(message) = super::plugins::draw_plugin_actions(
+                ui,
+                &self.plugins.loaded,
+                "installed_toolbar",
+                &serde_json::json!({"game": self.game.name(), "root": self.root}),
+            ) {
+                self.status = message;
             }
             ui.label(if self.root.is_some() {
                 self.translator.format(
@@ -346,11 +493,19 @@ impl App {
             });
         });
         let (rect, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+        let layout = crate::plugins::find_theme(&self.plugins.loaded, &self.active_theme)
+            .map(|theme| theme.layout)
+            .unwrap_or_default();
+        let (game_fraction, list_fraction) = match layout {
+            crate::plugins::ThemeLayout::Standard => (0.205, 0.59),
+            crate::plugins::ThemeLayout::Compact => (0.18, 0.65),
+            crate::plugins::ThemeLayout::Spacious => (0.25, 0.53),
+        };
         let (game, rest) = split_rect(
             ui,
             "installed-game-split",
             rect,
-            0.205,
+            game_fraction,
             175.0,
             570.0,
             palette.border,
@@ -359,7 +514,7 @@ impl App {
             ui,
             "installed-detail-split",
             rest,
-            0.59,
+            list_fraction,
             300.0,
             250.0,
             palette.border,
@@ -442,16 +597,25 @@ impl App {
     fn draw_game_info(&mut self, ui: &mut egui::Ui) {
         let palette = self.palette();
         ui.label(self.t("Game"));
-        let mut game = self.game;
-        egui::ComboBox::from_id_salt("game-select")
-            .width((ui.available_width() - 24.0).max(0.0))
-            .selected_text(game.name())
-            .show_ui(ui, |ui| {
-                for candidate in Game::ALL {
-                    ui.selectable_value(&mut game, candidate, candidate.name());
-                }
-            });
-        if game != self.game {
+        let contributed: Vec<_> = self
+            .plugins
+            .loaded
+            .iter()
+            .flat_map(|plugin| {
+                plugin
+                    .contributions
+                    .games
+                    .iter()
+                    .map(|game| game.game(&plugin.metadata.id))
+            })
+            .collect();
+        if let Some(game) = game_selector(
+            ui,
+            &self.game,
+            self.missing_plugin_game.as_deref(),
+            &contributed,
+            &self.translator,
+        ) {
             self.change_game(game);
         }
         let cover_width = ui.available_width().min(220.0);
@@ -550,6 +714,14 @@ impl App {
                 }
             }
         }
+        if let Some(message) = super::plugins::draw_plugin_actions(
+            ui,
+            &self.plugins.loaded,
+            "installed_game",
+            &serde_json::json!({"game": self.game.name(), "root": self.root}),
+        ) {
+            self.status = message;
+        }
     }
 
     fn draw_mod_list(&mut self, ui: &mut egui::Ui) {
@@ -576,6 +748,7 @@ impl App {
         table_row(ui, &widths, &header_cells, false, true, false, palette);
         let focus_id = ui.make_persistent_id("installed-table-keyboard-focus");
         let mut action = None;
+        let mut plugin_status = None;
         egui::ScrollArea::vertical()
             .id_salt("installed-mods")
             .auto_shrink([false, false])
@@ -629,6 +802,9 @@ impl App {
                         self.installing,
                         &self.translator,
                         &mut self.selected_dll,
+                        &self.plugins.loaded,
+                        &serde_json::json!({"game": self.game.name(), "root": self.root, "mod": item}),
+                        &mut plugin_status,
                     ) {
                         action = Some((item.clone(), chosen));
                     }
@@ -644,6 +820,9 @@ impl App {
                     }
                 }
             });
+        if let Some(message) = plugin_status {
+            self.status = message;
+        }
         if let Some((item, action)) = action {
             match action {
                 ModAction::Toggle => self.toggle_mod(&item),
@@ -867,7 +1046,7 @@ impl App {
             );
             if response.clicked() {
                 if let Some(root) = self.root.clone() {
-                    let game = self.game;
+                    let game = self.game.clone();
                     let report_item = item.clone();
                     let fh2mods_slug = (game == Game::Fh2)
                         .then(|| match_catalog(&self.catalog, &item))
@@ -888,6 +1067,16 @@ impl App {
             }
             response.on_disabled_hover_text("A platform log and GitHub repository are required.");
         });
+        let plugin_context =
+            serde_json::json!({"game": self.game.name(), "root": self.root, "mod": item});
+        if let Some(message) = super::plugins::draw_plugin_actions(
+            ui,
+            &self.plugins.loaded,
+            "installed_detail",
+            &plugin_context,
+        ) {
+            self.status = message;
+        }
         let used_height = ui.cursor().top() - ui.max_rect().top();
         ui.add_space((viewport_height - used_height - 90.0).max(0.0));
         if let Some(catalog_item) = match_catalog(&self.catalog, &item).cloned() {
@@ -908,6 +1097,22 @@ impl App {
         } else {
             ui.separator();
             ui.label(self.t("Requirements: no catalog metadata available."));
+        }
+        if let Some(message) = super::plugins::draw_plugin_surface_panels(
+            ui,
+            &self.plugins.loaded,
+            "installed_requirements",
+            &plugin_context,
+        ) {
+            self.status = message;
+        }
+        if let Some(message) = super::plugins::draw_plugin_actions(
+            ui,
+            &self.plugins.loaded,
+            "installed_requirements",
+            &plugin_context,
+        ) {
+            self.status = message;
         }
     }
 
@@ -1067,7 +1272,7 @@ impl App {
             return;
         }
         if let Some(item) = self.catalog.iter().find(|item| item.slug == key) {
-            if item.supports_game(self.game) {
+            if item.supports_game(self.game.clone()) {
                 self.tab = super::Tab::Shop;
                 self.selected_catalog = Some(item.slug.clone());
                 self.shop_tile_details = true;

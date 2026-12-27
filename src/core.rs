@@ -32,7 +32,7 @@ const PROXY_DLLS: &[&str] = &[
 ];
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Game {
     #[default]
     #[serde(rename = "Forza Horizon 2")]
@@ -41,49 +41,86 @@ pub enum Game {
     Fh2FastFurious,
     #[serde(rename = "Forza Horizon 3")]
     Fh3,
+    #[serde(rename = "plugin")]
+    Plugin(std::sync::Arc<PluginGame>),
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PluginGame {
+    pub plugin_id: String,
+    pub id: String,
+    pub name: String,
+    pub mods_folder: String,
+    pub title_id: String,
+    pub command_id: Option<String>,
+}
+
+impl PartialEq for PluginGame {
+    fn eq(&self, other: &Self) -> bool {
+        self.plugin_id == other.plugin_id && self.id == other.id
+    }
+}
+
+impl Eq for PluginGame {}
 
 impl Game {
     pub const ALL: [Self; 3] = [Self::Fh2, Self::Fh2FastFurious, Self::Fh3];
 
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &str {
         match self {
             Self::Fh2 => "Forza Horizon 2",
             Self::Fh2FastFurious => "Forza Horizon 2 F&F",
             Self::Fh3 => "Forza Horizon 3",
+            Self::Plugin(game) => &game.name,
         }
     }
 
-    pub fn mods_folder(self) -> &'static str {
+    pub fn mods_folder(&self) -> &str {
         match self {
             Self::Fh2 => "fh2-mods",
             Self::Fh2FastFurious => "fh2ff-mods",
             Self::Fh3 => "fh3-mods",
+            Self::Plugin(game) => &game.mods_folder,
         }
     }
 
-    pub fn repository(self) -> &'static str {
-        if self == Self::Fh3 {
+    pub fn repository(&self) -> &'static str {
+        if *self == Self::Fh3 {
             "Levilente/FH3_ModPlatform"
+        } else if matches!(self, Self::Plugin(_)) {
+            ""
         } else {
             "Trinculo54/fh2-mod-platform"
         }
     }
 
-    pub fn title_id(self) -> &'static str {
+    pub fn title_id(&self) -> &str {
         match self {
             Self::Fh2 => "1A96545B",
             Self::Fh2FastFurious => "5A9771A4",
             Self::Fh3 => "4CE1DFAB",
+            Self::Plugin(game) => &game.title_id,
         }
     }
 
-    pub fn command_id(self) -> Option<&'static str> {
+    pub fn command_id(&self) -> Option<&str> {
         match self {
             Self::Fh2 => Some("fh2"),
             Self::Fh3 => Some("fh3"),
             Self::Fh2FastFurious => Some("fh2-ff"),
+            Self::Plugin(game) => game.command_id.as_deref(),
         }
+    }
+
+    pub fn storage_key(&self) -> String {
+        match self {
+            Self::Plugin(game) => format!("plugin:{}:{}", game.plugin_id, game.id),
+            _ => self.name().to_owned(),
+        }
+    }
+
+    pub fn supports_shop(&self) -> bool {
+        matches!(self, Self::Fh2 | Self::Fh2FastFurious)
     }
 }
 
@@ -474,6 +511,9 @@ pub fn list_installed_mods(root: &Path, game: Game) -> Result<Vec<InstalledMod>>
             "RokkuDayo/ForzaHorizon2_ExtraOptions",
         ),
     ] {
+        if matches!(game, Game::Plugin(_)) {
+            break;
+        }
         let mut dll = root.join(dll_name);
         if !dll.is_file() && game == Game::Fh3 && dll_name == "DINPUT8.dll" {
             let legacy = root.join("DWrite.dll");
@@ -776,8 +816,8 @@ pub(crate) fn archive_source_folder(
     file: &mut File,
     game: Game,
     allow_fh2_fallback: bool,
-) -> Result<&'static str> {
-    let target = game.mods_folder();
+) -> Result<String> {
+    let target = game.mods_folder().to_owned();
     if game != Game::Fh2FastFurious || !allow_fh2_fallback {
         return Ok(target);
     }
@@ -796,14 +836,17 @@ pub(crate) fn archive_source_folder(
         } else {
             &parts[..parts.len().saturating_sub(1)]
         };
-        if folders.iter().any(|part| part.eq_ignore_ascii_case(target)) {
+        if folders
+            .iter()
+            .any(|part| part.eq_ignore_ascii_case(&target))
+        {
             return Ok(target);
         }
         has_fh2 |= folders
             .iter()
             .any(|part| part.eq_ignore_ascii_case("fh2-mods"));
     }
-    Ok(if has_fh2 { "fh2-mods" } else { target })
+    Ok(if has_fh2 { "fh2-mods".into() } else { target })
 }
 
 fn package_payload(
@@ -1358,6 +1401,9 @@ fn remove_empty_parents(start: Option<&Path>, root: &Path) {
 }
 
 pub fn loader_definitions(game: Game) -> Vec<(&'static str, &'static str, &'static str)> {
+    if matches!(game, Game::Plugin(_)) {
+        return Vec::new();
+    }
     vec![
         (
             if game == Game::Fh3 {
@@ -2126,7 +2172,7 @@ mod tests {
         fs::write(target.join("sample.dll"), b"old").unwrap();
         fs::write(target.join("sample.ini"), b"custom").unwrap();
         assert_eq!(
-            archive_conflicts_file(&mut file, &target, None, false, source).unwrap(),
+            archive_conflicts_file(&mut file, &target, None, false, &source).unwrap(),
             vec!["sample.dll"]
         );
         let manifests = temp.path().join("manifests");
@@ -2138,7 +2184,7 @@ mod tests {
             true,
             Some(&manifests),
             false,
-            source,
+            &source,
         )
         .unwrap();
         assert_eq!(fs::read(target.join("sample.dll")).unwrap(), b"mod");
@@ -2176,7 +2222,7 @@ mod tests {
             false,
             None,
             false,
-            source,
+            &source,
         )
         .unwrap();
         assert_eq!(fs::read(target.join("sample.dll")).unwrap(), b"ff");
@@ -2198,7 +2244,7 @@ mod tests {
         assert_eq!(source, "fh2-mods");
         let target = temp.path().join("fh2ff-mods");
         assert!(
-            archive_conflicts_file(&mut archive, &target, None, false, source)
+            archive_conflicts_file(&mut archive, &target, None, false, &source)
                 .unwrap()
                 .is_empty()
         );
@@ -2210,7 +2256,7 @@ mod tests {
             false,
             None,
             false,
-            source,
+            &source,
         )
         .unwrap();
         assert!(target.join("ShowFPS.dll").is_file());

@@ -77,7 +77,7 @@ impl CatalogMod {
         match game {
             Game::Fh2 => true,
             Game::Fh2FastFurious => self.fast_furious_supported,
-            Game::Fh3 => false,
+            Game::Fh3 | Game::Plugin(_) => false,
         }
     }
 }

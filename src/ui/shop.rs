@@ -86,13 +86,16 @@ fn visible_catalog<'a>(
 ) -> Vec<&'a CatalogMod> {
     catalog
         .iter()
-        .filter(|item| catalog_matches(item, game, needle, category, translator))
+        .filter(|item| catalog_matches(item, game.clone(), needle, category, translator))
         .collect()
 }
 
 fn available_categories(catalog: &[CatalogMod], game: Game) -> Vec<String> {
     let mut categories = std::collections::BTreeMap::new();
-    for item in catalog.iter().filter(|item| item.supports_game(game)) {
+    for item in catalog
+        .iter()
+        .filter(|item| item.supports_game(game.clone()))
+    {
         let category = item.category.trim();
         if !category.is_empty() {
             categories
@@ -425,7 +428,7 @@ impl App {
 
     pub(super) fn draw_shop(&mut self, ui: &mut egui::Ui) {
         let palette = self.palette();
-        if self.game == Game::Fh3 {
+        if !self.game.supports_shop() {
             ui.label(self.t("The FH2Mods shop is not available for Forza Horizon 3."));
             return;
         }
@@ -458,7 +461,7 @@ impl App {
                 let count = self
                     .catalog
                     .iter()
-                    .filter(|item| item.supports_game(self.game))
+                    .filter(|item| item.supports_game(self.game.clone()))
                     .count();
                 self.translator
                     .format("Loaded {p0} FH2 mods.", &[&count.to_string()])
@@ -476,7 +479,7 @@ impl App {
             if self.selected_catalog.as_ref().is_some_and(|slug| {
                 self.catalog
                     .iter()
-                    .any(|item| &item.slug == slug && item.supports_game(self.game))
+                    .any(|item| &item.slug == slug && item.supports_game(self.game.clone()))
             }) {
                 if ui.button(self.t("Back to shop")).clicked() {
                     self.shop_tile_details = false;
@@ -503,7 +506,7 @@ impl App {
             &mut self.shop_sort,
             &mut self.shop_category,
             &self.catalog,
-            self.game,
+            self.game.clone(),
             &self.translator,
         );
         if self.shop_sort != prior_sort {
@@ -513,7 +516,7 @@ impl App {
             let needle = self.shop_query.trim().to_lowercase();
             let visible = visible_catalog(
                 &self.catalog,
-                self.game,
+                self.game.clone(),
                 &needle,
                 self.shop_category.as_deref(),
                 &self.translator,
@@ -551,7 +554,7 @@ impl App {
             .filter_map(|(index, item)| {
                 catalog_matches(
                     item,
-                    self.game,
+                    self.game.clone(),
                     &needle,
                     self.shop_category.as_deref(),
                     &self.translator,
@@ -609,7 +612,12 @@ impl App {
                                 .get(&item.cover_url)
                                 .map(String::as_str),
                             installed_slugs.contains(&item.slug),
-                            can_install(&item, self.game, self.root.is_some(), self.installing),
+                            can_install(
+                                &item,
+                                self.game.clone(),
+                                self.root.is_some(),
+                                self.installing,
+                            ),
                             palette,
                             &self.translator,
                         );
@@ -672,7 +680,7 @@ impl App {
             .collect();
         let visible = visible_catalog(
             &self.catalog,
-            self.game,
+            self.game.clone(),
             &needle,
             self.shop_category.as_deref(),
             &self.translator,
@@ -682,6 +690,7 @@ impl App {
             return;
         }
         let focus_id = ui.make_persistent_id("shop-table-keyboard-focus");
+        let mut plugin_status = None;
         egui::ScrollArea::vertical()
             .id_salt("shop-list")
             .auto_shrink([false, false])
@@ -713,6 +722,16 @@ impl App {
                         self.zebra_tables_choice && index % 2 == 1,
                         palette,
                     );
+                    response.context_menu(|ui| {
+                        if let Some(message) = super::plugins::draw_plugin_actions(
+                            ui,
+                            &self.plugins.loaded,
+                            "shop_context",
+                            &serde_json::json!({"game": self.game.name(), "root": self.root, "mod": item}),
+                        ) {
+                            plugin_status = Some(message);
+                        }
+                    });
                     if let Some(slug) = table_selection(
                         ui,
                         &response,
@@ -725,6 +744,9 @@ impl App {
                     }
                 }
             });
+        if let Some(message) = plugin_status {
+            self.status = message;
+        }
     }
 
     fn draw_catalog_details(&mut self, ui: &mut egui::Ui) {
@@ -735,7 +757,7 @@ impl App {
             .and_then(|slug| {
                 self.catalog
                     .iter()
-                    .find(|item| &item.slug == slug && item.supports_game(self.game))
+                    .find(|item| &item.slug == slug && item.supports_game(self.game.clone()))
             })
             .cloned();
         let Some(item) = item else {
@@ -909,7 +931,12 @@ impl App {
                         "The catalog page URL is not a trusted FH2Mods HTTPS link.".into();
                 }
             }
-            let can_install = can_install(&item, self.game, self.root.is_some(), self.installing);
+            let can_install = can_install(
+                &item,
+                self.game.clone(),
+                self.root.is_some(),
+                self.installing,
+            );
             if ui
                 .add_enabled_ui(can_install, |ui| {
                     ui.add_sized(
@@ -949,6 +976,24 @@ impl App {
                     self.t("API requirements may be incomplete. Refresh the catalog to retry."),
                 );
             }
+        }
+        let plugin_context =
+            serde_json::json!({"game": self.game.name(), "root": self.root, "mod": item});
+        if let Some(message) = super::plugins::draw_plugin_surface_panels(
+            ui,
+            &self.plugins.loaded,
+            "shop_requirements",
+            &plugin_context,
+        ) {
+            self.status = message;
+        }
+        if let Some(message) = super::plugins::draw_plugin_actions(
+            ui,
+            &self.plugins.loaded,
+            "shop_requirements",
+            &plugin_context,
+        ) {
+            self.status = message;
         }
     }
 }
@@ -1089,7 +1134,14 @@ mod tests {
         };
         let mut draw = |ctx: &egui::Context| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                shop_filters(ui, &mut sort, &mut category, &catalog, game, &translator);
+                shop_filters(
+                    ui,
+                    &mut sort,
+                    &mut category,
+                    &catalog,
+                    game.clone(),
+                    &translator,
+                );
             });
         };
         let output = context.run(input(vec![]), &mut draw);
@@ -1132,14 +1184,28 @@ mod tests {
         game = Game::Fh2FastFurious;
         let _ = context.run(input(vec![]), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                shop_filters(ui, &mut sort, &mut category, &catalog, game, &translator);
+                shop_filters(
+                    ui,
+                    &mut sort,
+                    &mut category,
+                    &catalog,
+                    game.clone(),
+                    &translator,
+                );
             });
         });
         assert_eq!(category, None);
         category = Some("cars".into());
         let _ = context.run(input(vec![]), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                shop_filters(ui, &mut sort, &mut category, &catalog, game, &translator);
+                shop_filters(
+                    ui,
+                    &mut sort,
+                    &mut category,
+                    &catalog,
+                    game.clone(),
+                    &translator,
+                );
             });
         });
         assert_eq!(category.as_deref(), Some("Cars"));
@@ -1150,7 +1216,7 @@ mod tests {
                     &mut sort,
                     &mut category,
                     &catalog[1..],
-                    game,
+                    game.clone(),
                     &translator,
                 );
             });
