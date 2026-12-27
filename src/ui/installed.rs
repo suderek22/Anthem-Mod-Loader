@@ -775,7 +775,7 @@ impl App {
             return;
         }
         if let Some(item) = self.catalog.iter().find(|item| item.slug == key) {
-            if self.game == Game::Fh2 {
+            if item.supports_game(self.game) {
                 self.tab = super::Tab::Shop;
                 self.selected_catalog = Some(item.slug.clone());
                 return;

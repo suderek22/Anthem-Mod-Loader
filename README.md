@@ -54,7 +54,7 @@ There is no installer, and you do not need to copy this app into `fh2-mods`. The
 
 Each game keeps its own selected installation and cached mod state. **Play** starts Azimuth with `--game=fh2`, `--game=fh2-ff`, or `--game=fh3` and `--skip-launcher`. Add the game in Azimuth first. **Open Azimuth** opens the launcher without those arguments.
 
-Use **Install loader** if the platform or Extra Options is missing. Loader downloads work for each selected game independently of the FH2-only shop. Root loaders are installed beside `azimuth.exe`, not inside the mod folder:
+Use **Install loader** if the platform or Extra Options is missing. Loader downloads work for each selected game independently of the FH2/Fast & Furious shop. Root loaders are installed beside `azimuth.exe`, not inside the mod folder:
 
 - [FH2 Mod Platform](https://github.com/Trinculo54/fh2-mod-platform): `DWrite.dll`.
 - [Extra Options](https://github.com/RokkuDayo/ForzaHorizon2_ExtraOptions): `winmm.dll`.
@@ -90,11 +90,13 @@ Import and export use JSON and do not include mod DLLs. Missing mods are shown a
 
 ## Mods Shop and requirements
 
-The shop is for FH2 only and reads the official [FH2Mods](https://fh2mods.com/) catalog. Search or sort by name/creation date or **Most popular** (highest website download total first), select a mod, inspect its version, author, downloads, source, and requirements, then click **Download and install**. Download counts load in the background from the public mod-detail API at a rate-limited pace; a full catalog can take around two minutes. Each known total is saved locally as it arrives and reused on the next startup while fresh totals load. Failed or unavailable refreshes preserve the last known total; mods without any known total show as **Unknown** and sort below known totals. Refresh is available again when loading completes; errors are shown without discarding the catalog or counts already received.
+The shop reads the official [FH2Mods](https://fh2mods.com/) catalog for FH2 and Fast & Furious. In Fast & Furious it shows only mods marked as supported and installs their game-specific files to `fh2ff-mods`; dependencies not marked as supported require manual review. Root loaders remain beside `azimuth.exe`. The shop is not available for FH3. Search or sort by name/creation date or **Most popular** (highest website download total first), select a mod, inspect its version, author, downloads, source, and requirements, then click **Download and install**. Download counts load in the background from the public mod-detail API at a rate-limited pace; a full catalog can take around two minutes. Each known total is saved locally as it arrives and reused on the next startup while fresh totals load. Failed or unavailable refreshes preserve the last known total; mods without any known total show as **Unknown** and sort below known totals. Refresh is available again when loading completes; errors are shown without discarding the catalog or counts already received.
 
 Requirement checks also appear for matched installed mods. Click a dependency to select its shop entry or open its FH2Mods page. Missing, disabled, outdated, and unknown versions are shown separately; an unknown version is not treated as compatible.
 
 Because the API can omit dependencies, the app verifies the selected mod's public Requirements page in the background. Results are reused until catalog refresh. Loading/failure messages are shown instead of incorrectly claiming that an unverified mod has no requirements.
+
+Packages with multiple mod DLLs and no specified primary DLL cannot be installed automatically; install those packages manually.
 
 When installing an FH2 catalog mod, the app checks required dependencies recursively and asks before installing or enabling them. Optional dependencies are not installed automatically. Unavailable or unverifiable requirements are reported; if the check fails, you may cancel or explicitly install without it. Existing file conflicts still require separate confirmation.
 

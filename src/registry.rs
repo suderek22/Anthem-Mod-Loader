@@ -1,3 +1,4 @@
+use crate::core::Game;
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
 use reqwest::blocking::Client;
@@ -67,6 +68,18 @@ pub struct CatalogMod {
     pub source_url: String,
     #[serde(default)]
     pub downloads: Option<u64>,
+    #[serde(default)]
+    pub fast_furious_supported: bool,
+}
+
+impl CatalogMod {
+    pub fn supports_game(&self, game: Game) -> bool {
+        match game {
+            Game::Fh2 => true,
+            Game::Fh2FastFurious => self.fast_furious_supported,
+            Game::Fh3 => false,
+        }
+    }
 }
 
 fn default_kind() -> String {
@@ -240,6 +253,10 @@ fn map_mod(item: &Value) -> Option<CatalogMod> {
         },
         source_url,
         downloads: item.pointer("/downloads/total").and_then(Value::as_u64),
+        fast_furious_supported: item
+            .get("fastFuriousSupported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -714,6 +731,24 @@ mod tests {
         assert_eq!(catalog.author, "Display Author");
         assert_eq!(catalog.repository, "owner/project");
         assert_eq!(catalog.requirements[0].version, "1.2.0");
+    }
+
+    #[test]
+    fn fast_furious_requires_explicit_catalog_support() {
+        for (value, supported) in [
+            (serde_json::json!(true), true),
+            (serde_json::json!(false), false),
+            (serde_json::Value::Null, false),
+        ] {
+            let item = map_mod(&serde_json::json!({
+                "title": "Example",
+                "fastFuriousSupported": value
+            }))
+            .unwrap();
+            assert!(item.supports_game(Game::Fh2));
+            assert_eq!(item.supports_game(Game::Fh2FastFurious), supported);
+            assert!(!item.supports_game(Game::Fh3));
+        }
     }
 
     #[test]

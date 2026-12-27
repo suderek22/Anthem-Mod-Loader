@@ -346,6 +346,14 @@ enum InstallSource {
     Shop,
 }
 
+fn compatible_catalog(catalog: &[CatalogMod], game: Game) -> Vec<CatalogMod> {
+    catalog
+        .iter()
+        .filter(|item| item.supports_game(game))
+        .cloned()
+        .collect()
+}
+
 fn install_loader_dll(
     game: Game,
     mod_info: &CatalogMod,
@@ -357,8 +365,8 @@ fn install_loader_dll(
     match source {
         InstallSource::Shop => {
             anyhow::ensure!(
-                game == Game::Fh2,
-                "The Mods Shop is available for Forza Horizon 2 only."
+                mod_info.supports_game(game),
+                "This catalog mod is not supported for the selected game."
             );
         }
         InstallSource::Loader => {
@@ -799,7 +807,7 @@ impl App {
                             item.author.clone_from(&saved.author);
                         }
                     }
-                    if self.game == Game::Fh2 {
+                    if self.game != Game::Fh3 {
                         let matches: Vec<_> = self
                             .catalog
                             .iter()
@@ -1059,6 +1067,18 @@ impl App {
             }
         };
         self.selected_dll = None;
+        if self.selected_catalog.as_ref().is_none_or(|slug| {
+            !self
+                .catalog
+                .iter()
+                .any(|item| &item.slug == slug && item.supports_game(game))
+        }) {
+            self.selected_catalog = self
+                .catalog
+                .iter()
+                .find(|item| item.supports_game(game))
+                .map(|item| item.slug.clone());
+        }
         if let Err(error) = self.prefs.save() {
             self.status = format!("Could not save game preference: {error:#}");
         }
@@ -1066,7 +1086,7 @@ impl App {
         if self.root.is_some() {
             self.check_all_updates(false, false);
         }
-        if game != Game::Fh2 {
+        if game == Game::Fh3 {
             self.tab = Tab::Installed;
         }
     }
@@ -1219,11 +1239,12 @@ impl App {
             self.status = "An installation is already running.".into();
             return;
         }
-        if self.game != Game::Fh2 || self.root.is_none() {
-            self.status = "Connect an FH2 installation before installing catalog mods.".into();
+        if self.root.is_none() || !primary.supports_game(self.game) {
+            self.status =
+                "Connect an installation and select a mod supported for this game.".into();
             return;
         }
-        let catalog = self.catalog.clone();
+        let catalog = compatible_catalog(&self.catalog, self.game);
         let installed = self.mods.clone();
         let azimuth_version = self.game_info.azimuth_version.clone();
         let generation = self.installation_generation;
@@ -1253,11 +1274,14 @@ impl App {
             self.status = "An installation is already running.".into();
             return;
         }
-        if self.game != Game::Fh2 || self.root.is_none() || primary.is_empty() {
+        if self.root.is_none()
+            || primary.is_empty()
+            || primary.iter().any(|item| !item.supports_game(self.game))
+        {
             self.status = self.t("No available profile mods can be installed.");
             return;
         }
-        let catalog = self.catalog.clone();
+        let catalog = compatible_catalog(&self.catalog, self.game);
         let installed = self.mods.clone();
         let azimuth_version = self.game_info.azimuth_version.clone();
         let generation = self.installation_generation;
@@ -1749,10 +1773,16 @@ impl App {
                             self.cover_errors.clear();
                             self.sort_catalog();
                             if self.selected_catalog.as_ref().is_none_or(|slug| {
-                                !self.catalog.iter().any(|item| &item.slug == slug)
+                                !self
+                                    .catalog
+                                    .iter()
+                                    .any(|item| &item.slug == slug && item.supports_game(self.game))
                             }) {
-                                self.selected_catalog =
-                                    self.catalog.first().map(|item| item.slug.clone());
+                                self.selected_catalog = self
+                                    .catalog
+                                    .iter()
+                                    .find(|item| item.supports_game(self.game))
+                                    .map(|item| item.slug.clone());
                             }
                             self.status = self.translator.format(
                                 "Loaded {p0} FH2 mods.",
@@ -2650,7 +2680,7 @@ impl App {
             ] {
                 let selected = self.tab == tab;
                 let response = ui.add_enabled(
-                    tab != Tab::Shop || self.game == Game::Fh2,
+                    tab != Tab::Shop || self.game != Game::Fh3,
                     egui::Button::new(RichText::new(label).color(if selected {
                         if matches!(
                             self.active_theme.as_str(),
@@ -4016,6 +4046,7 @@ mod layout_tests {
                     name: name.into(),
                     repository: repository.into(),
                     dll_name: dll.into(),
+                    fast_furious_supported: true,
                     ..Default::default()
                 };
                 assert_eq!(
@@ -4024,7 +4055,7 @@ mod layout_tests {
                 );
                 assert_eq!(
                     install_loader_dll(game, &item, InstallSource::Shop).is_ok(),
-                    game == Game::Fh2
+                    game != Game::Fh3
                 );
             }
         }
@@ -4035,6 +4066,7 @@ mod layout_tests {
         };
         assert!(install_loader_dll(Game::Fh3, &unrelated, InstallSource::Loader).is_err());
         assert!(install_loader_dll(Game::Fh3, &unrelated, InstallSource::Shop).is_err());
+        assert!(install_loader_dll(Game::Fh2FastFurious, &unrelated, InstallSource::Shop).is_err());
         assert_eq!(
             install_loader_dll(Game::Fh2, &unrelated, InstallSource::Shop).unwrap(),
             None
@@ -4061,6 +4093,51 @@ mod layout_tests {
             install_loader_dll(Game::Fh2, &spoofed_shop_loader, InstallSource::Shop).unwrap(),
             Some(("DWrite.dll", "Trinculo54/fh2-mod-platform"))
         );
+    }
+
+    #[test]
+    fn fast_furious_dependency_planning_excludes_unsupported_mods() {
+        let mut primary = CatalogMod {
+            name: "Primary".into(),
+            slug: "primary".into(),
+            fast_furious_supported: true,
+            ..Default::default()
+        };
+        primary.requirements = vec![
+            ModRequirement {
+                key: "supported".into(),
+                label: "Supported".into(),
+                required: true,
+                ..Default::default()
+            },
+            ModRequirement {
+                key: "unsupported".into(),
+                label: "Unsupported".into(),
+                required: true,
+                ..Default::default()
+            },
+        ];
+        let dependency = |slug: &str, supported: bool| CatalogMod {
+            name: slug.into(),
+            slug: slug.into(),
+            repository: format!("owner/{slug}"),
+            fast_furious_supported: supported,
+            ..Default::default()
+        };
+        let catalog = compatible_catalog(
+            &[
+                primary.clone(),
+                dependency("supported", true),
+                dependency("unsupported", false),
+            ],
+            Game::Fh2FastFurious,
+        );
+        let plan =
+            crate::dependencies::resolve(&primary, &catalog, &[], "", |_| Ok(Vec::new())).unwrap();
+        assert_eq!(plan.install.len(), 1);
+        assert_eq!(plan.install[0].slug, "supported");
+        assert_eq!(plan.manual.len(), 1);
+        assert!(plan.manual[0].contains("Unsupported"));
     }
 
     #[test]
