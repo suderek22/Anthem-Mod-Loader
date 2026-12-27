@@ -96,6 +96,8 @@ The shop reads the official [FH2Mods](https://fh2mods.com/) catalog for FH2 and 
 
 Choose **List** or **Tiles** in the shop or Appearance settings. Tiles show covers, names and authors; a green check marks installed mods. Select a tile for its full details, or hover over it and use the download icon to start the normal confirmation and dependency checks.
 
+Use the category filter beside sorting to show mods in a category available for the selected game. It works together with search in both views.
+
 Requirement checks also appear for matched installed mods. Click a dependency to select its shop entry or open its FH2Mods page. Missing, disabled, outdated, and unknown versions are shown separately; an unknown version is not treated as compatible.
 
 Because the API can omit dependencies, the app verifies the selected mod's public Requirements page in the background. Results are reused until catalog refresh. Loading/failure messages are shown instead of incorrectly claiming that an unverified mod has no requirements.

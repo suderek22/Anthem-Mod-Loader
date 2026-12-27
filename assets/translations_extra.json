@@ -22,6 +22,7 @@
   "Install": ["Zainstaluj", "Installer", "Installieren", "Instalar", "安装", "Instalar", "Установить", "Встановити"],
   "Install all": ["Zainstaluj wszystkie", "Tout installer", "Alle installieren", "Instalar todos", "全部安装", "Instalar todos", "Установить все", "Встановити всі"],
   "Most popular": ["Najpopularniejsze", "Les plus populaires", "Am beliebtesten", "Más populares", "最受欢迎", "Mais populares", "Самые популярные", "Найпопулярніші"],
+  "All categories": ["Wszystkie kategorie", "Toutes les catégories", "Alle Kategorien", "Todas las categorías", "所有类别", "Todas as categorias", "Все категории", "Усі категорії"],
   "Link catalog mod...": ["Powiąż mod z katalogiem...", "Associer un mod du catalogue...", "Katalog-Mod zuordnen...", "Vincular mod del catálogo...", "关联目录模组...", "Vincular mod do catálogo...", "Связать с модом каталога...", "Пов’язати з модом каталогу..."],
   "Search catalog": ["Szukaj w katalogu", "Rechercher dans le catalogue", "Katalog durchsuchen", "Buscar en el catálogo", "搜索目录", "Pesquisar no catálogo", "Поиск в каталоге", "Пошук у каталозі"],
   "No matching catalog mods.": ["Brak pasujących modów w katalogu.", "Aucun mod correspondant dans le catalogue.", "Keine passenden Katalog-Mods.", "No hay mods coincidentes en el catálogo.", "目录中没有匹配的模组。", "Nenhum mod correspondente no catálogo.", "Нет подходящих модов в каталоге.", "Немає відповідних модів у каталозі."],

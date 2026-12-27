@@ -437,6 +437,7 @@ mod tests {
                     || matches!(
                         key.as_str(),
                         "Most popular"
+                            | "All categories"
                             | "Link catalog mod..."
                             | "Search catalog"
                             | "Install all"

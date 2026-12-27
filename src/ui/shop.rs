@@ -8,8 +8,11 @@ use eframe::egui;
 use egui::{Color32, RichText};
 use url::Url;
 
-fn catalog_matches(item: &CatalogMod, game: Game, needle: &str) -> bool {
+fn catalog_matches(item: &CatalogMod, game: Game, needle: &str, category: Option<&str>) -> bool {
     item.supports_game(game)
+        && category.is_none_or(|selected| {
+            item.category.trim().to_lowercase() == selected.trim().to_lowercase()
+        })
         && format!(
             "{} {} {} {} {}",
             item.name,
@@ -26,11 +29,85 @@ fn catalog_matches(item: &CatalogMod, game: Game, needle: &str) -> bool {
         .contains(needle)
 }
 
-fn visible_catalog<'a>(catalog: &'a [CatalogMod], game: Game, needle: &str) -> Vec<&'a CatalogMod> {
+fn visible_catalog<'a>(
+    catalog: &'a [CatalogMod],
+    game: Game,
+    needle: &str,
+    category: Option<&str>,
+) -> Vec<&'a CatalogMod> {
     catalog
         .iter()
-        .filter(|item| catalog_matches(item, game, needle))
+        .filter(|item| catalog_matches(item, game, needle, category))
         .collect()
+}
+
+fn available_categories(catalog: &[CatalogMod], game: Game) -> Vec<String> {
+    let mut categories = std::collections::BTreeMap::new();
+    for item in catalog.iter().filter(|item| item.supports_game(game)) {
+        let category = item.category.trim();
+        if !category.is_empty() {
+            categories
+                .entry(category.to_lowercase())
+                .and_modify(|label: &mut String| {
+                    if category < label.as_str() {
+                        *label = category.to_owned();
+                    }
+                })
+                .or_insert_with(|| category.to_owned());
+        }
+    }
+    categories.into_values().collect()
+}
+
+fn shop_filters(
+    ui: &mut egui::Ui,
+    sort: &mut ShopSort,
+    selected_category: &mut Option<String>,
+    catalog: &[CatalogMod],
+    game: Game,
+    translator: &Translator,
+) {
+    let categories = available_categories(catalog, game);
+    if let Some(selected) = selected_category.as_ref() {
+        *selected_category = categories
+            .iter()
+            .find(|category| category.to_lowercase() == selected.to_lowercase())
+            .cloned();
+    }
+    let all_categories = translator.translate("All categories");
+    ui.horizontal(|ui| {
+        let width =
+            ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0 - 24.0).clamp(0.0, 320.0);
+        egui::ComboBox::from_id_salt("shop-sort")
+            .width(width)
+            .selected_text(translator.translate(match sort {
+                ShopSort::Newest => "Newest first",
+                ShopSort::Oldest => "Oldest first",
+                ShopSort::NameAsc => "Name A–Z",
+                ShopSort::NameDesc => "Name Z–A",
+                ShopSort::MostPopular => "Most popular",
+            }))
+            .show_ui(ui, |ui| {
+                for (value, label) in [
+                    (ShopSort::Newest, "Newest first"),
+                    (ShopSort::Oldest, "Oldest first"),
+                    (ShopSort::NameAsc, "Name A–Z"),
+                    (ShopSort::NameDesc, "Name Z–A"),
+                    (ShopSort::MostPopular, "Most popular"),
+                ] {
+                    ui.selectable_value(sort, value, translator.translate(label));
+                }
+            });
+        egui::ComboBox::from_id_salt("shop-category")
+            .width(width)
+            .selected_text(selected_category.as_deref().unwrap_or(&all_categories))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(selected_category, None, all_categories);
+                for category in &categories {
+                    ui.selectable_value(selected_category, Some(category.clone()), category);
+                }
+            });
+    });
 }
 
 fn can_install(item: &CatalogMod, game: Game, connected: bool, installing: bool) -> bool {
@@ -112,11 +189,18 @@ fn draw_tile(
     palette: super::colors::Palette,
     translator: &Translator,
 ) -> Option<TileAction> {
+    let expansion = rect.size() * 0.01;
+    let hover_rect = rect.expand2(expansion);
     let response = ui.interact(
-        rect,
+        hover_rect,
         ui.make_persistent_id(("shop-tile", &item.slug)),
         egui::Sense::click(),
     );
+    let hovered = ui.rect_contains_pointer(hover_rect);
+    let progress = ui
+        .ctx()
+        .animate_bool_with_time(response.id.with("hover-scale"), hovered, 0.15);
+    let rect = rect.expand2(expansion * progress);
     ui.painter().rect_filled(rect, 5.0, palette.panel);
     let image_rect = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), rect.width()));
     let image_corners = egui::CornerRadius {
@@ -173,9 +257,8 @@ fn draw_tile(
         ));
     }
     let download_id = ui.make_persistent_id(("shop-tile-download", &item.slug));
-    let show_download = ui.rect_contains_pointer(rect)
-        || response.has_focus()
-        || ui.memory(|memory| memory.has_focus(download_id));
+    let show_download =
+        hovered || response.has_focus() || ui.memory(|memory| memory.has_focus(download_id));
     let name_rect = egui::Rect::from_min_size(
         egui::pos2(rect.left() + 8.0, image_rect.bottom() + 5.0),
         egui::vec2(
@@ -349,34 +432,38 @@ impl App {
             }
         }
         let search_hint = self.t("Search mods, author, category, or summary…");
-        let sort_newest = self.t("Newest first");
-        let sort_oldest = self.t("Oldest first");
-        let sort_name_asc = self.t("Name A–Z");
-        let sort_name_desc = self.t("Name Z–A");
-        let sort_popular = self.t("Most popular");
         ui.add_sized(
             [ui.available_width(), 34.0],
             egui::TextEdit::singleline(&mut self.shop_query).hint_text(search_hint),
         );
         let prior_sort = self.shop_sort;
-        egui::ComboBox::from_id_salt("shop-sort")
-            .width((ui.available_width() - 24.0).clamp(0.0, 320.0))
-            .selected_text(match self.shop_sort {
-                ShopSort::Newest => sort_newest.clone(),
-                ShopSort::Oldest => sort_oldest.clone(),
-                ShopSort::NameAsc => sort_name_asc.clone(),
-                ShopSort::NameDesc => sort_name_desc.clone(),
-                ShopSort::MostPopular => sort_popular.clone(),
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.shop_sort, ShopSort::Newest, sort_newest);
-                ui.selectable_value(&mut self.shop_sort, ShopSort::Oldest, sort_oldest);
-                ui.selectable_value(&mut self.shop_sort, ShopSort::NameAsc, sort_name_asc);
-                ui.selectable_value(&mut self.shop_sort, ShopSort::NameDesc, sort_name_desc);
-                ui.selectable_value(&mut self.shop_sort, ShopSort::MostPopular, sort_popular);
-            });
+        let prior_category = self.shop_category.clone();
+        shop_filters(
+            ui,
+            &mut self.shop_sort,
+            &mut self.shop_category,
+            &self.catalog,
+            self.game,
+            &self.translator,
+        );
         if self.shop_sort != prior_sort {
             self.sort_catalog();
+        }
+        if self.shop_category != prior_category {
+            let needle = self.shop_query.trim().to_lowercase();
+            let visible = visible_catalog(
+                &self.catalog,
+                self.game,
+                &needle,
+                self.shop_category.as_deref(),
+            );
+            if self
+                .selected_catalog
+                .as_ref()
+                .is_some_and(|selected| !visible.iter().any(|item| &item.slug == selected))
+            {
+                self.selected_catalog = visible.first().map(|item| item.slug.clone());
+            }
         }
         if self.prefs.shop_view == ShopView::Tiles {
             self.draw_catalog_tiles(ui);
@@ -400,15 +487,22 @@ impl App {
             .catalog
             .iter()
             .enumerate()
-            .filter_map(|(index, item)| catalog_matches(item, self.game, &needle).then_some(index))
+            .filter_map(|(index, item)| {
+                catalog_matches(item, self.game, &needle, self.shop_category.as_deref())
+                    .then_some(index)
+            })
             .collect();
+        if visible.is_empty() && !self.catalog.is_empty() {
+            ui.label(self.t("No matching catalog mods."));
+            return;
+        }
         let installed_slugs: std::collections::HashSet<String> = self
             .mods
             .iter()
             .filter_map(|installed| match_catalog(&self.catalog, installed))
             .map(|item| item.slug.clone())
             .collect();
-        let width = (ui.available_width() - 12.0).max(1.0);
+        let width = (ui.available_width() - 18.0).max(1.0);
         let gap = 10.0;
         let columns = (((width + gap) / 180.0).floor() as usize).max(1);
         let tile_width = ((width - gap * (columns - 1) as f32) / columns as f32).min(230.0);
@@ -418,17 +512,20 @@ impl App {
         egui::ScrollArea::vertical()
             .id_salt("shop-tiles")
             .auto_shrink([false, false])
-            .show_rows(ui, tile_height, rows, |ui, row_range| {
+            .show_rows(ui, tile_height + 6.0, rows, |ui, row_range| {
                 for row in row_range {
-                    let (row_rect, _) = ui
-                        .allocate_exact_size(egui::vec2(width, tile_height), egui::Sense::hover());
+                    let (row_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(width + 6.0, tile_height + 6.0),
+                        egui::Sense::hover(),
+                    );
                     for column in 0..columns {
                         let Some(&index) = visible.get(row * columns + column) else {
                             break;
                         };
                         let item = self.catalog[index].clone();
                         let rect = egui::Rect::from_min_size(
-                            row_rect.min + egui::vec2(column as f32 * (tile_width + gap), 0.0),
+                            row_rect.min
+                                + egui::vec2(3.0 + column as f32 * (tile_width + gap), 3.0),
                             egui::vec2(tile_width, tile_height),
                         );
                         if !ui.is_rect_visible(rect) {
@@ -506,7 +603,16 @@ impl App {
             .filter_map(|installed| match_catalog(&self.catalog, installed))
             .map(|item| item.slug.as_str())
             .collect();
-        let visible = visible_catalog(&self.catalog, self.game, &needle);
+        let visible = visible_catalog(
+            &self.catalog,
+            self.game,
+            &needle,
+            self.shop_category.as_deref(),
+        );
+        if visible.is_empty() && !self.catalog.is_empty() {
+            ui.label(self.t("No matching catalog mods."));
+            return;
+        }
         let focus_id = ui.make_persistent_id("shop-table-keyboard-focus");
         egui::ScrollArea::vertical()
             .id_salt("shop-list")
@@ -784,6 +890,103 @@ mod tests {
     use super::*;
 
     #[test]
+    fn category_selector_is_next_to_sort_and_resets_when_unavailable() {
+        let context = egui::Context::default();
+        let translator = Translator::new("en").unwrap();
+        let catalog = vec![
+            CatalogMod {
+                category: "Cars".into(),
+                fast_furious_supported: true,
+                ..Default::default()
+            },
+            CatalogMod {
+                category: "Visuals".into(),
+                ..Default::default()
+            },
+        ];
+        let mut sort = ShopSort::Newest;
+        let mut category = None;
+        let mut game = Game::Fh2;
+        let input = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(920.0, 400.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut draw = |ctx: &egui::Context| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                shop_filters(ui, &mut sort, &mut category, &catalog, game, &translator);
+            });
+        };
+        let output = context.run(input(vec![]), &mut draw);
+        let text_position = |output: &egui::FullOutput, label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label => {
+                        Some(text.pos + text.galley.size() / 2.0)
+                    }
+                    _ => None,
+                })
+                .expect("filter option should be visible")
+        };
+        let sort_pos = text_position(&output, "Newest first");
+        let category_pos = text_position(&output, "All categories");
+        assert!(category_pos.x > sort_pos.x);
+        assert!((category_pos.y - sort_pos.y).abs() < 1.0);
+        for target in ["All categories", "Visuals"] {
+            let output = context.run(input(vec![]), &mut draw);
+            let position = text_position(&output, target);
+            for pressed in [true, false] {
+                let _ = context.run(
+                    input(vec![
+                        egui::Event::PointerMoved(position),
+                        egui::Event::PointerButton {
+                            pos: position,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]),
+                    &mut draw,
+                );
+            }
+        }
+        drop(draw);
+        assert_eq!(category.as_deref(), Some("Visuals"));
+        game = Game::Fh2FastFurious;
+        let _ = context.run(input(vec![]), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                shop_filters(ui, &mut sort, &mut category, &catalog, game, &translator);
+            });
+        });
+        assert_eq!(category, None);
+        category = Some("cars".into());
+        let _ = context.run(input(vec![]), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                shop_filters(ui, &mut sort, &mut category, &catalog, game, &translator);
+            });
+        });
+        assert_eq!(category.as_deref(), Some("Cars"));
+        let _ = context.run(input(vec![]), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                shop_filters(
+                    ui,
+                    &mut sort,
+                    &mut category,
+                    &catalog[1..],
+                    game,
+                    &translator,
+                );
+            });
+        });
+        assert_eq!(category, None);
+    }
+
+    #[test]
     fn shop_view_selector_switches_both_ways() {
         let context = egui::Context::default();
         let translator = Translator::new("en").unwrap();
@@ -1037,7 +1240,7 @@ mod tests {
             .position(|shape| {
                 matches!(
                     &shape.shape, egui::Shape::Rect(outline)
-                        if outline.rect == rect && outline.stroke.color == palette.accent
+                        if outline.rect.contains_rect(rect) && outline.stroke.color == palette.accent
                 )
             })
             .expect("hovered tile should have an outline");
@@ -1052,8 +1255,88 @@ mod tests {
         );
         assert!(output.shapes.iter().any(|shape| matches!(
             &shape.shape, egui::Shape::Rect(outline)
-                if outline.rect == rect && outline.stroke.color == palette.accent
+                if outline.rect.contains_rect(rect) && outline.stroke.color == palette.accent
         )));
+    }
+
+    #[test]
+    fn tile_hover_animates_growing_and_shrinking_without_relayout() {
+        let context = egui::Context::default();
+        let translator = Translator::new("en").unwrap();
+        let item = CatalogMod {
+            slug: "animated".into(),
+            name: "Animated".into(),
+            ..Default::default()
+        };
+        let palette = super::super::colors::Palette::for_theme("fh2mods");
+        let rect = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(180.0, 232.0));
+        let frame = |time, events| {
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(500.0, 400.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        draw_tile(
+                            ui,
+                            rect,
+                            &item,
+                            None,
+                            None,
+                            false,
+                            true,
+                            palette,
+                            &translator,
+                        );
+                    });
+                },
+            );
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(background)
+                        if background.fill == palette.panel
+                            && background.rect.width() >= rect.width()
+                            && background.rect.width() < 190.0 =>
+                    {
+                        Some(background.rect)
+                    }
+                    _ => None,
+                })
+                .expect("tile background should be rendered")
+        };
+        let baseline = frame(
+            0.0,
+            vec![egui::Event::PointerMoved(egui::pos2(400.0, 300.0))],
+        );
+        let growing = frame(
+            0.03,
+            vec![egui::Event::PointerMoved(egui::pos2(60.0, 60.0))],
+        );
+        let mut largest = growing;
+        for step in 2..=6 {
+            largest = frame(step as f64 * 0.03, vec![]);
+        }
+        assert!(growing.width() > baseline.width() && growing.width() < largest.width());
+        assert!((largest.width() / baseline.width() - 1.02).abs() < 0.001);
+        assert_eq!(largest.center(), baseline.center());
+        let shrinking = frame(
+            0.21,
+            vec![egui::Event::PointerMoved(egui::pos2(400.0, 300.0))],
+        );
+        assert!(shrinking.width() < largest.width() && shrinking.width() > baseline.width());
+        let mut settled = shrinking;
+        for step in 8..=12 {
+            settled = frame(step as f64 * 0.03, vec![]);
+        }
+        assert!((settled.width() - baseline.width()).abs() < 0.01);
     }
 
     fn click_tile(position: egui::Pos2, enabled: bool) -> Option<TileAction> {
@@ -1093,6 +1376,10 @@ mod tests {
             events,
             ..Default::default()
         };
+        let _ = context.run(
+            input(vec![egui::Event::PointerMoved(egui::pos2(400.0, 300.0))]),
+            &mut draw,
+        );
         let _ = context.run(input(vec![egui::Event::PointerMoved(position)]), &mut draw);
         for pressed in [true, false] {
             let _ = context.run(
@@ -1126,6 +1413,10 @@ mod tests {
             Some(TileAction::Download)
         );
         assert_eq!(click_tile(egui::pos2(180.0, 230.0), false), None);
+        assert_eq!(
+            click_tile(egui::pos2(18.5, 60.0), true),
+            Some(TileAction::Open)
+        );
     }
 
     #[test]
@@ -1157,10 +1448,63 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let ff = visible_catalog(&catalog, Game::Fh2FastFurious, "author");
+        let ff = visible_catalog(&catalog, Game::Fh2FastFurious, "author", None);
         assert_eq!(ff.len(), 1);
         assert_eq!(ff[0].name, "Supported mod");
-        assert_eq!(visible_catalog(&catalog, Game::Fh2, "author").len(), 2);
-        assert!(visible_catalog(&catalog, Game::Fh3, "").is_empty());
+        assert_eq!(
+            visible_catalog(&catalog, Game::Fh2, "author", None).len(),
+            2
+        );
+        assert!(visible_catalog(&catalog, Game::Fh3, "", None).is_empty());
+    }
+
+    #[test]
+    fn categories_combine_with_game_and_search_and_ignore_empty_or_duplicate_labels() {
+        let catalog = vec![
+            CatalogMod {
+                name: "Roadster".into(),
+                author: "Alex".into(),
+                category: " Cars ".into(),
+                fast_furious_supported: true,
+                ..Default::default()
+            },
+            CatalogMod {
+                name: "Rally".into(),
+                author: "Alex".into(),
+                category: "cars".into(),
+                ..Default::default()
+            },
+            CatalogMod {
+                name: "Lights".into(),
+                author: "Alex".into(),
+                category: "Visuals".into(),
+                fast_furious_supported: true,
+                ..Default::default()
+            },
+            CatalogMod {
+                name: "Uncategorized".into(),
+                fast_furious_supported: true,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            available_categories(&catalog, Game::Fh2),
+            ["Cars", "Visuals"]
+        );
+        assert_eq!(
+            available_categories(&catalog, Game::Fh2FastFurious),
+            ["Cars", "Visuals"]
+        );
+        assert!(available_categories(&catalog, Game::Fh3).is_empty());
+        let matches = visible_catalog(&catalog, Game::Fh2FastFurious, "alex", Some("CARS"));
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].name, "Roadster");
+        assert_eq!(
+            visible_catalog(&catalog, Game::Fh2, "alex", Some("cars")).len(),
+            2
+        );
+        assert!(visible_catalog(&catalog, Game::Fh2, "lights", Some("Cars")).is_empty());
+        assert!(visible_catalog(&catalog, Game::Fh2, "", Some("Car")).is_empty());
+        assert_eq!(visible_catalog(&catalog, Game::Fh2, "", None).len(), 4);
     }
 }
