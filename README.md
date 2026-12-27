@@ -94,6 +94,8 @@ Import and export use JSON and do not include mod DLLs. Missing mods are shown a
 
 The shop reads the official [FH2Mods](https://fh2mods.com/) catalog for FH2 and Fast & Furious. In Fast & Furious it shows only mods marked as supported and installs their files to `fh2ff-mods`. If a supported mod package has only an `fh2-mods` folder, its files and resources are installed into `fh2ff-mods` instead; a dedicated `fh2ff-mods` folder takes precedence. Dependencies not marked as supported require manual review. Root loaders remain beside `azimuth.exe`. The shop is not available for FH3. Search or sort by name/creation date or **Most popular** (highest website download total first), select a mod, inspect its version, author, downloads, source, and requirements, then click **Download and install**. Download counts load in the background from the public mod-detail API at a rate-limited pace; a full catalog can take around two minutes. Each known total is saved locally as it arrives and reused on the next startup while fresh totals load. Failed or unavailable refreshes preserve the last known total; mods without any known total show as **Unknown** and sort below known totals. Refresh is available again when loading completes; errors are shown without discarding the catalog or counts already received.
 
+Choose **List** or **Tiles** in the shop or Appearance settings. Tiles show covers, names and authors; a green check marks installed mods. Select a tile for its full details, or hover over it and use the download icon to start the normal confirmation and dependency checks.
+
 Requirement checks also appear for matched installed mods. Click a dependency to select its shop entry or open its FH2Mods page. Missing, disabled, outdated, and unknown versions are shown separately; an unknown version is not treated as compatible.
 
 Because the API can omit dependencies, the app verifies the selected mod's public Requirements page in the background. Results are reused until catalog refresh. Loading/failure messages are shown instead of incorrectly claiming that an unverified mod has no requirements.
@@ -104,11 +106,11 @@ When installing an FH2 catalog mod, the app checks required dependencies recursi
 
 ## Language and appearance
 
-Without a saved language preference, the app starts in your supported system language: English, Polish, French, German, Spanish, Chinese, Portuguese, Russian, or Ukrainian. Other system languages fall back to English. Once you save a language, it always takes priority over the system language.
+Without a saved language preference, the app starts in your supported system language: English, Polish, French, German, Spanish, Chinese, Portuguese, Russian, or Ukrainian. Other system languages fall back to English. Once you select a language, it always takes priority over the system language.
 
 **FH2Mods** is the default theme. **Classic**, **Rusty**, **Steam 2003**, **XONE**, **X360**, **Acrylic**, and **Frutiger Aero** offer alternative appearances; existing saved choices are preserved. Acrylic and Frutiger Aero use Windows transparency; Frutiger Aero adds teal glass gradients and glossy panels. If the effect cannot be changed, the app reports the error and restores the previous glass theme or FH2Mods.
 
-Open **Settings**, select **General** for language or **Appearance** for theme and the optional zebra pattern on mod tables, and click **Save preferences** to keep your choices. Appearance and language changes apply immediately. **About** offers version copying, update checks, GitHub links, community links, credits, and the license. Bug reports open an editable GitHub issue with the app version, operating system, and architecture prefilled. Missing translations fall back to English; mod descriptions, names, logs, and upstream diagnostic details are kept as provided.
+Open **Settings**, select **General** for language or **Appearance** for theme, shop view, and the optional zebra pattern on mod tables. Changes apply immediately and are saved automatically. **About** offers version copying, update checks, GitHub links, community links, credits, and the license. Bug reports open an editable GitHub issue with the app version, operating system, and architecture prefilled. Missing translations fall back to English; mod descriptions, names, logs, and upstream diagnostic details are kept as provided.
 
 ## Update checks and troubleshooting
 

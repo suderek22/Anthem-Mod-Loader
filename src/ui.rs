@@ -10,7 +10,9 @@ use crate::github::{self, ReleaseUpdate};
 use crate::logs;
 use crate::protocol::LinkReceiver;
 use crate::registry::{self, CatalogMod, ModRequirement};
-use crate::settings::{ModOverride, Preferences, Translator, install_state_key, mod_override_key};
+use crate::settings::{
+    ModOverride, Preferences, ShopView, Translator, install_state_key, mod_override_key,
+};
 use crate::{APP_NAME, APP_VERSION};
 use anyhow::{Context, Result};
 use eframe::egui;
@@ -29,6 +31,9 @@ const MAX_COVER_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_COVER_FRAMES: usize = 2000;
 const MAX_COVER_DIMENSION: u32 = 4096;
 const ANIMATED_COVER_DIMENSION: u32 = 1024;
+const MAX_THUMBNAIL_REQUESTS: usize = 4;
+const MAX_THUMBNAILS: usize = 128;
+const THUMBNAIL_DIMENSION: u32 = 256;
 
 struct DecodedCover {
     first: egui::ColorImage,
@@ -434,6 +439,10 @@ enum UiEvent {
         url: String,
         data: Result<DecodedCover, String>,
     },
+    Thumbnail {
+        url: String,
+        data: Result<egui::ColorImage, String>,
+    },
     Requirements {
         slug: String,
         revision: usize,
@@ -522,6 +531,7 @@ pub struct App {
     catalog_revision: usize,
     shop_query: String,
     shop_sort: ShopSort,
+    shop_tile_details: bool,
     requirements_pending: HashSet<String>,
     requirements_checked: HashSet<String>,
     requirements_errors: HashMap<String, String>,
@@ -532,6 +542,10 @@ pub struct App {
     cover_cache_order: Vec<String>,
     cover_cache_sizes: HashMap<String, usize>,
     cover_cache_bytes: usize,
+    thumbnail_textures: HashMap<String, TextureHandle>,
+    thumbnail_pending: HashSet<String>,
+    thumbnail_errors: HashMap<String, String>,
+    thumbnail_order: VecDeque<String>,
     game_texture: Option<TextureHandle>,
     splash_texture: Option<TextureHandle>,
     game_info: GameInfo,
@@ -682,6 +696,7 @@ impl App {
             catalog_revision: 0,
             shop_query: String::new(),
             shop_sort: ShopSort::Newest,
+            shop_tile_details: false,
             requirements_pending: HashSet::new(),
             requirements_checked: HashSet::new(),
             requirements_errors: HashMap::new(),
@@ -692,6 +707,10 @@ impl App {
             cover_cache_order: Vec::new(),
             cover_cache_sizes: HashMap::new(),
             cover_cache_bytes: 0,
+            thumbnail_textures: HashMap::new(),
+            thumbnail_pending: HashSet::new(),
+            thumbnail_errors: HashMap::new(),
+            thumbnail_order: VecDeque::new(),
             game_texture: None,
             splash_texture: None,
             game_info: GameInfo::default(),
@@ -741,6 +760,20 @@ impl App {
 
     fn t(&self, text: &str) -> String {
         self.translator.translate(text)
+    }
+
+    fn save_preferences(&mut self) {
+        if let Err(error) = self.prefs.save() {
+            self.status = format!("Could not save preferences: {error:#}");
+        }
+    }
+
+    fn set_shop_view(&mut self, view: ShopView) {
+        if self.prefs.shop_view != view {
+            self.prefs.shop_view = view;
+            self.shop_tile_details = false;
+            self.save_preferences();
+        }
     }
 
     fn sender(&self) -> Sender<UiEvent> {
@@ -1048,6 +1081,7 @@ impl App {
         self.pending_slug = None;
         if let Some(index) = self.catalog.iter().position(|item| item.slug == slug) {
             self.selected_catalog = Some(slug);
+            self.shop_tile_details = true;
             self.dialog = Some(Dialog::ConfirmLink(self.catalog[index].clone()));
             self.tab = Tab::Shop;
         } else {
@@ -1081,6 +1115,7 @@ impl App {
             }
         };
         self.selected_dll = None;
+        self.shop_tile_details = false;
         if self.selected_catalog.as_ref().is_none_or(|slug| {
             !self
                 .catalog
@@ -1636,6 +1671,40 @@ impl App {
         }
     }
 
+    fn load_thumbnail(&mut self, url: &str) {
+        if url.is_empty()
+            || self.thumbnail_textures.contains_key(url)
+            || self.thumbnail_pending.contains(url)
+            || self.thumbnail_errors.contains_key(url)
+            || self.thumbnail_pending.len() >= MAX_THUMBNAIL_REQUESTS
+        {
+            return;
+        }
+        let url = url.to_owned();
+        self.thumbnail_pending.insert(url.clone());
+        let worker_url = url.clone();
+        if !self.spawn_worker(false, move |sender| {
+            let data = registry::download_cover(&worker_url)
+                .and_then(|bytes| decode_thumbnail(&bytes))
+                .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(UiEvent::Thumbnail {
+                url: worker_url,
+                data,
+            });
+        }) {
+            self.thumbnail_pending.remove(&url);
+            self.thumbnail_errors
+                .insert(url, "Could not start thumbnail loader.".into());
+        }
+    }
+
+    fn touch_thumbnail(&mut self, url: &str) {
+        if let Some(index) = self.thumbnail_order.iter().position(|cached| cached == url) {
+            self.thumbnail_order.remove(index);
+            self.thumbnail_order.push_back(url.to_owned());
+        }
+    }
+
     fn touch_cover(&mut self, url: &str) {
         if let Some(index) = self
             .cover_cache_order
@@ -1801,6 +1870,7 @@ impl App {
                             self.requirements_checked.clear();
                             self.requirements_errors.clear();
                             self.cover_errors.clear();
+                            self.thumbnail_errors.clear();
                             self.sort_catalog();
                             if self.selected_catalog.as_ref().is_none_or(|slug| {
                                 !self
@@ -1808,6 +1878,7 @@ impl App {
                                     .iter()
                                     .any(|item| &item.slug == slug && item.supports_game(self.game))
                             }) {
+                                self.shop_tile_details = false;
                                 self.selected_catalog = self
                                     .catalog
                                     .iter()
@@ -1878,6 +1949,28 @@ impl App {
                                     self.cover_cache_bytes.saturating_sub(size);
                             }
                             self.cover_errors.insert(url, error);
+                        }
+                    }
+                }
+                UiEvent::Thumbnail { url, data } => {
+                    self.thumbnail_pending.remove(&url);
+                    match data {
+                        Ok(image) => {
+                            while self.thumbnail_order.len() >= MAX_THUMBNAILS {
+                                if let Some(oldest) = self.thumbnail_order.pop_front() {
+                                    self.thumbnail_textures.remove(&oldest);
+                                }
+                            }
+                            let texture = context.load_texture(
+                                format!("thumbnail:{url}"),
+                                image,
+                                egui::TextureOptions::LINEAR,
+                            );
+                            self.thumbnail_textures.insert(url.clone(), texture);
+                            self.thumbnail_order.push_back(url);
+                        }
+                        Err(error) => {
+                            self.thumbnail_errors.insert(url, error);
                         }
                     }
                 }
@@ -2926,6 +3019,10 @@ impl eframe::App for App {
                 }
             }
         }
+        if self.prefs.theme != self.active_theme {
+            self.prefs.theme.clone_from(&self.active_theme);
+            self.save_preferences();
+        }
         let palette = self.palette();
         self.last_context = Some(context.clone());
         self.handle_events(context);
@@ -3602,6 +3699,24 @@ fn decode_cover(bytes: &[u8]) -> Result<DecodedCover> {
     })
 }
 
+fn decode_thumbnail(bytes: &[u8]) -> Result<egui::ColorImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_COVER_DIMENSION);
+    limits.max_image_height = Some(MAX_COVER_DIMENSION);
+    limits.max_alloc = Some(MAX_COVER_CACHE_BYTES as u64);
+    reader.limits(limits);
+    let image = reader
+        .decode()?
+        .thumbnail(THUMBNAIL_DIMENSION, THUMBNAIL_DIMENSION)
+        .to_rgba8();
+    let (width, height) = image.dimensions();
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        [width as usize, height as usize],
+        image.as_raw(),
+    ))
+}
+
 fn stream_gif_cover(
     bytes: Vec<u8>,
     url: &str,
@@ -3691,6 +3806,22 @@ mod cover_tests {
     use super::*;
     use image::codecs::gif::GifEncoder;
     use image::{Delay, Frame, ImageEncoder, Rgba, RgbaImage};
+
+    #[test]
+    fn thumbnail_decoding_is_bounded_and_accepts_animated_covers() {
+        let frame = RgbaImage::from_pixel(800, 400, Rgba([10, 20, 30, 255]));
+        let mut bytes = Vec::new();
+        GifEncoder::new(&mut bytes)
+            .encode_frames(
+                (0..2).map(|_| {
+                    Frame::from_parts(frame.clone(), 0, 0, Delay::from_numer_denom_ms(30, 1))
+                }),
+            )
+            .unwrap();
+        let thumbnail = decode_thumbnail(&bytes).unwrap();
+        assert_eq!(thumbnail.size, [256, 128]);
+        assert!(decode_thumbnail(b"invalid image").is_err());
+    }
 
     #[test]
     fn cover_decoder_preserves_animated_gif_frames_and_delays() {

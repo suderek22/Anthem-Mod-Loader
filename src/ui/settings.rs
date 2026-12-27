@@ -8,10 +8,9 @@ use eframe::egui;
 impl App {
     pub(super) fn draw_settings(&mut self, ui: &mut egui::Ui) {
         let palette = self.palette();
-        let size = egui::vec2(
-            ui.available_width(),
-            (ui.available_height() - 70.0).max(0.0),
-        );
+        let previous_language = self.language_choice.clone();
+        let previous_zebra = self.zebra_tables_choice;
+        let size = ui.available_size();
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let sidebar = egui::Rect::from_min_size(rect.min, egui::vec2(190.0, rect.height()));
         if self.active_theme == "frutiger_aero" {
@@ -126,6 +125,9 @@ impl App {
                     ui.add_space(8.0);
                     let zebra_label = self.t("Zebra pattern for tables");
                     ui.checkbox(&mut self.zebra_tables_choice, zebra_label);
+                    ui.add_space(8.0);
+                    ui.label(self.t("Shop view"));
+                    self.draw_shop_view_switch(ui);
                 }
                 2 => {
                     ui.heading(self.t("Integrations"));
@@ -158,31 +160,32 @@ impl App {
                 _ => self.draw_about(ui),
             }
         }
-        if self.language_choice != self.translator.language() {
+        let mut preferences_changed = false;
+        if self.language_choice != previous_language {
             match crate::settings::Translator::new(&self.language_choice) {
-                Ok(translator) => self.translator = translator,
-                Err(error) => self.status = format!("Could not load translations: {error:#}"),
+                Ok(translator) => {
+                    self.translator = translator;
+                    self.prefs.language = Some(self.language_choice.clone());
+                    preferences_changed = true;
+                }
+                Err(error) => {
+                    self.language_choice = previous_language;
+                    self.status = format!("Could not load translations: {error:#}");
+                }
             }
+        }
+        if self.zebra_tables_choice != previous_zebra {
+            self.prefs.zebra_tables = self.zebra_tables_choice;
+            preferences_changed = true;
+        }
+        if preferences_changed {
+            self.save_preferences();
         }
         if self.theme_choice != self.active_theme {
             self.active_theme.clone_from(&self.theme_choice);
             super::configure_theme(ui.ctx(), &self.active_theme);
+            ui.ctx().request_repaint();
         }
-        ui.label(self.t("Changes apply immediately. Save preferences to keep them."));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add(egui::Button::new(self.t("Save preferences")).fill(palette.accent))
-                .clicked()
-            {
-                self.prefs.language = Some(self.language_choice.clone());
-                self.prefs.theme.clone_from(&self.theme_choice);
-                self.prefs.zebra_tables = self.zebra_tables_choice;
-                match self.prefs.save() {
-                    Ok(()) => self.status = self.t("Preferences saved"),
-                    Err(error) => self.status = format!("Could not save preferences: {error:#}"),
-                }
-            }
-        });
     }
 
     fn draw_about(&mut self, ui: &mut egui::Ui) {

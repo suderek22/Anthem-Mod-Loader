@@ -1064,6 +1064,7 @@ impl App {
             if item.supports_game(self.game) {
                 self.tab = super::Tab::Shop;
                 self.selected_catalog = Some(item.slug.clone());
+                self.shop_tile_details = true;
                 return;
             }
         }

@@ -34,12 +34,21 @@ pub struct ModOverride {
     pub slug: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShopView {
+    #[default]
+    List,
+    Tiles,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub language: Option<String>,
     pub theme: String,
     pub zebra_tables: bool,
+    pub shop_view: ShopView,
     pub game: Game,
     pub azimuth_paths: HashMap<String, String>,
     pub legacy_azimuth_dir: String,
@@ -53,6 +62,7 @@ impl Default for Preferences {
             language: None,
             theme: "fh2mods".into(),
             zebra_tables: false,
+            shop_view: ShopView::List,
             game: Game::Fh2,
             azimuth_paths: HashMap::new(),
             legacy_azimuth_dir: String::new(),
@@ -401,6 +411,19 @@ mod tests {
         let restored: Preferences = serde_json::from_slice(&saved).unwrap();
         assert!(restored.zebra_tables);
         assert_eq!(restored.theme, "x360");
+    }
+
+    #[test]
+    fn shop_view_defaults_to_list_and_persists_tiles() {
+        let legacy: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.shop_view, ShopView::List);
+        let preferences = Preferences {
+            shop_view: ShopView::Tiles,
+            ..legacy
+        };
+        let saved = serde_json::to_vec(&preferences).unwrap();
+        let restored: Preferences = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(restored.shop_view, ShopView::Tiles);
     }
 
     #[test]
