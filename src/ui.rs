@@ -11,7 +11,8 @@ use crate::logs;
 use crate::protocol::LinkReceiver;
 use crate::registry::{self, CatalogMod, ModRequirement};
 use crate::settings::{
-    ModOverride, Preferences, ShopView, Translator, install_state_key, mod_override_key,
+    CustomTheme, ModOverride, Preferences, ShopView, Translator, install_state_key,
+    mod_override_key,
 };
 use crate::{APP_NAME, APP_VERSION};
 use anyhow::{Context, Result};
@@ -53,6 +54,7 @@ struct AnimatedCover {
 }
 
 mod colors {
+    use crate::settings::CustomTheme;
     use eframe::egui::Color32;
 
     #[derive(Clone, Copy)]
@@ -72,6 +74,43 @@ mod colors {
     }
 
     impl Palette {
+        pub fn custom_background_is_light(theme: &CustomTheme) -> bool {
+            let [r, g, b] = theme.background;
+            u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114 >= 150_000
+        }
+
+        pub fn for_custom(theme: &CustomTheme) -> Self {
+            fn color(rgb: [u8; 3], alpha: u8) -> Color32 {
+                Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], alpha)
+            }
+            fn mix(a: [u8; 3], b: [u8; 3], amount: u16) -> [u8; 3] {
+                std::array::from_fn(|i| {
+                    ((u16::from(a[i]) * (100 - amount) + u16::from(b[i]) * amount) / 100) as u8
+                })
+            }
+            let alpha = ((u16::from(theme.opacity) * 255 + 50) / 100) as u8;
+            let light = Self::custom_background_is_light(theme);
+            let contrast = if light { [0, 0, 0] } else { [255, 255, 255] };
+            Self {
+                bg: color(theme.background, alpha),
+                panel: color(mix(theme.background, contrast, 6), alpha),
+                editor: color(mix(theme.background, contrast, 10), alpha),
+                border: color(mix(theme.background, contrast, 25), 255),
+                fg: color(theme.text, 255),
+                dim: color(theme.secondary_text, 255),
+                accent: color(theme.accent, 255),
+                select: color(mix(theme.background, theme.accent, 30), alpha),
+                stripe: if light {
+                    Color32::from_black_alpha(8)
+                } else {
+                    Color32::from_rgba_premultiplied(5, 5, 5, 5)
+                },
+                green: color(theme.success_text, 255),
+                red: color(theme.error_text, 255),
+                orange: color(theme.warning_text, 255),
+            }
+        }
+
         pub fn for_theme(name: &str) -> Self {
             // Egui blends premultiplied colors in gamma space; from_white_alpha is much brighter.
             let subtle_stripe = Color32::from_rgba_premultiplied(5, 5, 5, 5);
@@ -654,7 +693,7 @@ impl App {
         initial_slug: Option<String>,
         link_receiver: Option<LinkReceiver>,
     ) -> Self {
-        let theme_choice = initialize_theme(&context.egui_ctx, &prefs.theme);
+        let theme_choice = initialize_theme(&context.egui_ctx, &prefs.theme, &prefs.custom_theme);
         let font_error = configure_fonts(&context.egui_ctx).err();
         let game = prefs.game;
         let path_input = prefs.installation(game);
@@ -757,7 +796,11 @@ impl App {
     }
 
     fn palette(&self) -> colors::Palette {
-        colors::Palette::for_theme(&self.active_theme)
+        if self.active_theme == "custom" {
+            colors::Palette::for_custom(&self.prefs.custom_theme)
+        } else {
+            colors::Palette::for_theme(&self.active_theme)
+        }
     }
 
     fn t(&self, text: &str) -> String {
@@ -2989,18 +3032,24 @@ fn draw_ini_text(
         })
 }
 
+fn background_clear_color(theme: &str, window_effect: Option<window_effect::Effect>) -> [f32; 4] {
+    if theme == "custom"
+        || window_effect.is_some_and(|effect| {
+            effect != window_effect::Effect::None
+                && effect == window_effect::Effect::for_theme(theme)
+        })
+    {
+        [0.0, 0.0, 0.0, 0.0]
+    } else if theme == "x360" {
+        egui::Rgba::from(colors::Palette::for_theme("x360").bg).to_array()
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        if self.window_effect.is_some_and(|effect| {
-            effect != window_effect::Effect::None
-                && effect == window_effect::Effect::for_theme(&self.active_theme)
-        }) {
-            [0.0, 0.0, 0.0, 0.0]
-        } else if self.active_theme == "x360" {
-            egui::Rgba::from(colors::Palette::for_theme("x360").bg).to_array()
-        } else {
-            [0.0, 0.0, 0.0, 1.0]
-        }
+        background_clear_color(&self.active_theme, self.window_effect)
     }
 
     fn update(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
@@ -3020,7 +3069,7 @@ impl eframe::App for App {
                     self.status = format!("Could not change window transparency: {error:#}");
                     self.active_theme = previous.theme().into();
                     self.theme_choice.clone_from(&self.active_theme);
-                    configure_theme(context, &self.active_theme);
+                    configure_selected_theme(context, &self.active_theme, &self.prefs.custom_theme);
                     self.window_effect = Some(previous);
                 }
             }
@@ -3458,18 +3507,42 @@ fn configure_fonts(_context: &egui::Context) -> Result<()> {
     Ok(())
 }
 
-fn initialize_theme(context: &egui::Context, saved: &str) -> String {
+fn initialize_theme(context: &egui::Context, saved: &str, custom: &CustomTheme) -> String {
     let theme = match saved {
-        "default" | "rusty" | "steam2003" | "xone" | "x360" | "acrylic" | "frutiger_aero" => saved,
+        "default" | "rusty" | "steam2003" | "xone" | "x360" | "acrylic" | "frutiger_aero"
+        | "custom" => saved,
         _ => "fh2mods",
     };
-    configure_theme(context, theme);
+    configure_selected_theme(context, theme, custom);
     theme.to_owned()
+}
+
+fn configure_selected_theme(context: &egui::Context, name: &str, custom: &CustomTheme) {
+    if name == "custom" {
+        let light = colors::Palette::custom_background_is_light(custom);
+        configure_theme_palette(context, name, colors::Palette::for_custom(custom), light);
+    } else {
+        configure_theme(context, name);
+    }
 }
 
 fn configure_theme(context: &egui::Context, name: &str) {
     let palette = colors::Palette::for_theme(name);
-    let mut visuals = if matches!(name, "x360" | "frutiger_aero") {
+    configure_theme_palette(
+        context,
+        name,
+        palette,
+        matches!(name, "x360" | "frutiger_aero"),
+    );
+}
+
+fn configure_theme_palette(
+    context: &egui::Context,
+    name: &str,
+    palette: colors::Palette,
+    light: bool,
+) {
+    let mut visuals = if light {
         egui::Visuals::light()
     } else {
         egui::Visuals::dark()
@@ -3500,6 +3573,11 @@ fn configure_theme(context: &egui::Context, name: &str) {
     visuals.widgets.open.bg_fill = palette.panel;
     visuals.selection.bg_fill = palette.select;
     visuals.hyperlink_color = palette.accent;
+    if name == "custom" {
+        visuals.selection.stroke.color = palette.fg;
+        visuals.warn_fg_color = palette.orange;
+        visuals.error_fg_color = palette.red;
+    }
     let mut style = (*context.style()).clone();
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(12.0, 7.0);
@@ -4434,7 +4512,7 @@ mod layout_tests {
             let saved = serde_json::to_vec(&prefs).unwrap();
             let restored: Preferences = serde_json::from_slice(&saved).unwrap();
             let reopened = egui::Context::default();
-            let active = initialize_theme(&reopened, &restored.theme);
+            let active = initialize_theme(&reopened, &restored.theme, &restored.custom_theme);
             let palette = colors::Palette::for_theme(&active);
             assert_eq!(active, theme);
             assert_eq!(reopened.style().visuals.panel_fill, palette.bg);
@@ -4445,6 +4523,67 @@ mod layout_tests {
                 context.style().visuals.widgets.inactive.bg_fill
             );
         }
+    }
+
+    #[test]
+    fn custom_palette_restores_colors_and_surface_opacity_without_fading_text() {
+        let mut custom = CustomTheme {
+            opacity: 50,
+            accent: [25, 50, 75],
+            background: [220, 230, 240],
+            text: [1, 2, 3],
+            secondary_text: [4, 5, 6],
+            success_text: [7, 8, 9],
+            warning_text: [10, 11, 12],
+            error_text: [13, 14, 15],
+        };
+        let palette = colors::Palette::for_custom(&custom);
+        for surface in [palette.bg, palette.panel, palette.editor, palette.select] {
+            assert_eq!(surface.a(), 128);
+        }
+        for (color, rgb) in [
+            (palette.accent, custom.accent),
+            (palette.fg, custom.text),
+            (palette.dim, custom.secondary_text),
+            (palette.green, custom.success_text),
+            (palette.orange, custom.warning_text),
+            (palette.red, custom.error_text),
+        ] {
+            assert_eq!(color, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+            assert_eq!(color.a(), 255);
+        }
+        assert_eq!(background_clear_color("custom", None), [0.0; 4]);
+        let context = egui::Context::default();
+        assert_eq!(initialize_theme(&context, "custom", &custom), "custom");
+        let visuals = context.style().visuals.clone();
+        assert!(!visuals.dark_mode);
+        assert_eq!(visuals.panel_fill, palette.bg);
+        assert_eq!(visuals.hyperlink_color, palette.accent);
+        assert_eq!(visuals.widgets.inactive.fg_stroke.color, palette.fg);
+        assert_eq!(visuals.warn_fg_color, palette.orange);
+        assert_eq!(visuals.error_fg_color, palette.red);
+        custom.background = [0, 0, 0];
+        custom.opacity = 0;
+        custom.text = [200, 190, 180];
+        configure_selected_theme(&context, "custom", &custom);
+        assert!(context.style().visuals.dark_mode);
+        assert_eq!(context.style().visuals.panel_fill.a(), 0);
+        assert_eq!(
+            context.style().visuals.widgets.inactive.fg_stroke.color,
+            Color32::from_rgb(200, 190, 180)
+        );
+        custom.opacity = 100;
+        assert_eq!(colors::Palette::for_custom(&custom).bg.a(), 255);
+        configure_selected_theme(&context, "rusty", &custom);
+        assert_eq!(
+            context.style().visuals.panel_fill,
+            colors::Palette::for_theme("rusty").bg
+        );
+        configure_selected_theme(&context, "custom", &custom);
+        assert_eq!(
+            context.style().visuals.panel_fill,
+            colors::Palette::for_custom(&custom).bg
+        );
     }
 
     #[test]
@@ -4472,7 +4611,7 @@ mod layout_tests {
     #[test]
     fn unknown_saved_theme_consistently_uses_fh2mods() {
         let context = egui::Context::default();
-        let active = initialize_theme(&context, "unknown");
+        let active = initialize_theme(&context, "unknown", &CustomTheme::default());
         let palette = colors::Palette::for_theme("fh2mods");
         assert_eq!(active, "fh2mods");
         assert_eq!(context.style().visuals.panel_fill, palette.bg);

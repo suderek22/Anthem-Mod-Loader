@@ -42,11 +42,51 @@ pub enum ShopView {
     Tiles,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomTheme {
+    #[serde(deserialize_with = "deserialize_opacity")]
+    pub opacity: u8,
+    pub accent: [u8; 3],
+    pub background: [u8; 3],
+    pub text: [u8; 3],
+    pub secondary_text: [u8; 3],
+    pub success_text: [u8; 3],
+    pub warning_text: [u8; 3],
+    pub error_text: [u8; 3],
+}
+
+impl Default for CustomTheme {
+    fn default() -> Self {
+        Self {
+            opacity: 100,
+            accent: [244, 0, 114],
+            background: [11, 15, 22],
+            text: [245, 247, 250],
+            secondary_text: [148, 160, 178],
+            success_text: [162, 235, 187],
+            warning_text: [233, 160, 196],
+            error_text: [255, 133, 133],
+        }
+    }
+}
+
+fn deserialize_opacity<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+    let opacity = u8::deserialize(deserializer)?;
+    if opacity > 100 {
+        return Err(serde::de::Error::custom(
+            "custom theme opacity must be 0 to 100",
+        ));
+    }
+    Ok(opacity)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub language: Option<String>,
     pub theme: String,
+    pub custom_theme: CustomTheme,
     pub zebra_tables: bool,
     pub shop_view: ShopView,
     pub game: Game,
@@ -61,6 +101,7 @@ impl Default for Preferences {
         Self {
             language: None,
             theme: "fh2mods".into(),
+            custom_theme: CustomTheme::default(),
             zebra_tables: false,
             shop_view: ShopView::List,
             game: Game::Fh2,
@@ -424,6 +465,61 @@ mod tests {
         let saved = serde_json::to_vec(&preferences).unwrap();
         let restored: Preferences = serde_json::from_slice(&saved).unwrap();
         assert_eq!(restored.shop_view, ShopView::Tiles);
+    }
+
+    #[test]
+    fn custom_theme_values_survive_theme_switches_and_legacy_preferences() {
+        let legacy: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.custom_theme, CustomTheme::default());
+        let mut preferences = Preferences {
+            theme: "custom".into(),
+            custom_theme: CustomTheme {
+                opacity: 37,
+                accent: [1, 2, 3],
+                background: [4, 5, 6],
+                text: [7, 8, 9],
+                secondary_text: [10, 11, 12],
+                success_text: [13, 14, 15],
+                warning_text: [16, 17, 18],
+                error_text: [19, 20, 21],
+            },
+            ..legacy
+        };
+        let expected = preferences.custom_theme.clone();
+        preferences.theme = "x360".into();
+        let bytes = serde_json::to_vec(&preferences).unwrap();
+        let mut restored: Preferences = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(restored.custom_theme, expected);
+        restored.theme = "custom".into();
+        let reopened: Preferences =
+            serde_json::from_slice(&serde_json::to_vec(&restored).unwrap()).unwrap();
+        assert_eq!(reopened.theme, "custom");
+        assert_eq!(reopened.custom_theme, expected);
+        assert!(
+            serde_json::from_str::<Preferences>(r#"{"custom_theme":{"opacity":101}}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn custom_theme_controls_are_translated_in_every_language() {
+        for (language, _) in LANGUAGES.iter().skip(1) {
+            let translator = Translator::new(language).unwrap();
+            for key in [
+                "Custom",
+                "Custom theme",
+                "Background opacity",
+                "Theme colour",
+                "Background colour",
+                "Primary text",
+                "Secondary text",
+                "Success text",
+                "Warning text",
+                "Error text",
+                "Enter a colour as #RRGGBB.",
+            ] {
+                assert_ne!(translator.translate(key), key, "{language}: {key}");
+            }
+        }
     }
 
     #[test]
