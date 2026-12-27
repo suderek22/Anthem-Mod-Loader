@@ -60,6 +60,7 @@ mod colors {
         pub dim: Color32,
         pub accent: Color32,
         pub select: Color32,
+        pub stripe: Color32,
         pub green: Color32,
         pub red: Color32,
         pub orange: Color32,
@@ -67,6 +68,8 @@ mod colors {
 
     impl Palette {
         pub fn for_theme(name: &str) -> Self {
+            // Egui blends premultiplied colors in gamma space; from_white_alpha is much brighter.
+            let subtle_stripe = Color32::from_rgba_premultiplied(5, 5, 5, 5);
             if name == "steam2003" {
                 Self {
                     bg: Color32::from_rgb(76, 88, 68),
@@ -77,6 +80,7 @@ mod colors {
                     dim: Color32::from_rgb(188, 195, 175),
                     accent: Color32::from_rgb(111, 101, 42),
                     select: Color32::from_rgb(101, 114, 77),
+                    stripe: subtle_stripe,
                     green: Color32::from_rgb(181, 200, 125),
                     red: Color32::from_rgb(255, 164, 151),
                     orange: Color32::from_rgb(235, 197, 121),
@@ -91,6 +95,7 @@ mod colors {
                     dim: Color32::from_rgb(170, 185, 165),
                     accent: Color32::from_rgb(16, 124, 16),
                     select: Color32::from_rgb(40, 100, 34),
+                    stripe: subtle_stripe,
                     green: Color32::from_rgb(124, 218, 96),
                     red: Color32::from_rgb(255, 145, 145),
                     orange: Color32::from_rgb(242, 190, 110),
@@ -105,6 +110,7 @@ mod colors {
                     dim: Color32::from_rgb(65, 73, 65),
                     accent: Color32::from_rgb(92, 170, 35),
                     select: Color32::from_rgb(159, 204, 139),
+                    stripe: Color32::from_white_alpha(10),
                     green: Color32::from_rgb(33, 111, 21),
                     red: Color32::from_rgb(160, 25, 25),
                     orange: Color32::from_rgb(137, 79, 10),
@@ -119,6 +125,7 @@ mod colors {
                     dim: Color32::from_rgb(196, 201, 205),
                     accent: Color32::from_rgb(238, 91, 94),
                     select: Color32::from_rgb(73, 75, 79),
+                    stripe: subtle_stripe,
                     green: Color32::from_rgb(135, 218, 147),
                     red: Color32::from_rgb(255, 145, 145),
                     orange: Color32::from_rgb(244, 192, 126),
@@ -133,6 +140,7 @@ mod colors {
                     dim: Color32::from_rgb(35, 75, 89),
                     accent: Color32::from_rgb(44, 131, 77),
                     select: Color32::from_rgb(160, 211, 186),
+                    stripe: Color32::from_black_alpha(8),
                     green: Color32::from_rgb(25, 113, 69),
                     red: Color32::from_rgb(150, 34, 34),
                     orange: Color32::from_rgb(133, 82, 16),
@@ -147,6 +155,7 @@ mod colors {
                     dim: Color32::from_rgb(150, 150, 150),
                     accent: Color32::from_rgb(239, 88, 88),
                     select: Color32::from_rgb(65, 52, 52),
+                    stripe: subtle_stripe,
                     green: Color32::from_rgb(95, 173, 101),
                     red: Color32::from_rgb(247, 84, 100),
                     orange: Color32::from_rgb(224, 160, 48),
@@ -161,6 +170,7 @@ mod colors {
                     dim: Color32::from_rgb(134, 138, 145),
                     accent: Color32::from_rgb(255, 0, 125),
                     select: Color32::from_rgb(46, 67, 110),
+                    stripe: subtle_stripe,
                     green: Color32::from_rgb(95, 173, 101),
                     red: Color32::from_rgb(247, 84, 100),
                     orange: Color32::from_rgb(224, 160, 48),
@@ -175,6 +185,7 @@ mod colors {
                     dim: Color32::from_rgb(148, 160, 178),
                     accent: Color32::from_rgb(244, 0, 114),
                     select: Color32::from_rgb(43, 30, 43),
+                    stripe: subtle_stripe,
                     green: Color32::from_rgb(162, 235, 187),
                     red: Color32::from_rgb(255, 133, 133),
                     orange: Color32::from_rgb(233, 160, 196),
@@ -3474,8 +3485,7 @@ fn table_row(
     } else if response.hovered() && !header {
         ui.painter().rect_filled(rect, 0.0, palette.panel);
     } else if striped && !header {
-        ui.painter()
-            .rect_filled(rect, 0.0, Color32::from_white_alpha(10));
+        ui.painter().rect_filled(rect, 0.0, palette.stripe);
     }
     ui.painter().line_segment(
         [rect.left_bottom(), rect.right_bottom()],
@@ -3822,7 +3832,7 @@ mod layout_tests {
         let palette = colors::Palette::for_theme("fh2mods");
         for (selected, header, striped, expected) in [
             (false, false, false, None),
-            (false, false, true, Some(Color32::from_white_alpha(10))),
+            (false, false, true, Some(palette.stripe)),
             (true, false, true, Some(palette.select)),
             (false, true, true, None),
         ] {
@@ -3847,6 +3857,45 @@ mod layout_tests {
                 _ => None,
             });
             assert_eq!(fill, expected);
+        }
+    }
+
+    #[test]
+    fn zebra_stripes_match_theme_brightness() {
+        for theme in [
+            "fh2mods",
+            "default",
+            "rusty",
+            "steam2003",
+            "xone",
+            "acrylic",
+        ] {
+            let palette = colors::Palette::for_theme(theme);
+            for background in [Color32::BLACK, Color32::WHITE] {
+                let base = background.blend(palette.editor);
+                let striped = base.blend(palette.stripe);
+                for (plain, striped) in base.to_array()[..3].iter().zip(&striped.to_array()[..3]) {
+                    let difference = i16::from(*striped) - i16::from(*plain);
+                    assert!(
+                        (2..=6).contains(&difference),
+                        "{theme}: {base:?} -> {striped:?}"
+                    );
+                }
+            }
+        }
+        let x360 = colors::Palette::for_theme("x360");
+        assert_eq!(x360.stripe, Color32::from_white_alpha(10));
+        let aero = colors::Palette::for_theme("frutiger_aero");
+        for background in [Color32::BLACK, Color32::WHITE] {
+            let base = background.blend(aero.editor);
+            let striped = base.blend(aero.stripe);
+            for (plain, striped) in base.to_array()[..3].iter().zip(&striped.to_array()[..3]) {
+                let difference = i16::from(*plain) - i16::from(*striped);
+                assert!(
+                    (5..=9).contains(&difference),
+                    "aero: {base:?} -> {striped:?}"
+                );
+            }
         }
     }
 
