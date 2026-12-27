@@ -50,6 +50,10 @@ For a `render` request, return host-rendered widgets. For example:
 ]}
 ```
 
+For formatted release notes, a `{"type":"markdown","text":"..."}` widget
+renders CommonMark with clickable HTTP/HTTPS links in compatible launcher
+builds. Do not rely on HTML execution or non-web link schemes.
+
 The host sends `event` requests when a widget changes and `action` requests
 when an action is clicked. Return `{}` for success, optionally with a `status`
 message, or `{"error":"explanation"}` on failure. Callbacks run on the UI

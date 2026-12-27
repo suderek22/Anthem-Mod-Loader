@@ -17,20 +17,24 @@ fn automatic_update_checks_are_opt_in_and_deduplicated() {
     let legacy: crate::settings::Preferences = serde_json::from_str("{}").unwrap();
     assert!(legacy.plugin_auto_check_updates.is_empty());
     assert!(legacy.plugin_auto_install_updates.is_empty());
+    assert!(!legacy.plugin_auto_update_all);
     let prefs = crate::settings::Preferences {
         plugin_auto_check_updates: ["active", "disabled", "missing"]
             .into_iter()
             .map(str::to_owned)
             .collect(),
         plugin_auto_install_updates: ["active".to_owned()].into_iter().collect(),
+        plugin_auto_update_all: true,
         ..legacy
     };
     let restored: crate::settings::Preferences =
         serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
     assert!(restored.plugin_auto_install_updates.contains("active"));
+    assert!(restored.plugin_auto_update_all);
     let targets = automatic_update_targets(
         &restored.plugin_auto_check_updates,
         [&active, &disabled, &active, &no_repository, &not_selected],
+        false,
     );
     assert_eq!(
         targets
@@ -39,6 +43,137 @@ fn automatic_update_checks_are_opt_in_and_deduplicated() {
             .collect::<Vec<_>>(),
         ["active", "disabled"]
     );
+    let all = automatic_update_targets(
+        &restored.plugin_auto_check_updates,
+        [&active, &disabled, &active, &no_repository, &not_selected],
+        true,
+    );
+    assert_eq!(
+        all.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+        ["active", "disabled", "other"]
+    );
+}
+
+#[test]
+fn markdown_renders_formatting_and_filters_unsafe_links() {
+    let context = egui::Context::default();
+    let output = context.run(plugin_test_input(vec![]), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            assert!(!draw_markdown(
+                ui,
+                "# Heading\n\n**Bold** and [link](https://example.com)"
+            ));
+        });
+    });
+    let text: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(text.contains(&"Heading"));
+    assert!(
+        text.iter()
+            .any(|text| text.contains("Bold") && !text.contains("**"))
+    );
+    assert!(text.contains(&"link"));
+
+    let mut commands = vec![
+        egui::OutputCommand::OpenUrl(egui::OpenUrl::new_tab("file:///untouched")),
+        egui::OutputCommand::OpenUrl(egui::OpenUrl::new_tab("https://example.com")),
+        egui::OutputCommand::OpenUrl(egui::OpenUrl::new_tab("file:///secret")),
+        egui::OutputCommand::OpenUrl(egui::OpenUrl::new_tab("https://user@example.com")),
+    ];
+    assert!(remove_unsafe_markdown_links(&mut commands, 1));
+    assert_eq!(commands.len(), 2);
+}
+
+#[test]
+fn markdown_link_clicks_only_open_safe_urls() {
+    for (destination, allowed) in [
+        ("https://example.com/notes", true),
+        ("file:///C:/sensitive", false),
+    ] {
+        let context = egui::Context::default();
+        let text = format!("[Open notes]({destination})");
+        let mut rejected = false;
+        let mut draw = |ctx: &egui::Context| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                rejected |= draw_markdown(ui, &text);
+            });
+        };
+        let output = context.run(plugin_test_input(vec![]), &mut draw);
+        let position = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "Open notes" => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let mut opened = false;
+        for pressed in [true, false] {
+            let output = context.run(
+                plugin_test_input(vec![
+                    egui::Event::PointerMoved(position),
+                    egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]),
+                &mut draw,
+            );
+            opened |= output.platform_output.commands.iter().any(|command| {
+                matches!(command, egui::OutputCommand::OpenUrl(link) if link.url == destination)
+            });
+        }
+        assert_eq!(opened, allowed);
+        assert_eq!(rejected, !allowed);
+    }
+}
+
+#[test]
+#[ignore = "requires a separately built Hello Plugin DLL and isolated APPDATA"]
+fn disabled_plugin_settings_load_without_enabling_other_contributions() {
+    let source = std::path::PathBuf::from(std::env::var_os("ANTHEM_TEST_PLUGIN_DIR").unwrap());
+    let temporary = tempfile::tempdir().unwrap();
+    let folder = temporary.path().join("disabled-example");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::copy(source.join("plugin.dll"), folder.join("plugin.dll")).unwrap();
+    let discovery = crate::plugins::discover(
+        temporary.path(),
+        &std::collections::HashSet::from(["disabled-example".to_owned()]),
+    )
+    .unwrap();
+    assert!(discovery.loaded.is_empty());
+    let mut cache = std::collections::HashMap::new();
+    load_disabled_plugin_settings(&discovery.disabled, &mut cache);
+    let plugin = cache[&folder].as_ref().unwrap();
+    let settings = plugin
+        .invoke(&serde_json::json!({
+            "method": "render", "surface": "settings", "panel": "settings"
+        }))
+        .unwrap();
+    assert_eq!(settings["widgets"][0]["id"], "demo");
+    plugin
+        .invoke(&serde_json::json!({
+            "method": "event", "surface": "settings", "panel": "settings",
+            "id": "demo", "value": true
+        }))
+        .unwrap();
+    let settings = plugin
+        .invoke(&serde_json::json!({
+            "method": "render", "surface": "settings", "panel": "settings"
+        }))
+        .unwrap();
+    assert_eq!(settings["widgets"][0]["value"], true);
+    assert!(discovery.loaded.is_empty());
 }
 
 fn plugin_test_input(events: Vec<egui::Event>) -> egui::RawInput {

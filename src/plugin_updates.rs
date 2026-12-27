@@ -28,7 +28,7 @@ fn updates_dir(plugins_dir: &Path) -> Result<PathBuf> {
         .join("plugin-updates"))
 }
 
-fn regular_metadata(path: &Path) -> Result<fs::Metadata> {
+pub(crate) fn regular_metadata(path: &Path) -> Result<fs::Metadata> {
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("Could not inspect {}", path.display()))?;
     #[cfg(windows)]
@@ -86,7 +86,7 @@ fn safe_name(value: &str) -> Result<String> {
     Ok(parts.join("/"))
 }
 
-fn folder_name(value: &str) -> Result<()> {
+pub(crate) fn folder_name(value: &str) -> Result<()> {
     ensure!(
         Path::new(value).components().count() == 1
             && matches!(
@@ -100,7 +100,7 @@ fn folder_name(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn digest_file(path: &Path) -> Result<String> {
+pub(crate) fn digest_file(path: &Path) -> Result<String> {
     let metadata = regular_metadata(path)?;
     ensure!(metadata.is_file(), "{} is not a file", path.display());
     let mut file = File::open(path)?;

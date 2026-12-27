@@ -387,6 +387,7 @@ enum Dialog {
     Overwrite(PendingInstall),
     LocalOverwrite(PendingLocalInstall),
     Uninstall(InstalledMod),
+    RemovePlugin(String, Option<crate::plugins::Metadata>),
     UpdateAll(u64, Vec<(InstalledMod, ReleaseUpdate)>),
     AppUpdate(String),
     ApplyProfile(crate::profiles::Profile),
@@ -582,6 +583,45 @@ fn update_event_is_current(event: &UiEvent, generation: u64) -> bool {
     }
 }
 
+fn navigation_tab(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+    palette: colors::Palette,
+    theme: &str,
+) -> egui::Response {
+    let color = if selected {
+        if matches!(theme, "steam2003" | "xone" | "x360" | "frutiger_aero") {
+            palette.fg
+        } else {
+            palette.accent
+        }
+    } else {
+        palette.dim
+    };
+    let response = ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(label).color(color))
+            .frame(false)
+            .min_size(egui::vec2(98.0, 36.0)),
+    );
+    if response.hovered() && response.enabled() {
+        ui.painter().rect_filled(
+            response.rect.shrink2(egui::vec2(2.0, 3.0)),
+            4.0,
+            palette.fg.gamma_multiply(0.09),
+        );
+    }
+    if selected {
+        ui.painter().line_segment(
+            [response.rect.left_bottom(), response.rect.right_bottom()],
+            egui::Stroke::new(2.0_f32, palette.accent),
+        );
+    }
+    response
+}
+
 pub struct App {
     prefs: Preferences,
     translator: Translator,
@@ -590,6 +630,7 @@ pub struct App {
     game: Game,
     missing_plugin_game: Option<String>,
     plugins: crate::plugins::Discovery,
+    disabled_plugin_settings: HashMap<std::path::PathBuf, Result<crate::plugins::Plugin, String>>,
     plugin_updates: HashMap<String, ReleaseUpdate>,
     plugin_update_pending: HashSet<String>,
     plugin_update_errors: HashMap<String, String>,
@@ -597,6 +638,8 @@ pub struct App {
     plugin_updates_staged: HashSet<String>,
     selected_plugin_tab: Option<(String, String)>,
     selected_plugin_settings: Option<String>,
+    plugin_query: String,
+    plugin_sort_by_name: bool,
     tab: Tab,
     status: String,
     mods: Vec<InstalledMod>,
@@ -749,14 +792,38 @@ pub fn run() -> Result<()> {
 impl App {
     fn new(
         context: &eframe::CreationContext<'_>,
-        prefs: Preferences,
+        mut prefs: Preferences,
         mut translator: Translator,
         initial_slug: Option<String>,
         link_receiver: Option<LinkReceiver>,
     ) -> Self {
         let mut staged = HashSet::new();
         let plugins = match crate::plugins::plugins_dir().and_then(|path| {
-            let errors = crate::plugin_updates::apply_staged(&path, &prefs.disabled_plugins);
+            let mut errors = Vec::new();
+            if !prefs.pending_plugin_removals.is_empty() {
+                match crate::plugin_updates::staged_ids(&path) {
+                    Ok(staged) => {
+                        let before = prefs.pending_plugin_removals.len();
+                        errors.extend(crate::plugins::apply_pending_removals(
+                            &path, &mut prefs, &staged,
+                        ));
+                        if prefs.pending_plugin_removals.len() != before
+                            && let Err(error) = prefs.save()
+                        {
+                            errors.push(format!("Could not save plugin removals: {error:#}"));
+                        }
+                    }
+                    Err(error) => {
+                        errors.push(format!("Could not check staged plugin updates: {error:#}"));
+                    }
+                }
+            }
+            let mut updates_disabled = prefs.disabled_plugins.clone();
+            updates_disabled.extend(prefs.pending_plugin_removals.keys().cloned());
+            errors.extend(crate::plugin_updates::apply_staged(
+                &path,
+                &updates_disabled,
+            ));
             let mut discovered = crate::plugins::discover(&path, &prefs.disabled_plugins)?;
             discovered.errors.extend(errors);
             match crate::plugin_updates::staged_ids(&path) {
@@ -860,8 +927,11 @@ impl App {
             plugin_update_errors: HashMap::new(),
             plugin_update_installing: HashSet::new(),
             plugin_updates_staged: staged,
+            disabled_plugin_settings: HashMap::new(),
             selected_plugin_tab: None,
             selected_plugin_settings: None,
+            plugin_query: String::new(),
+            plugin_sort_by_name: false,
             tab: Tab::Installed,
             status: initial_status,
             mods: Vec::new(),
@@ -2295,7 +2365,10 @@ impl App {
                                     format!("Plugin update available: {}.", update.version);
                             }
                             self.plugin_updates.insert(id.clone(), update.clone());
-                            if automatic && self.prefs.plugin_auto_install_updates.contains(&id) {
+                            if automatic
+                                && (self.prefs.plugin_auto_update_all
+                                    || self.prefs.plugin_auto_install_updates.contains(&id))
+                            {
                                 self.stage_plugin_update(&id, update);
                             }
                         }
@@ -2634,6 +2707,11 @@ impl App {
                 format!("{}: {}", self.t("Mod files already exist"), item.name)
             }
             Dialog::Uninstall(item) => format!("{}: {}", self.t("Uninstall mod"), item.name),
+            Dialog::RemovePlugin(folder, metadata) => format!(
+                "{}: {}",
+                self.t("Remove plugin"),
+                metadata.as_ref().map_or(folder.as_str(), |item| &item.name)
+            ),
             Dialog::UpdateAll(..) => self.t("Update all mods"),
             Dialog::AppUpdate(version) => format!(
                 "{}: {version}",
@@ -2756,6 +2834,20 @@ impl App {
                                 answer = Some(false);
                             }
                             if ui.button(self.t("Uninstall")).clicked() {
+                                answer = Some(true);
+                            }
+                        });
+                    }
+                    Dialog::RemovePlugin(folder, _) => {
+                        ui.label(self.translator.format(
+                            "Remove plugin folder {p0} and all its contents after restart? Settings stored outside the folder are preserved. This cannot be undone.",
+                            &[folder],
+                        ));
+                        ui.horizontal(|ui| {
+                            if ui.button(self.t("Cancel")).clicked() {
+                                answer = Some(false);
+                            }
+                            if ui.button(self.t("Remove")).clicked() {
                                 answer = Some(true);
                             }
                         });
@@ -2913,6 +3005,11 @@ impl App {
                 Dialog::Uninstall(item) => {
                     if accepted {
                         self.perform_uninstall(item);
+                    }
+                }
+                Dialog::RemovePlugin(folder, metadata) => {
+                    if accepted {
+                        self.schedule_plugin_removal(&folder, metadata.as_ref());
                     }
                 }
                 Dialog::UpdateAll(generation, items) => {
@@ -3082,40 +3179,18 @@ impl App {
                         (Tab::Help, self.t("How to?")),
                     ] {
                         let selected = self.tab == tab;
-                        let response = ui.add_enabled(
+                        let response = navigation_tab(
+                            ui,
+                            &label,
+                            selected,
                             tab != Tab::Shop
                                 || (self.missing_plugin_game.is_none()
                                     && self.game.supports_shop()),
-                            egui::Button::new(RichText::new(label).color(if selected {
-                                if matches!(
-                                    self.active_theme.as_str(),
-                                    "steam2003" | "xone" | "x360" | "frutiger_aero"
-                                ) {
-                                    palette.fg
-                                } else {
-                                    palette.accent
-                                }
-                            } else {
-                                palette.dim
-                            }))
-                            .frame(false)
-                            .min_size(egui::vec2(98.0, 36.0)),
+                            palette,
+                            &self.active_theme,
                         );
                         if response.clicked() {
                             self.tab = tab;
-                        }
-                        if response.hovered() && response.enabled() {
-                            ui.painter().rect_filled(
-                                response.rect.shrink2(egui::vec2(2.0, 3.0)),
-                                4.0,
-                                palette.fg.gamma_multiply(0.09),
-                            );
-                        }
-                        if selected {
-                            ui.painter().line_segment(
-                                [response.rect.left_bottom(), response.rect.right_bottom()],
-                                egui::Stroke::new(2.0_f32, palette.accent),
-                            );
                         }
                     }
                     let plugin_tabs: Vec<_> = self
@@ -3136,7 +3211,9 @@ impl App {
                         let selected = self.tab == Tab::Plugin
                             && self.selected_plugin_tab.as_ref()
                                 == Some(&(plugin.clone(), id.clone()));
-                        if ui.selectable_label(selected, label).clicked() {
+                        if navigation_tab(ui, &label, selected, true, palette, &self.active_theme)
+                            .clicked()
+                        {
                             self.selected_plugin_tab = Some((plugin, id));
                             self.tab = Tab::Plugin;
                         }

@@ -71,7 +71,10 @@ The **Plugins** tab manages native DLL plugins stored in
 `%APPDATA%\AnthemModLoader\plugins\<folder>\plugin.dll`. Plugins execute with
 the launcher's full permissions; install only plugins you trust. Enable or
 disable changes take effect after restarting. **Settings > Plugins** opens the
-plugins folder and shows settings contributed by loaded plugins.
+plugins folder and shows settings contributed by installed plugins. Opening
+this settings page loads disabled plugins for their settings only; their
+native code still runs with the launcher's permissions. Their other
+contributions remain disabled.
 
 Plugins may add tabs, actions, requirement panels, themes, fonts, languages,
 and compatible Azimuth games. Plugin games keep separate paths, mod state,
@@ -80,8 +83,12 @@ built-in FH2/FH3 loaders. If a selected game provider is unavailable, choose
 an available game before reconnecting.
 
 Plugins with GitHub repositories can check and stage updates. Automatic
-download is individually opt-in and off by default; updates install after a
-restart. Disabled plugins are updated only after they are enabled. Previous
+download is opt-in, either globally or per plugin, and off by default;
+updates install after a restart. Disabled plugins are updated only after they
+are enabled. The Plugins tab supports searching, sorting, expanding details,
+and scheduling removal after confirmation. Removal deletes the plugin folder
+on restart but preserves settings stored separately under `plugin-data`.
+Previous
 plugin folders are retained in
 `%APPDATA%\AnthemModLoader\plugin-update-backups`; these backups can contain
 personal settings. The FH2Mods plugin catalog is not available yet.

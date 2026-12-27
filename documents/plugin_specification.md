@@ -4,8 +4,11 @@ Plugins are trusted native Windows x64 DLLs. They execute with the launcher's
 permissions, can access user files and the network, and can crash the launcher.
 Install plugins only from sources you trust. A plugin is loaded automatically
 at startup from `%APPDATA%\AnthemModLoader\plugins\<folder>\plugin.dll`, unless
-that folder is disabled in the launcher. Enable/disable changes require a
-restart. Plugin resources may be kept alongside the DLL.
+that folder is disabled in the launcher. Disabled plugins are loaded when
+Settings > Plugins is opened, solely to display their settings; this still
+executes native code with the launcher's permissions. Their other contributions
+remain disabled. Enable/disable changes require a restart. Plugin resources may
+be kept alongside the DLL.
 
 ## ABI
 
@@ -48,6 +51,11 @@ response may request another frame with `repaint_after_ms` (100–60000 ms).
 These additions require a launcher build that supports them; older v1 builds
 will report an unknown widget. Background work must keep its DLL loaded until
 its threads have stopped, including when a plugin is unloaded.
+
+The `markdown` widget takes a `text` string and renders CommonMark formatting,
+including hyperlinks. Only HTTP and HTTPS links without embedded credentials
+can be opened. HTML is shown as text, not executed. This widget requires a
+launcher build that supports it.
 
 Action surfaces are `installed_toolbar`, `installed_game`, `installed_detail`,
 `installed_context`, `installed_requirements`, `shop_context`, and
@@ -93,10 +101,10 @@ include resources relative to that root. Its descriptor ID and repository must
 match the installed plugin and its version must match the release tag (with
 an optional `v` prefix). The release asset must belong to that repository.
 
-Manual updates and per-plugin opt-in automatic downloads are staged while the
-launcher is running and installed on restart. Both automatic checks and
-automatic downloads are off by default. A disabled plugin is not executed for
-validation and its update remains staged until it is enabled and restarted.
+Manual updates and opt-in automatic downloads are staged while the launcher is
+running and installed on restart. Automatic updates may be enabled globally or
+per plugin; both are off by default. A disabled plugin is not executed for
+update validation and its update remains staged until it is enabled and restarted.
 Update failures appear in the Plugins tab, and an uninstalled staged update
 can be discarded there.
 

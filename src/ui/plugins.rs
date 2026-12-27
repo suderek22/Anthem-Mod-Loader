@@ -6,12 +6,13 @@ use eframe::egui;
 fn automatic_update_targets<'a>(
     opted_in: &std::collections::HashSet<String>,
     candidates: impl IntoIterator<Item = &'a crate::plugins::Metadata>,
+    all: bool,
 ) -> Vec<crate::plugins::Metadata> {
     let mut seen = std::collections::HashSet::new();
     candidates
         .into_iter()
         .filter(|metadata| {
-            opted_in.contains(&metadata.id)
+            (all || opted_in.contains(&metadata.id))
                 && !metadata.repository.is_empty()
                 && seen.insert(metadata.id.clone())
         })
@@ -40,6 +41,7 @@ fn draw_plugin_panel(
             ));
     }
     let mut event = None;
+    let mut status = None;
     ui.push_id((&plugin.metadata.id, surface, panel), |ui| {
         for widget in view.widgets {
             match widget {
@@ -48,6 +50,11 @@ fn draw_plugin_panel(
                 }
                 Widget::Label { text } => {
                     ui.label(text);
+                }
+                Widget::Markdown { text } => {
+                    if draw_markdown(ui, &text) {
+                        status = Some("Only HTTP and HTTPS links can be opened.".to_owned());
+                    }
                 }
                 Widget::Separator => {
                     ui.separator();
@@ -142,7 +149,57 @@ fn draw_plugin_panel(
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned));
     }
-    Ok(None)
+    Ok(status)
+}
+
+fn remove_unsafe_markdown_links(commands: &mut Vec<egui::OutputCommand>, start: usize) -> bool {
+    let mut index = 0;
+    let mut rejected = false;
+    commands.retain(|command| {
+        let generated = index >= start;
+        index += 1;
+        if generated && let egui::OutputCommand::OpenUrl(link) = command {
+            let safe = url::Url::parse(&link.url).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.host_str().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            });
+            if !safe {
+                rejected = true;
+                return false;
+            }
+        }
+        true
+    });
+    rejected
+}
+
+fn draw_markdown(ui: &mut egui::Ui, text: &str) -> bool {
+    let start = ui.ctx().output(|output| output.commands.len());
+    ui.scope(|ui| {
+        ui.style_mut().url_in_tooltip = true;
+        let mut cache = egui_commonmark::CommonMarkCache::default();
+        egui_commonmark::CommonMarkViewer::new()
+            .explicit_image_uri_scheme(true)
+            .show(ui, &mut cache, text);
+    });
+    ui.ctx()
+        .output_mut(|output| remove_unsafe_markdown_links(&mut output.commands, start))
+}
+
+fn load_disabled_plugin_settings(
+    paths: &[std::path::PathBuf],
+    cache: &mut std::collections::HashMap<
+        std::path::PathBuf,
+        Result<crate::plugins::Plugin, String>,
+    >,
+) {
+    for path in paths {
+        cache
+            .entry(path.clone())
+            .or_insert_with(|| crate::plugins::load(path).map_err(|error| format!("{error:#}")));
+    }
 }
 
 pub(super) fn draw_plugin_actions(
@@ -220,25 +277,36 @@ pub(super) fn draw_plugin_surface_panels(
 
 impl App {
     pub(super) fn check_automatic_plugin_updates(&mut self) {
-        let active = self.plugins.loaded.iter().map(|plugin| &plugin.metadata);
+        let active = self.plugins.loaded.iter().filter_map(|plugin| {
+            let folder = plugin.directory.file_name()?.to_str()?;
+            (!self.prefs.pending_plugin_removals.contains_key(folder)).then_some(&plugin.metadata)
+        });
         let disabled = self.plugins.disabled.iter().filter_map(|path| {
             path.file_name()
                 .and_then(|folder| folder.to_str())
+                .filter(|folder| !self.prefs.pending_plugin_removals.contains_key(*folder))
                 .and_then(|folder| self.prefs.plugin_metadata.get(folder))
         });
+        let candidates: Vec<_> = active.chain(disabled).collect();
         let opted_in: std::collections::HashSet<_> = self
             .prefs
             .plugin_auto_check_updates
             .union(&self.prefs.plugin_auto_install_updates)
             .cloned()
             .collect();
-        let targets: Vec<_> = automatic_update_targets(&opted_in, active.chain(disabled))
-            .into_iter()
-            .filter(|metadata| !self.plugin_updates_staged.contains(&metadata.id))
-            .collect();
+        let targets: Vec<_> =
+            automatic_update_targets(&opted_in, candidates, self.prefs.plugin_auto_update_all)
+                .into_iter()
+                .filter(|metadata| {
+                    !self.plugin_updates_staged.contains(&metadata.id)
+                        && !self.plugin_update_pending.contains(&metadata.id)
+                        && !self.plugin_update_installing.contains(&metadata.id)
+                })
+                .collect();
         if targets.is_empty() {
             return;
         }
+
         let ids: Vec<_> = targets.iter().map(|metadata| metadata.id.clone()).collect();
         let context = self.ctx();
         if self.spawn_worker(false, move |sender| {
@@ -263,6 +331,50 @@ impl App {
             }
         }) {
             self.plugin_update_pending.extend(ids);
+        }
+    }
+
+    fn check_all_plugin_updates(&mut self, candidates: Vec<crate::plugins::Metadata>) {
+        let mut seen = std::collections::HashSet::new();
+        let targets: Vec<_> = candidates
+            .into_iter()
+            .filter(|metadata| {
+                !metadata.repository.is_empty()
+                    && seen.insert(metadata.id.clone())
+                    && !self.plugin_update_pending.contains(&metadata.id)
+                    && !self.plugin_update_installing.contains(&metadata.id)
+                    && !self.plugin_updates_staged.contains(&metadata.id)
+            })
+            .collect();
+        if targets.is_empty() {
+            self.status = self.t("No plugin updates can be checked right now.");
+            return;
+        }
+        let ids: Vec<_> = targets.iter().map(|metadata| metadata.id.clone()).collect();
+        let context = self.ctx();
+        if self.worker(move |sender| {
+            for metadata in targets {
+                let result = crate::github::latest_release(
+                    &metadata.repository,
+                    Some(&metadata.version),
+                    true,
+                )
+                .map_err(|error| format!("{error:#}"));
+                if sender
+                    .send(super::UiEvent::PluginUpdateCheck {
+                        id: metadata.id,
+                        automatic: false,
+                        result,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                context.request_repaint();
+            }
+        }) {
+            self.plugin_update_pending.extend(ids);
+            self.status = self.t("Checking for plugin updates…");
         }
     }
 
@@ -317,6 +429,11 @@ impl App {
             );
             return;
         };
+        if self.prefs.pending_plugin_removals.contains_key(&folder) {
+            self.plugin_update_errors
+                .insert(id.to_owned(), "Plugin removal is pending.".into());
+            return;
+        }
         let id = id.to_owned();
         let worker_id = id.clone();
         if self.worker(move |sender| {
@@ -479,178 +596,322 @@ impl App {
         }
     }
 
+    pub(super) fn schedule_plugin_removal(
+        &mut self,
+        folder: &str,
+        metadata: Option<&crate::plugins::Metadata>,
+    ) {
+        let result = (|| -> Result<String> {
+            crate::plugin_updates::folder_name(folder)?;
+            if let Some(metadata) = metadata {
+                anyhow::ensure!(
+                    !self.plugin_updates_staged.contains(&metadata.id)
+                        && !self.plugin_update_installing.contains(&metadata.id),
+                    "Discard the staged plugin update before removing this plugin"
+                );
+            }
+            let directory = crate::plugins::plugins_dir()?;
+            anyhow::ensure!(
+                crate::plugin_updates::regular_metadata(&directory)?.is_dir(),
+                "Plugins folder is unavailable"
+            );
+            let plugin = directory.join(folder);
+            anyhow::ensure!(
+                crate::plugin_updates::regular_metadata(&plugin)?.is_dir(),
+                "Plugin folder is unavailable"
+            );
+            crate::plugin_updates::digest_file(&plugin.join("plugin.dll"))
+        })();
+        let digest = match result {
+            Ok(digest) => digest,
+            Err(error) => {
+                self.status = format!("Could not schedule plugin removal: {error:#}");
+                return;
+            }
+        };
+        let previous = self.prefs.clone();
+        self.prefs
+            .pending_plugin_removals
+            .insert(folder.to_owned(), digest);
+        if let Some(metadata) = metadata {
+            self.prefs
+                .plugin_metadata
+                .insert(folder.to_owned(), metadata.clone());
+        }
+        match self.prefs.save() {
+            Ok(()) => self.status = self.t("Plugin will be removed after restarting the launcher."),
+            Err(error) => {
+                self.prefs = previous;
+                self.status = format!("Could not save plugin removal: {error:#}");
+            }
+        }
+    }
+
+    fn cancel_plugin_removal(&mut self, folder: &str) {
+        let previous = self.prefs.pending_plugin_removals.remove(folder);
+        if let Err(error) = self.prefs.save() {
+            if let Some(digest) = previous {
+                self.prefs
+                    .pending_plugin_removals
+                    .insert(folder.to_owned(), digest);
+            }
+            self.status = format!("Could not cancel plugin removal: {error:#}");
+        } else {
+            self.status = self.t("Plugin removal cancelled.");
+        }
+    }
+
     pub(super) fn draw_plugins(&mut self, ui: &mut egui::Ui) {
         ui.heading(self.t("Plugins"));
         ui.label(self.t("Plugins are native code and run with the launcher's permissions."));
         ui.label(self.t("Changes to enabled plugins take effect after restarting the launcher."));
         ui.label(self.t("The FH2Mods plugin catalog is not available yet."));
+        if ui.button(self.t("Open plugins folder")).clicked() {
+            match crate::plugins::plugins_dir()
+                .and_then(|path| open::that(path).context("Could not open plugins folder"))
+            {
+                Ok(()) => {}
+                Err(error) => self.status = format!("{error:#}"),
+            }
+        }
         for error in &self.plugins.errors {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
 
-        let active: Vec<_> = self
+        let mut rows: Vec<_> = self
             .plugins
             .loaded
             .iter()
             .filter_map(|plugin| {
-                plugin
-                    .directory
-                    .file_name()
-                    .map(|name| (name.to_string_lossy().into_owned(), plugin.metadata.clone()))
+                plugin.directory.file_name().map(|name| {
+                    (
+                        name.to_string_lossy().into_owned(),
+                        Some(plugin.metadata.clone()),
+                    )
+                })
             })
             .collect();
-        let disabled: Vec<_> = self
-            .plugins
-            .disabled
+        rows.extend(self.plugins.disabled.iter().filter_map(|path| {
+            let folder = path.file_name()?.to_string_lossy().into_owned();
+            let metadata = self.prefs.plugin_metadata.get(&folder).cloned();
+            Some((folder, metadata))
+        }));
+        let candidates: Vec<_> = rows
             .iter()
-            .filter_map(|path| {
-                path.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
+            .filter(|(folder, _)| !self.prefs.pending_plugin_removals.contains_key(folder))
+            .filter_map(|(_, metadata)| metadata.clone())
             .collect();
+
+        ui.group(|ui| {
+            ui.set_min_width(ui.available_width());
+            ui.strong(self.t("Automatically update plugins"));
+            ui.label(self.t("Updates are downloaded automatically and installed after restart. Individual plugin settings still apply."));
+            let previous = self.prefs.plugin_auto_update_all;
+            let label = self.t("Automatically update plugins");
+            if ui.checkbox(&mut self.prefs.plugin_auto_update_all, label).changed() {
+                if let Err(error) = self.prefs.save() {
+                    self.prefs.plugin_auto_update_all = previous;
+                    self.status = format!("Could not save plugin settings: {error:#}");
+                } else if self.prefs.plugin_auto_update_all {
+                    self.check_automatic_plugin_updates();
+                }
+            }
+        });
+        ui.group(|ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    ui.strong(self.t("Plugin list"));
+                    ui.label(self.t("The FH2Mods plugin catalog is not available yet."));
+                });
+                if ui.button(self.t("Check all updates")).clicked() {
+                    self.check_all_plugin_updates(candidates);
+                }
+            });
+        });
+        ui.add_space(8.0);
+        ui.strong(format!("{} ({})", self.t("Plugins"), rows.len()));
+        let search_hint = self.t("Search plugins");
+        let default_label = self.t("Default");
+        let name_label = self.t("By name");
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.plugin_query).hint_text(search_hint));
+            ui.selectable_value(&mut self.plugin_sort_by_name, false, default_label);
+            ui.selectable_value(&mut self.plugin_sort_by_name, true, name_label);
+        });
+        let query = self.plugin_query.trim().to_lowercase();
+        rows.retain(|(folder, metadata)| {
+            let text = metadata.as_ref().map_or_else(
+                || folder.to_lowercase(),
+                |item| format!("{} {} {}", item.name, item.author, item.description).to_lowercase(),
+            );
+            text.contains(&query)
+        });
+        if self.plugin_sort_by_name {
+            rows.sort_by_cached_key(|(folder, metadata)| {
+                metadata
+                    .as_ref()
+                    .map_or(folder.as_str(), |item| item.name.as_str())
+                    .to_lowercase()
+            });
+        }
         egui::ScrollArea::vertical()
             .id_salt("plugins-list")
             .show(ui, |ui| {
-                for (folder, metadata) in active {
+                for (folder, metadata) in rows {
                     let enabled = !self.prefs.disabled_plugins.contains(&folder);
+                    let pending = self.prefs.pending_plugin_removals.contains_key(&folder);
                     ui.group(|ui| {
-                        ui.heading(&metadata.name);
-                        ui.label(format!("{} · {}", metadata.author, metadata.version));
-                        ui.label(&metadata.description);
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .button(self.t(if enabled { "Disable" } else { "Enable" }))
-                                .clicked()
-                            {
-                                self.set_plugin_enabled(&folder, !enabled, Some(&metadata));
-                            }
-                            if ui.button(self.t("Settings")).clicked() {
-                                self.selected_plugin_settings = Some(metadata.id.clone());
-                                self.settings_topic = 2;
-                                self.tab = Tab::Settings;
-                            }
-                            if ui
-                                .add_enabled(
-                                    !metadata.repository.is_empty()
-                                        && !self.plugin_update_pending.contains(&metadata.id)
-                                        && !self.plugin_update_installing.contains(&metadata.id)
-                                        && !self.plugin_updates_staged.contains(&metadata.id),
-                                    egui::Button::new(self.t("Check updates")),
+                        ui.set_min_width(ui.available_width());
+                        let state =
+                            egui::collapsing_header::CollapsingState::load_with_default_open(
+                                ui.ctx(),
+                                ui.make_persistent_id(("plugin-card", &folder)),
+                                false,
+                            );
+                        let mut name_clicked = false;
+                        let mut header = state.show_header(ui, |ui| {
+                            let width = (ui.available_width() - 230.0).max(120.0);
+                            name_clicked = ui
+                                .allocate_ui_with_layout(
+                                    egui::vec2(width, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.strong(
+                                            metadata
+                                                .as_ref()
+                                                .map_or(folder.as_str(), |item| &item.name),
+                                        );
+                                        if let Some(metadata) = metadata.as_ref() {
+                                            ui.label(format!(
+                                                "{} · v{}",
+                                                metadata.author, metadata.version
+                                            ));
+                                            ui.label(&metadata.description);
+                                        }
+                                    },
                                 )
-                                .clicked()
-                            {
-                                self.check_plugin_update(&metadata);
-                            }
-                            if let Some(update) = self.plugin_updates.get(&metadata.id).cloned() {
-                                let version = update.version.clone();
-                                if ui
-                                    .add_enabled(
-                                        !self.plugin_update_installing.contains(&metadata.id)
-                                            && !self.plugin_updates_staged.contains(&metadata.id),
-                                        egui::Button::new(format!(
-                                            "{}: {version}",
-                                            self.t("Update")
-                                        )),
-                                    )
-                                    .clicked()
-                                {
-                                    self.stage_plugin_update(&metadata.id, update);
-                                }
-                                if ui
-                                    .button(format!("{}: {version}", self.t("Open release")))
-                                    .clicked()
-                                {
-                                    self.update_app_link(&format!(
-                                        "https://github.com/{}/releases/latest",
-                                        metadata.repository
-                                    ));
-                                }
-                            }
-                            if !metadata.repository.is_empty()
-                                && ui.button(self.t("Report a bug")).clicked()
-                            {
-                                self.update_app_link(&format!(
-                                    "https://github.com/{}/issues/new?labels=bug",
-                                    metadata.repository
-                                ));
-                            }
-                        });
-                        self.draw_plugin_update_options(ui, &metadata);
-                    });
-                }
-                for folder in disabled {
-                    let metadata = self.prefs.plugin_metadata.get(&folder).cloned();
-                    let enabled = !self.prefs.disabled_plugins.contains(&folder);
-                    ui.group(|ui| {
-                        ui.heading(metadata.as_ref().map_or(folder.as_str(), |item| &item.name));
-                        if let Some(ref metadata) = metadata {
-                            ui.label(format!("{} · {}", metadata.author, metadata.version));
-                            ui.label(&metadata.description);
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .button(self.t(if enabled { "Disable" } else { "Enable" }))
-                                .clicked()
-                            {
-                                self.set_plugin_enabled(&folder, !enabled, metadata.as_ref());
-                            }
-                            if let Some(metadata) = metadata.as_ref() {
-                                if ui
-                                    .add_enabled(
-                                        !metadata.repository.is_empty()
-                                            && !self.plugin_update_pending.contains(&metadata.id)
-                                            && !self
-                                                .plugin_update_installing
-                                                .contains(&metadata.id)
-                                            && !self.plugin_updates_staged.contains(&metadata.id),
-                                        egui::Button::new(self.t("Check updates")),
-                                    )
-                                    .clicked()
-                                {
-                                    self.check_plugin_update(metadata);
-                                }
-                                if !metadata.repository.is_empty()
-                                    && ui.button(self.t("Report a bug")).clicked()
-                                {
-                                    self.update_app_link(&format!(
-                                        "https://github.com/{}/issues/new?labels=bug",
-                                        metadata.repository
-                                    ));
-                                }
-                                if let Some(update) = self.plugin_updates.get(&metadata.id).cloned()
-                                {
-                                    let version = update.version.clone();
-                                    if ui
-                                        .add_enabled(
-                                            !self.plugin_update_installing.contains(&metadata.id)
-                                                && !self
-                                                    .plugin_updates_staged
-                                                    .contains(&metadata.id),
-                                            egui::Button::new(format!(
-                                                "{}: {version}",
-                                                self.t("Update")
-                                            )),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.stage_plugin_update(&metadata.id, update);
+                                .response
+                                .interact(egui::Sense::click())
+                                .clicked();
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if pending {
+                                        if ui.button(self.t("Cancel removal")).clicked() {
+                                            self.cancel_plugin_removal(&folder);
+                                        }
+                                    } else {
+                                        if ui
+                                            .button(self.t(if enabled {
+                                                "Disable"
+                                            } else {
+                                                "Enable"
+                                            }))
+                                            .clicked()
+                                        {
+                                            self.set_plugin_enabled(
+                                                &folder,
+                                                !enabled,
+                                                metadata.as_ref(),
+                                            );
+                                        }
+                                        if ui.button(self.t("Settings")).clicked() {
+                                            self.selected_plugin_settings =
+                                                metadata.as_ref().map(|item| item.id.clone());
+                                            self.settings_topic = 2;
+                                            self.tab = Tab::Settings;
+                                        }
                                     }
-                                    if ui
-                                        .button(format!("{}: {version}", self.t("Open release")))
-                                        .clicked()
-                                    {
-                                        self.update_app_link(&format!(
-                                            "https://github.com/{}/releases/latest",
-                                            metadata.repository
+                                },
+                            );
+                        });
+                        if name_clicked {
+                            header.toggle();
+                        }
+                        header.body_unindented(|ui| {
+                            ui.separator();
+                            if pending {
+                                ui.label(
+                                    self.t("Plugin will be removed after restarting the launcher."),
+                                );
+                                if let Some(metadata) = metadata.as_ref()
+                                    && self.plugin_updates_staged.contains(&metadata.id)
+                                {
+                                    self.draw_plugin_update_options(ui, metadata);
+                                }
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    if let Some(metadata) = metadata.as_ref() {
+                                        if ui
+                                            .add_enabled(
+                                                !metadata.repository.is_empty()
+                                                    && !self
+                                                        .plugin_update_pending
+                                                        .contains(&metadata.id)
+                                                    && !self
+                                                        .plugin_update_installing
+                                                        .contains(&metadata.id)
+                                                    && !self
+                                                        .plugin_updates_staged
+                                                        .contains(&metadata.id),
+                                                egui::Button::new(self.t("Check updates")),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.check_plugin_update(metadata);
+                                        }
+                                        if let Some(update) =
+                                            self.plugin_updates.get(&metadata.id).cloned()
+                                        {
+                                            let version = update.version.clone();
+                                            if ui
+                                                .add_enabled(
+                                                    !self
+                                                        .plugin_update_installing
+                                                        .contains(&metadata.id)
+                                                        && !self
+                                                            .plugin_updates_staged
+                                                            .contains(&metadata.id),
+                                                    egui::Button::new(format!(
+                                                        "{}: {version}",
+                                                        self.t("Update")
+                                                    )),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.stage_plugin_update(&metadata.id, update);
+                                            }
+                                            if ui.button(self.t("Open release")).clicked() {
+                                                self.update_app_link(&format!(
+                                                    "https://github.com/{}/releases/latest",
+                                                    metadata.repository
+                                                ));
+                                            }
+                                        }
+                                        if !metadata.repository.is_empty()
+                                            && ui.button(self.t("Report a bug")).clicked()
+                                        {
+                                            self.update_app_link(&format!(
+                                                "https://github.com/{}/issues/new?labels=bug",
+                                                metadata.repository
+                                            ));
+                                        }
+                                    }
+                                    if ui.button(self.t("Remove")).clicked() {
+                                        self.dialog = Some(super::Dialog::RemovePlugin(
+                                            folder.clone(),
+                                            metadata.clone(),
                                         ));
                                     }
+                                });
+                                if let Some(metadata) = metadata.as_ref() {
+                                    self.draw_plugin_update_options(ui, metadata);
                                 }
                             }
                         });
-                        if let Some(metadata) = metadata.as_ref() {
-                            self.draw_plugin_update_options(ui, metadata);
-                        }
                     });
+                    ui.add_space(4.0);
                 }
             });
     }
@@ -658,7 +919,9 @@ impl App {
     pub(super) fn draw_plugin_settings(&mut self, ui: &mut egui::Ui) {
         ui.heading(self.t("Plugins"));
         ui.label(self.t("Plugin changes take effect after restarting the launcher."));
+        load_disabled_plugin_settings(&self.plugins.disabled, &mut self.disabled_plugin_settings);
         let mut status = None;
+        let mut retry = None;
         egui::ScrollArea::vertical()
             .id_salt("plugin-settings")
             .show(ui, |ui| {
@@ -674,9 +937,27 @@ impl App {
                         Err(error) => status = Some(format!("{error:#}")),
                     }
                 }
-                for plugin in &self.plugins.loaded {
+                for (path, result) in &self.disabled_plugin_settings {
+                    if let Err(error) = result {
+                        ui.colored_label(
+                            ui.visuals().error_fg_color,
+                            format!("{}: {error}", path.display()),
+                        );
+                        if ui.button(self.t("Retry")).clicked() {
+                            retry = Some(path.clone());
+                        }
+                    }
+                }
+                for plugin in self.plugins.loaded.iter().chain(
+                    self.disabled_plugin_settings
+                        .values()
+                        .filter_map(|result| result.as_ref().ok()),
+                ) {
                     ui.separator();
                     let heading = ui.heading(&plugin.metadata.name);
+                    if self.plugins.disabled.contains(&plugin.directory) {
+                        ui.label(self.t("Disabled (settings only)"));
+                    }
                     if self.selected_plugin_settings.as_deref() == Some(&plugin.metadata.id) {
                         heading.scroll_to_me(Some(egui::Align::TOP));
                         self.selected_plugin_settings = None;
@@ -702,6 +983,9 @@ impl App {
                     }
                 }
             });
+        if let Some(path) = retry {
+            self.disabled_plugin_settings.remove(&path);
+        }
         if let Some(message) = status {
             self.status = message;
         }

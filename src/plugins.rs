@@ -216,6 +216,9 @@ pub enum Widget {
     Label {
         text: String,
     },
+    Markdown {
+        text: String,
+    },
     Button {
         id: String,
         label: String,
@@ -284,6 +287,58 @@ pub fn plugins_dir() -> Result<PathBuf> {
         .context("Could not locate the user's application-data folder")?
         .join("AnthemModLoader")
         .join("plugins"))
+}
+
+pub fn apply_pending_removals(
+    directory: &Path,
+    preferences: &mut crate::settings::Preferences,
+    staged: &HashSet<String>,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (folder, expected) in preferences.pending_plugin_removals.clone() {
+        let result = (|| -> Result<()> {
+            crate::plugin_updates::folder_name(&folder)?;
+            if let Some(metadata) = preferences.plugin_metadata.get(&folder) {
+                ensure!(
+                    !staged.contains(&metadata.id),
+                    "Discard the staged plugin update before removing this plugin"
+                );
+            }
+            match fs::symlink_metadata(directory.join(&folder)) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error.into()),
+                Ok(_) => {}
+            }
+            ensure!(
+                crate::plugin_updates::regular_metadata(directory)?.is_dir(),
+                "Plugins folder is unavailable"
+            );
+            let path = directory.join(&folder);
+            ensure!(
+                crate::plugin_updates::regular_metadata(&path)?.is_dir(),
+                "Plugin folder is unavailable"
+            );
+            ensure!(
+                crate::plugin_updates::digest_file(&path.join("plugin.dll"))? == expected,
+                "Plugin changed after removal was requested"
+            );
+            fs::remove_dir_all(&path)
+                .with_context(|| format!("Could not remove plugin folder {}", path.display()))?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                preferences.pending_plugin_removals.remove(&folder);
+                preferences.disabled_plugins.remove(&folder);
+                if let Some(metadata) = preferences.plugin_metadata.remove(&folder) {
+                    preferences.plugin_auto_check_updates.remove(&metadata.id);
+                    preferences.plugin_auto_install_updates.remove(&metadata.id);
+                }
+            }
+            Err(error) => errors.push(format!("Could not remove {folder}: {error:#}")),
+        }
+    }
+    errors
 }
 
 pub struct Discovery {
@@ -683,6 +738,52 @@ mod tests {
         assert_eq!(result.errors.len(), 1);
         assert!(result.errors[0].contains("plugin.dll was not found"));
         assert!(result.loaded.is_empty());
+    }
+
+    #[test]
+    fn pending_removal_is_confined_and_rejects_replaced_or_staged_plugins() {
+        let root = tempfile::tempdir().unwrap();
+        let plugins = root.path().join("plugins");
+        let folder = plugins.join("Example");
+        let other = plugins.join("Other");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(folder.join("plugin.dll"), b"original").unwrap();
+        fs::write(folder.join("resource.txt"), b"resource").unwrap();
+        fs::write(other.join("plugin.dll"), b"other").unwrap();
+        let digest = crate::plugin_updates::digest_file(&folder.join("plugin.dll")).unwrap();
+        let mut prefs = crate::settings::Preferences::default();
+        prefs
+            .pending_plugin_removals
+            .insert("Example".into(), digest);
+        prefs.plugin_metadata.insert("Example".into(), metadata());
+        assert_eq!(
+            apply_pending_removals(
+                &plugins,
+                &mut prefs,
+                &HashSet::from(["hello-plugin".into()])
+            )
+            .len(),
+            1
+        );
+        fs::write(folder.join("plugin.dll"), b"changed").unwrap();
+        assert_eq!(
+            apply_pending_removals(&plugins, &mut prefs, &HashSet::new()).len(),
+            1
+        );
+        assert!(folder.exists());
+        fs::write(folder.join("plugin.dll"), b"original").unwrap();
+        prefs
+            .pending_plugin_removals
+            .insert("../Other".into(), "invalid".into());
+        assert_eq!(
+            apply_pending_removals(&plugins, &mut prefs, &HashSet::new()).len(),
+            1
+        );
+        assert!(!folder.exists());
+        assert!(other.join("plugin.dll").exists());
+        assert!(prefs.pending_plugin_removals.contains_key("../Other"));
+        assert!(!prefs.pending_plugin_removals.contains_key("Example"));
     }
 
     #[test]
