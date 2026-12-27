@@ -670,9 +670,13 @@ impl App {
         match result {
             Ok(()) => {
                 self.refresh_mods();
-                self.status = "Mod state saved; it takes effect on the next game start.".into();
+                self.status = self.t("Mod state saved; it takes effect on the next game start.");
             }
-            Err(error) => self.status = format!("Could not change mod state: {error:#}"),
+            Err(error) => {
+                self.status = self
+                    .translator
+                    .format("Could not change mod state: {p0}", &[&format!("{error:#}")]);
+            }
         }
     }
 
@@ -696,7 +700,9 @@ impl App {
             Ok(())
         })();
         if let Err(error) = result {
-            self.status = format!("Could not open mod folder: {error:#}");
+            self.status = self
+                .translator
+                .format("Could not open mod folder: {p0}", &[&format!("{error:#}")]);
         }
     }
 
@@ -1064,6 +1070,7 @@ impl App {
             if item.supports_game(self.game) {
                 self.tab = super::Tab::Shop;
                 self.selected_catalog = Some(item.slug.clone());
+                self.shop_tile_details = true;
                 return;
             }
         }

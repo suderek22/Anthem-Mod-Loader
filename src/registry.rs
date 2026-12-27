@@ -725,11 +725,13 @@ mod tests {
             "sourceUrl": "https://github.com/owner/project",
             "owner": {"name": "Display Author"},
             "slug": "example-mod",
+            "category": "Cars",
             "requirements": [{"id": "azimuth", "name": "Azimuth", "minimumVersion": "1.2.0"}]
         });
         let catalog = map_mod(&item).unwrap();
         assert_eq!(catalog.author, "Display Author");
         assert_eq!(catalog.repository, "owner/project");
+        assert_eq!(catalog.category, "Cars");
         assert_eq!(catalog.requirements[0].version, "1.2.0");
     }
 
