@@ -440,6 +440,25 @@ fn copy_package(
     Ok(())
 }
 
+pub fn validate_release_repository(asset_url: &str, repository: &str) -> Result<()> {
+    validate_repository(repository)?;
+    let url = Url::parse(asset_url).context("Invalid GitHub release URL")?;
+    let path = percent_decode_str(url.path()).decode_utf8()?;
+    let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
+    ensure!(
+        url.scheme() == "https"
+            && url.host_str() == Some("github.com")
+            && parts.len() == 6
+            && format!("{}/{}", parts[0], parts[1]).eq_ignore_ascii_case(repository)
+            && parts[2] == "releases"
+            && parts[3] == "download"
+            && !parts[4].is_empty()
+            && !parts[5].is_empty(),
+        "The loader package is not a release asset from its official repository."
+    );
+    Ok(())
+}
+
 pub fn download_release(update: &ReleaseUpdate, output: &mut File) -> Result<()> {
     let url = Url::parse(&update.download_url).context("Invalid GitHub release URL")?;
     ensure!(
@@ -677,6 +696,28 @@ pub fn download_catalog_asset(url: &str, output: &mut File) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loader_release_asset_must_belong_to_official_repository() {
+        let repository = "Trinculo54/fh2-mod-platform";
+        assert!(
+            validate_release_repository(
+                "https://github.com/Trinculo54/fh2-mod-platform/releases/download/v1/loader.zip",
+                repository
+            )
+            .is_ok()
+        );
+        for url in [
+            "https://github.com/attacker/package/releases/download/v1/loader.zip",
+            "https://drive.google.com/loader.zip",
+            "https://github.com/Trinculo54/fh2-mod-platform/releases/download/v1/../../attacker.zip",
+        ] {
+            assert!(
+                validate_release_repository(url, repository).is_err(),
+                "{url}"
+            );
+        }
+    }
 
     #[test]
     fn drive_links_only_resolve_supported_public_files() {
