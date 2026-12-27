@@ -2977,7 +2977,8 @@ impl eframe::App for App {
         self.draw_ini_editor(context);
         if let Some(report) = &mut self.bug_report {
             let mut open = true;
-            let mut open_issue = false;
+            let mut open_fh2mods_issue = false;
+            let mut open_github_issue = false;
             egui::Window::new("Review bug report")
                 .open(&mut open)
                 .default_size([760.0, 560.0])
@@ -2987,12 +2988,47 @@ impl eframe::App for App {
                     egui::ScrollArea::vertical().max_height(430.0).show(ui, |ui| {
                         ui.add(egui::TextEdit::multiline(&mut report.body).desired_width(f32::INFINITY).desired_rows(22));
                     });
-                    if ui.button("Copy report and open GitHub issue").clicked() {
-                        context.copy_text(report.body.clone());
-                        open_issue = true;
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let fh2mods_label = if report.fh2mods_issue_url.is_some() {
+                            "Copy report and open FH2Mods issue"
+                        } else {
+                            "Copy report and open GitHub issue (FH2Mods unavailable)"
+                        };
+                        if ui
+                            .add(egui::Button::new(fh2mods_label).fill(palette.accent))
+                            .clicked()
+                        {
+                            context.copy_text(report.body.clone());
+                            open_fh2mods_issue = true;
+                        }
+                        if ui.button("Copy report and open GitHub issue").clicked() {
+                            context.copy_text(report.body.clone());
+                            open_github_issue = true;
+                        }
+                    });
                 });
-            if open_issue {
+            if open_fh2mods_issue {
+                let (url, destination) = if let Some(url) = &report.fh2mods_issue_url {
+                    (url.clone(), "FH2Mods")
+                } else {
+                    (
+                        format!(
+                            "https://github.com/{}/issues/new?labels=bug",
+                            report.repository
+                        ),
+                        "GitHub fallback",
+                    )
+                };
+                if let Err(error) = open::that(url) {
+                    self.status =
+                        format!("Report copied, but could not open {destination}: {error}");
+                } else {
+                    self.status = format!(
+                        "Report copied. Paste and review it in the {destination} issue form."
+                    );
+                }
+            }
+            if open_github_issue {
                 let url = format!(
                     "https://github.com/{}/issues/new?labels=bug",
                     report.repository

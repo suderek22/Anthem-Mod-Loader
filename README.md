@@ -68,7 +68,7 @@ Root loaders cannot be disabled through the platform's per-mod switch list. Game
 
 Select a mod on **Installed Mods** to enable/disable it, edit its INI, check for updates, or uninstall it. Enable/disable changes apply on the next game launch. INI edits save directly to the existing file.
 
-When enough space is available, the game tile switches to its 16:9 splash artwork if present. **Report a bug** requires a platform log and a GitHub repository. It prepares an editable local draft with hardware details and log excerpts, including the latest crash text if present (which may be unrelated). Each log is limited to its final 12 KiB, and WMI may underreport GPU memory. Review and remove sensitive information before copying the draft; paste it into the GitHub issue form yourself. GitHub may not apply the requested bug label for users without repository permissions.
+When enough space is available, the game tile switches to its 16:9 splash artwork if present. **Report a bug** requires a platform log and a GitHub repository. It prepares an editable local draft with hardware details and log excerpts, including the latest crash text if present (which may be unrelated). Memory is shown in MB, each log is limited to its final 12 KiB, and WMI may underreport GPU memory. Review and remove sensitive information before copying the draft. The FH2Mods author issue form is opened when the mod is listed in the catalog; otherwise, use the GitHub issue form. Reports are copied for review and are never submitted automatically.
 
 Drag a local `.dll` or `.zip` onto the Installed Mods list to install it into the selected game's mod folder. Drop one file at a time. ZIPs must contain one installable mod DLL; bundled matching INIs and resources are handled like shop packages. Existing files are listed before replacement, and existing INIs are preserved. The original dropped file is never moved or deleted.
 
@@ -135,7 +135,7 @@ cargo test --target x86_64-pc-windows-msvc
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.6.0` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
+`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.6.1` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
 
 ## Contributing
 

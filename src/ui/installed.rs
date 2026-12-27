@@ -577,9 +577,19 @@ impl App {
                 if let Some(root) = self.root.clone() {
                     let game = self.game;
                     let report_item = item.clone();
+                    let fh2mods_slug = (game == Game::Fh2)
+                        .then(|| match_catalog(&self.catalog, &item))
+                        .flatten()
+                        .filter(|candidate| candidate.kind == "mod" && !candidate.slug.is_empty())
+                        .map(|candidate| candidate.slug.clone());
                     self.bug_report_pending = self.worker(move |sender| {
-                        let result = super::bug_report::prepare(&root, game, &report_item)
-                            .map_err(|error| format!("{error:#}"));
+                        let result = super::bug_report::prepare(
+                            &root,
+                            game,
+                            &report_item,
+                            fh2mods_slug.as_deref(),
+                        )
+                        .map_err(|error| format!("{error:#}"));
                         let _ = sender.send(super::UiEvent::BugReport(result));
                     });
                 }
