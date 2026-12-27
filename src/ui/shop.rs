@@ -145,7 +145,7 @@ impl App {
             .iter()
             .map(|(text, color)| (text.as_str(), *color))
             .collect();
-        let response = table_row(ui, &widths, &header_cells, false, true, palette);
+        let response = table_row(ui, &widths, &header_cells, false, true, false, palette);
         if response.clicked()
             && let Some(pos) = response.interact_pointer_pos()
         {
@@ -197,7 +197,15 @@ impl App {
                         (nonempty(&item.author, "—"), palette.fg),
                         (item.published_at.get(..10).unwrap_or("Unknown"), palette.fg),
                     ];
-                    let response = table_row(ui, &widths, &cells, selected, false, palette);
+                    let response = table_row(
+                        ui,
+                        &widths,
+                        &cells,
+                        selected,
+                        false,
+                        self.zebra_tables_choice && index % 2 == 1,
+                        palette,
+                    );
                     if let Some(slug) = table_selection(
                         ui,
                         &response,

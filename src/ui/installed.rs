@@ -6,6 +6,64 @@ use eframe::egui;
 use egui::{Color32, RichText};
 use std::fs;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModAction {
+    Toggle,
+    CheckUpdates,
+    Uninstall,
+    Reveal,
+}
+
+fn mod_context_menu(
+    ui: &mut egui::Ui,
+    item: &core::InstalledMod,
+    installing: bool,
+    translator: &crate::settings::Translator,
+) -> Option<ModAction> {
+    let actions = [
+        (
+            if item.enabled { "Disable" } else { "Enable" },
+            !item.root_loader && !installing,
+            ModAction::Toggle,
+        ),
+        (
+            "Check updates",
+            !item.repository.is_empty() && !installing,
+            ModAction::CheckUpdates,
+        ),
+        ("Uninstall", !installing, ModAction::Uninstall),
+        ("Reveal in File Explorer", true, ModAction::Reveal),
+    ];
+    for (label, enabled, action) in actions {
+        if ui
+            .add_enabled(enabled, egui::Button::new(translator.translate(label)))
+            .clicked()
+        {
+            ui.close_menu();
+            return Some(action);
+        }
+    }
+    None
+}
+
+fn mod_row_context_menu(
+    response: &egui::Response,
+    item: &core::InstalledMod,
+    installing: bool,
+    translator: &crate::settings::Translator,
+    selected_dll: &mut Option<String>,
+) -> Option<ModAction> {
+    if response.secondary_clicked() {
+        *selected_dll = Some(item.dll_name.clone());
+        response.request_focus();
+    }
+    let mut action = None;
+    response.context_menu(|ui| {
+        action = mod_context_menu(ui, item, installing, translator);
+    });
+    action
+}
+
 fn installed_action_buttons(
     ui: &mut egui::Ui,
     loader_label: &str,
@@ -20,6 +78,181 @@ fn installed_action_buttons(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn click_menu_item(
+        item: &core::InstalledMod,
+        installing: bool,
+        label: &str,
+    ) -> Option<ModAction> {
+        let context = egui::Context::default();
+        let translator = crate::settings::Translator::new("en").unwrap();
+        let mut chosen = None;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0));
+        let mut draw = |ctx: &egui::Context| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if let Some(action) = mod_context_menu(ui, item, installing, &translator) {
+                    chosen = Some(action);
+                }
+            });
+        };
+        let input = |events| egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let output = context.run(input(vec![]), &mut draw);
+        let position = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .expect("menu label should be rendered");
+        for pressed in [true, false] {
+            let _ = context.run(
+                input(vec![
+                    egui::Event::PointerMoved(position),
+                    egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]),
+                &mut draw,
+            );
+        }
+        chosen
+    }
+
+    #[test]
+    fn context_menu_actions_respect_mod_state_and_installation() {
+        let mut item = core::InstalledMod {
+            enabled: true,
+            repository: "owner/repo".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            click_menu_item(&item, false, "Disable"),
+            Some(ModAction::Toggle)
+        );
+        assert_eq!(
+            click_menu_item(&item, false, "Check updates"),
+            Some(ModAction::CheckUpdates)
+        );
+        assert_eq!(
+            click_menu_item(&item, false, "Uninstall"),
+            Some(ModAction::Uninstall)
+        );
+        assert_eq!(
+            click_menu_item(&item, false, "Reveal in File Explorer"),
+            Some(ModAction::Reveal)
+        );
+        item.enabled = false;
+        assert_eq!(
+            click_menu_item(&item, false, "Enable"),
+            Some(ModAction::Toggle)
+        );
+        item.root_loader = true;
+        item.repository.clear();
+        assert_eq!(click_menu_item(&item, false, "Enable"), None);
+        assert_eq!(click_menu_item(&item, false, "Check updates"), None);
+        assert_eq!(click_menu_item(&item, true, "Uninstall"), None);
+        assert_eq!(
+            click_menu_item(&item, true, "Reveal in File Explorer"),
+            Some(ModAction::Reveal)
+        );
+    }
+
+    #[test]
+    fn right_click_selects_and_opens_menu_for_that_row() {
+        let context = egui::Context::default();
+        let translator = crate::settings::Translator::new("en").unwrap();
+        let items = ["first.dll", "second.dll"].map(|dll| core::InstalledMod {
+            dll_name: dll.into(),
+            enabled: true,
+            ..Default::default()
+        });
+        let mut selected = Some(items[0].dll_name.clone());
+        let second_row = std::cell::Cell::new(egui::Rect::NOTHING);
+        let mut chosen = None;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0));
+        let mut draw = |ctx: &egui::Context| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for item in &items {
+                    let response = table_row(
+                        ui,
+                        &[200.0],
+                        &[(&item.dll_name, Color32::WHITE)],
+                        selected.as_deref() == Some(&item.dll_name),
+                        false,
+                        false,
+                        super::super::colors::Palette::for_theme("fh2mods"),
+                    );
+                    if item.dll_name == "second.dll" {
+                        second_row.set(response.rect);
+                    }
+                    if let Some(action) =
+                        mod_row_context_menu(&response, item, false, &translator, &mut selected)
+                    {
+                        chosen = Some((item.dll_name.clone(), action));
+                    }
+                }
+            });
+        };
+        let input = |events| egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let _ = context.run(input(vec![]), &mut draw);
+        let position = second_row.get().center();
+        for pressed in [true, false] {
+            let _ = context.run(
+                input(vec![
+                    egui::Event::PointerMoved(position),
+                    egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]),
+                &mut draw,
+            );
+        }
+        let output = context.run(input(vec![]), &mut draw);
+        let uninstall = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "Uninstall" => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .expect("right click should open the menu");
+        for pressed in [true, false] {
+            let _ = context.run(
+                input(vec![
+                    egui::Event::PointerMoved(uninstall),
+                    egui::Event::PointerButton {
+                        pos: uninstall,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]),
+                &mut draw,
+            );
+        }
+        drop(draw);
+        assert_eq!(selected.as_deref(), Some("second.dll"));
+        assert_eq!(chosen, Some(("second.dll".into(), ModAction::Uninstall)));
+    }
 
     #[test]
     fn profiles_button_is_visible_and_clickable_without_install_loader() {
@@ -340,8 +573,9 @@ impl App {
             .iter()
             .map(|(text, color)| (text.as_str(), *color))
             .collect();
-        table_row(ui, &widths, &header_cells, false, true, palette);
+        table_row(ui, &widths, &header_cells, false, true, false, palette);
         let focus_id = ui.make_persistent_id("installed-table-keyboard-focus");
+        let mut action = None;
         egui::ScrollArea::vertical()
             .id_salt("installed-mods")
             .auto_shrink([false, false])
@@ -380,7 +614,24 @@ impl App {
                         (health.as_str(), health_color),
                         (update.as_str(), update_color),
                     ];
-                    let response = table_row(ui, &widths, &cells, selected, false, palette);
+                    let response = table_row(
+                        ui,
+                        &widths,
+                        &cells,
+                        selected,
+                        false,
+                        self.zebra_tables_choice && index % 2 == 1,
+                        palette,
+                    );
+                    if let Some(chosen) = mod_row_context_menu(
+                        &response,
+                        item,
+                        self.installing,
+                        &self.translator,
+                        &mut self.selected_dll,
+                    ) {
+                        action = Some((item.clone(), chosen));
+                    }
                     if let Some(dll) = table_selection(
                         ui,
                         &response,
@@ -393,6 +644,60 @@ impl App {
                     }
                 }
             });
+        if let Some((item, action)) = action {
+            match action {
+                ModAction::Toggle => self.toggle_mod(&item),
+                ModAction::CheckUpdates => self.check_mod_update(item, true),
+                ModAction::Uninstall => self.dialog = Some(Dialog::Uninstall(item)),
+                ModAction::Reveal => self.reveal_mod(&item),
+            }
+        }
+    }
+
+    fn toggle_mod(&mut self, item: &core::InstalledMod) {
+        let result = self
+            .root
+            .as_ref()
+            .map(|root| {
+                core::set_mod_enabled(
+                    root,
+                    &root.join(self.game.mods_folder()),
+                    &item.dll_name,
+                    !item.enabled,
+                )
+            })
+            .unwrap_or_else(|| anyhow::bail!("Connect an Azimuth installation first."));
+        match result {
+            Ok(()) => {
+                self.refresh_mods();
+                self.status = "Mod state saved; it takes effect on the next game start.".into();
+            }
+            Err(error) => self.status = format!("Could not change mod state: {error:#}"),
+        }
+    }
+
+    fn reveal_mod(&mut self, item: &core::InstalledMod) {
+        let result = (|| -> anyhow::Result<()> {
+            let root = self
+                .root
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Connect an Azimuth installation first."))?;
+            let folder = if item.root_loader {
+                root.to_path_buf()
+            } else {
+                root.join(self.game.mods_folder())
+            };
+            anyhow::ensure!(
+                folder.is_dir(),
+                "Mod folder does not exist: {}",
+                folder.display()
+            );
+            open::that(&folder)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.status = format!("Could not open mod folder: {error:#}");
+        }
     }
 
     fn draw_mod_detail(&mut self, ui: &mut egui::Ui, viewport_height: f32) {
@@ -476,26 +781,7 @@ impl App {
                 .inner
                 .clicked()
             {
-                let result = self
-                    .root
-                    .as_ref()
-                    .map(|root| {
-                        core::set_mod_enabled(
-                            root,
-                            &root.join(self.game.mods_folder()),
-                            &item.dll_name,
-                            !item.enabled,
-                        )
-                    })
-                    .unwrap_or_else(|| anyhow::bail!("Connect an Azimuth installation first."));
-                match result {
-                    Ok(()) => {
-                        self.refresh_mods();
-                        self.status =
-                            "Mod state saved; it takes effect on the next game start.".into();
-                    }
-                    Err(error) => self.status = format!("Could not change mod state: {error:#}"),
-                }
+                self.toggle_mod(&item);
             }
             if ui
                 .add_enabled_ui(item.ini_path.is_some() && !self.installing, |ui| {

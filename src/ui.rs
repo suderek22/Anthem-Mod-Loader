@@ -530,6 +530,7 @@ pub struct App {
     settings_topic: usize,
     language_choice: String,
     theme_choice: String,
+    zebra_tables_choice: bool,
     active_theme: String,
     window_effect: Option<window_effect::Effect>,
     about_update_status: String,
@@ -644,6 +645,7 @@ impl App {
         };
         let (tx, rx) = mpsc::channel();
         let language_choice = prefs.preferred_language();
+        let zebra_tables_choice = prefs.zebra_tables;
         let initial_status = match font_error {
             Some(error) => format!("Could not load system language fonts: {error:#}"),
             None => translator.translate("Choose your Azimuth installation to get started."),
@@ -687,6 +689,7 @@ impl App {
             mod_health: HashMap::new(),
             settings_topic: 0,
             language_choice,
+            zebra_tables_choice,
             active_theme: theme_choice.clone(),
             window_effect: None,
             about_update_status: String::new(),
@@ -3459,6 +3462,7 @@ fn table_row(
     cells: &[(&str, Color32)],
     selected: bool,
     header: bool,
+    striped: bool,
     palette: colors::Palette,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
@@ -3469,6 +3473,9 @@ fn table_row(
         ui.painter().rect_filled(rect, 0.0, palette.select);
     } else if response.hovered() && !header {
         ui.painter().rect_filled(rect, 0.0, palette.panel);
+    } else if striped && !header {
+        ui.painter()
+            .rect_filled(rect, 0.0, Color32::from_white_alpha(10));
     }
     ui.painter().line_segment(
         [rect.left_bottom(), rect.right_bottom()],
@@ -3809,6 +3816,39 @@ fn match_catalog<'a>(catalog: &'a [CatalogMod], item: &InstalledMod) -> Option<&
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn zebra_stripes_only_unselected_data_rows() {
+        let palette = colors::Palette::for_theme("fh2mods");
+        for (selected, header, striped, expected) in [
+            (false, false, false, None),
+            (false, false, true, Some(Color32::from_white_alpha(10))),
+            (true, false, true, Some(palette.select)),
+            (false, true, true, None),
+        ] {
+            let context = egui::Context::default();
+            let mut row_rect = egui::Rect::NOTHING;
+            let output = context.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    row_rect = table_row(
+                        ui,
+                        &[100.0],
+                        &[("row", palette.fg)],
+                        selected,
+                        header,
+                        striped,
+                        palette,
+                    )
+                    .rect;
+                });
+            });
+            let fill = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.rect == row_rect => Some(rect.fill),
+                _ => None,
+            });
+            assert_eq!(fill, expected);
+        }
+    }
 
     #[test]
     fn cached_download_counts_survive_restart_and_preserve_fresh_totals() {
@@ -4430,6 +4470,7 @@ mod layout_tests {
                         &[("Mod", Color32::WHITE), ("Version", Color32::WHITE)],
                         false,
                         false,
+                        false,
                         colors::Palette::for_theme("fh2mods"),
                     );
                     measured = Some((left, right, row.rect));
@@ -4459,6 +4500,7 @@ mod layout_tests {
                         &[200.0],
                         &[(key, Color32::WHITE)],
                         selected == *key,
+                        false,
                         false,
                         colors::Palette::for_theme("fh2mods"),
                     );
