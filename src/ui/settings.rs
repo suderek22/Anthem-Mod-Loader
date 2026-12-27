@@ -123,6 +123,9 @@ impl App {
                     if self.theme_choice == "fh2mods" {
                         ui.label(self.t("FH2Mods uses the website's midnight surfaces, pink accents, rounded panels and outlined controls."));
                     }
+                    ui.add_space(8.0);
+                    let zebra_label = self.t("Zebra pattern for tables");
+                    ui.checkbox(&mut self.zebra_tables_choice, zebra_label);
                 }
                 2 => {
                     ui.heading(self.t("Integrations"));
@@ -173,6 +176,7 @@ impl App {
             {
                 self.prefs.language = Some(self.language_choice.clone());
                 self.prefs.theme.clone_from(&self.theme_choice);
+                self.prefs.zebra_tables = self.zebra_tables_choice;
                 match self.prefs.save() {
                     Ok(()) => self.status = self.t("Preferences saved"),
                     Err(error) => self.status = format!("Could not save preferences: {error:#}"),

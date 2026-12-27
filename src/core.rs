@@ -772,6 +772,40 @@ struct PackageEntry {
     primary: bool,
 }
 
+pub(crate) fn archive_source_folder(
+    file: &mut File,
+    game: Game,
+    allow_fh2_fallback: bool,
+) -> Result<&'static str> {
+    let target = game.mods_folder();
+    if game != Game::Fh2FastFurious || !allow_fh2_fallback {
+        return Ok(target);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut archive = ZipArchive::new(file)?;
+    ensure!(
+        archive.len() <= ARCHIVE_ENTRY_LIMIT,
+        "Archive contains more than {ARCHIVE_ENTRY_LIMIT} entries."
+    );
+    let mut has_fh2 = false;
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index)?;
+        let parts = archive_parts(entry.name())?;
+        let folders = if entry.is_dir() {
+            parts.as_slice()
+        } else {
+            &parts[..parts.len().saturating_sub(1)]
+        };
+        if folders.iter().any(|part| part.eq_ignore_ascii_case(target)) {
+            return Ok(target);
+        }
+        has_fh2 |= folders
+            .iter()
+            .any(|part| part.eq_ignore_ascii_case("fh2-mods"));
+    }
+    Ok(if has_fh2 { "fh2-mods" } else { target })
+}
+
 fn package_payload(
     archive: &mut ZipArchive<impl Read + Seek>,
     required_dll: Option<&str>,
@@ -2051,6 +2085,137 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(ff.join("FH2ANNA.dll")).unwrap(), b"ff-version");
+    }
+
+    #[test]
+    fn supported_fast_furious_mod_uses_fh2_folder_only_as_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("package.zip");
+        make_archive(
+            &archive,
+            &[
+                ("release/fh2-mods/sample.dll", b"mod"),
+                ("release/fh2-mods/sample.ini", b"default"),
+                ("release/fh2-mods/assets/nested/data.bin", b"asset"),
+                ("release/fh2-mods/platform-disabled.txt", b"platform state"),
+            ],
+        );
+        let mut file = File::open(&archive).unwrap();
+        assert_eq!(
+            archive_source_folder(&mut file, Game::Fh2FastFurious, false).unwrap(),
+            "fh2ff-mods"
+        );
+        assert!(
+            archive_conflicts_file(
+                &mut file,
+                &temp.path().join("fh2ff-mods"),
+                None,
+                false,
+                "fh2ff-mods"
+            )
+            .is_err()
+        );
+        assert_eq!(
+            archive_source_folder(&mut file, Game::Fh3, true).unwrap(),
+            "fh3-mods"
+        );
+        let source = archive_source_folder(&mut file, Game::Fh2FastFurious, true).unwrap();
+        assert_eq!(source, "fh2-mods");
+        let target = temp.path().join("fh2ff-mods");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("sample.dll"), b"old").unwrap();
+        fs::write(target.join("sample.ini"), b"custom").unwrap();
+        assert_eq!(
+            archive_conflicts_file(&mut file, &target, None, false, source).unwrap(),
+            vec!["sample.dll"]
+        );
+        let manifests = temp.path().join("manifests");
+        install_mod_archive_file(
+            &mut file,
+            temp.path(),
+            &target,
+            None,
+            true,
+            Some(&manifests),
+            false,
+            source,
+        )
+        .unwrap();
+        assert_eq!(fs::read(target.join("sample.dll")).unwrap(), b"mod");
+        assert_eq!(fs::read(target.join("sample.ini")).unwrap(), b"custom");
+        assert_eq!(
+            fs::read(target.join("assets").join("nested").join("data.bin")).unwrap(),
+            b"asset"
+        );
+        assert!(!target.join("platform-disabled.txt").exists());
+        assert!(!temp.path().join("fh2-mods").exists());
+    }
+
+    #[test]
+    fn native_fast_furious_folder_takes_precedence_over_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("package.zip");
+        make_archive(
+            &archive,
+            &[
+                ("fh2-mods/sample.dll", b"fh2"),
+                ("fh2-mods/assets/fh2.bin", b"fh2 asset"),
+                ("fh2ff-mods/sample.dll", b"ff"),
+                ("fh2ff-mods/assets/ff.bin", b"ff asset"),
+            ],
+        );
+        let mut file = File::open(&archive).unwrap();
+        let source = archive_source_folder(&mut file, Game::Fh2FastFurious, true).unwrap();
+        assert_eq!(source, "fh2ff-mods");
+        let target = temp.path().join("fh2ff-mods");
+        install_mod_archive_file(
+            &mut file,
+            temp.path(),
+            &target,
+            None,
+            false,
+            None,
+            false,
+            source,
+        )
+        .unwrap();
+        assert_eq!(fs::read(target.join("sample.dll")).unwrap(), b"ff");
+        assert!(target.join("assets").join("ff.bin").is_file());
+        assert!(!target.join("assets").join("fh2.bin").exists());
+    }
+
+    #[test]
+    #[ignore = "downloads the public FPS Counter package into a temporary installation"]
+    fn live_fps_counter_installs_into_fast_furious_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut archive = tempfile::tempfile().unwrap();
+        crate::github::download_catalog_asset(
+            "https://fh2mods.com/api/mods/fps-counter/download",
+            &mut archive,
+        )
+        .unwrap();
+        let source = archive_source_folder(&mut archive, Game::Fh2FastFurious, true).unwrap();
+        assert_eq!(source, "fh2-mods");
+        let target = temp.path().join("fh2ff-mods");
+        assert!(
+            archive_conflicts_file(&mut archive, &target, None, false, source)
+                .unwrap()
+                .is_empty()
+        );
+        install_mod_archive_file(
+            &mut archive,
+            temp.path(),
+            &target,
+            None,
+            false,
+            None,
+            false,
+            source,
+        )
+        .unwrap();
+        assert!(target.join("ShowFPS.dll").is_file());
+        assert!(target.join("ShowFPS.ini").is_file());
+        assert!(!temp.path().join("fh2-mods").exists());
     }
 
     #[test]

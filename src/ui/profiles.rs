@@ -11,13 +11,14 @@ fn catalog_match<'a>(
     catalog: &'a [CatalogMod],
     game: Game,
 ) -> Option<&'a CatalogMod> {
-    if game != Game::Fh2 {
+    if game == Game::Fh3 {
         return None;
     }
     let mut matches = catalog.iter().filter(|candidate| {
         let matching_dll =
             !candidate.dll_name.is_empty() && candidate.dll_name.eq_ignore_ascii_case(&item.dll);
-        !candidate.slug.is_empty()
+        candidate.supports_game(game)
+            && !candidate.slug.is_empty()
             && ((!item.slug.is_empty()
                 && candidate.slug.eq_ignore_ascii_case(&item.slug)
                 && (candidate.dll_name.is_empty() || matching_dll))
@@ -57,8 +58,8 @@ fn link_catalog_mod(
     game: Game,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        game == Game::Fh2 && profile.game == game,
-        "Catalog linking is available for FH2 profiles only."
+        game != Game::Fh3 && profile.game == game,
+        "Catalog linking is unavailable for this profile."
     );
     let mut candidates = catalog.iter().filter(|candidate| {
         !candidate.slug.is_empty() && candidate.slug.eq_ignore_ascii_case(slug)
@@ -69,6 +70,10 @@ fn link_catalog_mod(
     anyhow::ensure!(
         candidates.next().is_none(),
         "Selected catalog mod is ambiguous."
+    );
+    anyhow::ensure!(
+        candidate.supports_game(game),
+        "Selected catalog mod is not supported for this game."
     );
     let item = profile
         .mods
@@ -88,6 +93,7 @@ fn catalog_link_selector(
     profile: &str,
     dll: &str,
     catalog: &[CatalogMod],
+    game: Game,
     translator: &Translator,
 ) -> Option<String> {
     let id = ui.make_persistent_id(("profile-catalog-link", profile, dll));
@@ -115,7 +121,8 @@ fn catalog_link_selector(
             let mut candidates: Vec<_> = catalog
                 .iter()
                 .filter(|candidate| {
-                    !candidate.slug.is_empty()
+                    candidate.supports_game(game)
+                        && !candidate.slug.is_empty()
                         && (candidate.dll_name.is_empty()
                             || candidate.dll_name.eq_ignore_ascii_case(dll))
                         && format!("{} {} {}", candidate.name, candidate.author, candidate.slug)
@@ -160,6 +167,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fast_furious_profile_links_only_supported_catalog_mods() {
+        let mut profile = Profile {
+            format: 1,
+            name: "Fast".into(),
+            game: Game::Fh2FastFurious,
+            mods: vec![profile_mod("sample.dll", "")],
+        };
+        let mut item = CatalogMod {
+            name: "Sample".into(),
+            slug: "sample".into(),
+            dll_name: "sample.dll".into(),
+            ..Default::default()
+        };
+        assert!(catalog_match(&profile.mods[0], &[item.clone()], profile.game).is_none());
+        assert!(
+            link_catalog_mod(
+                &mut profile,
+                "sample.dll",
+                "sample",
+                &[item.clone()],
+                Game::Fh2FastFurious
+            )
+            .is_err()
+        );
+        item.fast_furious_supported = true;
+        link_catalog_mod(
+            &mut profile,
+            "sample.dll",
+            "sample",
+            &[item.clone()],
+            Game::Fh2FastFurious,
+        )
+        .unwrap();
+        let (available, unavailable) =
+            installable_missing(&[&profile.mods[0]], &[item], Game::Fh2FastFurious);
+        assert_eq!(available.len(), 1);
+        assert!(unavailable.is_empty());
+    }
+
+    #[test]
     fn catalog_search_focuses_on_open_and_stays_open_until_selection() {
         let context = egui::Context::default();
         let translator = Translator::new("en").unwrap();
@@ -180,9 +227,14 @@ mod tests {
         let mut draw = |ctx: &egui::Context| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 id.set(ui.make_persistent_id(("profile-catalog-link", "Driving", "FnFNitro.dll")));
-                if let Some(slug) =
-                    catalog_link_selector(ui, "Driving", "FnFNitro.dll", &catalog, &translator)
-                {
+                if let Some(slug) = catalog_link_selector(
+                    ui,
+                    "Driving",
+                    "FnFNitro.dll",
+                    &catalog,
+                    Game::Fh2,
+                    &translator,
+                ) {
                     *selected.borrow_mut() = Some(slug);
                 }
             });
@@ -770,9 +822,9 @@ impl App {
                                                 self.dialog = Some(Dialog::ConfirmShop(candidate.clone()));
                                             }
                                         } else {
-                                            if self.game == Game::Fh2 && !self.catalog.is_empty() {
+                                            if self.game != Game::Fh3 && !self.catalog.is_empty() {
                                                 let selected = ui.add_enabled_ui(!self.installing && self.dialog.is_none(), |ui| {
-                                                    catalog_link_selector(ui, &profile.name, &item.dll, &self.catalog, &self.translator)
+                                                    catalog_link_selector(ui, &profile.name, &item.dll, &self.catalog, self.game, &self.translator)
                                                 }).inner;
                                                 if let Some(slug) = selected {
                                                     self.link_profile_mod(&profile.name, &item.dll, &slug);

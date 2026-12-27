@@ -60,6 +60,7 @@ mod colors {
         pub dim: Color32,
         pub accent: Color32,
         pub select: Color32,
+        pub stripe: Color32,
         pub green: Color32,
         pub red: Color32,
         pub orange: Color32,
@@ -67,6 +68,8 @@ mod colors {
 
     impl Palette {
         pub fn for_theme(name: &str) -> Self {
+            // Egui blends premultiplied colors in gamma space; from_white_alpha is much brighter.
+            let subtle_stripe = Color32::from_rgba_premultiplied(5, 5, 5, 5);
             if name == "steam2003" {
                 Self {
                     bg: Color32::from_rgb(76, 88, 68),
@@ -77,6 +80,7 @@ mod colors {
                     dim: Color32::from_rgb(188, 195, 175),
                     accent: Color32::from_rgb(111, 101, 42),
                     select: Color32::from_rgb(101, 114, 77),
+                    stripe: subtle_stripe,
                     green: Color32::from_rgb(181, 200, 125),
                     red: Color32::from_rgb(255, 164, 151),
                     orange: Color32::from_rgb(235, 197, 121),
@@ -91,6 +95,7 @@ mod colors {
                     dim: Color32::from_rgb(170, 185, 165),
                     accent: Color32::from_rgb(16, 124, 16),
                     select: Color32::from_rgb(40, 100, 34),
+                    stripe: subtle_stripe,
                     green: Color32::from_rgb(124, 218, 96),
                     red: Color32::from_rgb(255, 145, 145),
                     orange: Color32::from_rgb(242, 190, 110),
@@ -105,6 +110,7 @@ mod colors {
                     dim: Color32::from_rgb(65, 73, 65),
                     accent: Color32::from_rgb(92, 170, 35),
                     select: Color32::from_rgb(159, 204, 139),
+                    stripe: Color32::from_white_alpha(10),
                     green: Color32::from_rgb(33, 111, 21),
                     red: Color32::from_rgb(160, 25, 25),
                     orange: Color32::from_rgb(137, 79, 10),
@@ -119,6 +125,7 @@ mod colors {
                     dim: Color32::from_rgb(196, 201, 205),
                     accent: Color32::from_rgb(238, 91, 94),
                     select: Color32::from_rgb(73, 75, 79),
+                    stripe: subtle_stripe,
                     green: Color32::from_rgb(135, 218, 147),
                     red: Color32::from_rgb(255, 145, 145),
                     orange: Color32::from_rgb(244, 192, 126),
@@ -133,6 +140,7 @@ mod colors {
                     dim: Color32::from_rgb(35, 75, 89),
                     accent: Color32::from_rgb(44, 131, 77),
                     select: Color32::from_rgb(160, 211, 186),
+                    stripe: Color32::from_black_alpha(8),
                     green: Color32::from_rgb(25, 113, 69),
                     red: Color32::from_rgb(150, 34, 34),
                     orange: Color32::from_rgb(133, 82, 16),
@@ -147,6 +155,7 @@ mod colors {
                     dim: Color32::from_rgb(150, 150, 150),
                     accent: Color32::from_rgb(239, 88, 88),
                     select: Color32::from_rgb(65, 52, 52),
+                    stripe: subtle_stripe,
                     green: Color32::from_rgb(95, 173, 101),
                     red: Color32::from_rgb(247, 84, 100),
                     orange: Color32::from_rgb(224, 160, 48),
@@ -161,6 +170,7 @@ mod colors {
                     dim: Color32::from_rgb(134, 138, 145),
                     accent: Color32::from_rgb(255, 0, 125),
                     select: Color32::from_rgb(46, 67, 110),
+                    stripe: subtle_stripe,
                     green: Color32::from_rgb(95, 173, 101),
                     red: Color32::from_rgb(247, 84, 100),
                     orange: Color32::from_rgb(224, 160, 48),
@@ -175,6 +185,7 @@ mod colors {
                     dim: Color32::from_rgb(148, 160, 178),
                     accent: Color32::from_rgb(244, 0, 114),
                     select: Color32::from_rgb(43, 30, 43),
+                    stripe: subtle_stripe,
                     green: Color32::from_rgb(162, 235, 187),
                     red: Color32::from_rgb(255, 133, 133),
                     orange: Color32::from_rgb(233, 160, 196),
@@ -346,6 +357,14 @@ enum InstallSource {
     Shop,
 }
 
+fn compatible_catalog(catalog: &[CatalogMod], game: Game) -> Vec<CatalogMod> {
+    catalog
+        .iter()
+        .filter(|item| item.supports_game(game))
+        .cloned()
+        .collect()
+}
+
 fn install_loader_dll(
     game: Game,
     mod_info: &CatalogMod,
@@ -357,8 +376,8 @@ fn install_loader_dll(
     match source {
         InstallSource::Shop => {
             anyhow::ensure!(
-                game == Game::Fh2,
-                "The Mods Shop is available for Forza Horizon 2 only."
+                mod_info.supports_game(game),
+                "This catalog mod is not supported for the selected game."
             );
         }
         InstallSource::Loader => {
@@ -522,6 +541,7 @@ pub struct App {
     settings_topic: usize,
     language_choice: String,
     theme_choice: String,
+    zebra_tables_choice: bool,
     active_theme: String,
     window_effect: Option<window_effect::Effect>,
     about_update_status: String,
@@ -636,6 +656,7 @@ impl App {
         };
         let (tx, rx) = mpsc::channel();
         let language_choice = prefs.preferred_language();
+        let zebra_tables_choice = prefs.zebra_tables;
         let initial_status = match font_error {
             Some(error) => format!("Could not load system language fonts: {error:#}"),
             None => translator.translate("Choose your Azimuth installation to get started."),
@@ -679,6 +700,7 @@ impl App {
             mod_health: HashMap::new(),
             settings_topic: 0,
             language_choice,
+            zebra_tables_choice,
             active_theme: theme_choice.clone(),
             window_effect: None,
             about_update_status: String::new(),
@@ -799,7 +821,7 @@ impl App {
                             item.author.clone_from(&saved.author);
                         }
                     }
-                    if self.game == Game::Fh2 {
+                    if self.game != Game::Fh3 {
                         let matches: Vec<_> = self
                             .catalog
                             .iter()
@@ -1059,6 +1081,18 @@ impl App {
             }
         };
         self.selected_dll = None;
+        if self.selected_catalog.as_ref().is_none_or(|slug| {
+            !self
+                .catalog
+                .iter()
+                .any(|item| &item.slug == slug && item.supports_game(game))
+        }) {
+            self.selected_catalog = self
+                .catalog
+                .iter()
+                .find(|item| item.supports_game(game))
+                .map(|item| item.slug.clone());
+        }
         if let Err(error) = self.prefs.save() {
             self.status = format!("Could not save game preference: {error:#}");
         }
@@ -1066,7 +1100,7 @@ impl App {
         if self.root.is_some() {
             self.check_all_updates(false, false);
         }
-        if game != Game::Fh2 {
+        if game == Game::Fh3 {
             self.tab = Tab::Installed;
         }
     }
@@ -1219,11 +1253,12 @@ impl App {
             self.status = "An installation is already running.".into();
             return;
         }
-        if self.game != Game::Fh2 || self.root.is_none() {
-            self.status = "Connect an FH2 installation before installing catalog mods.".into();
+        if self.root.is_none() || !primary.supports_game(self.game) {
+            self.status =
+                "Connect an installation and select a mod supported for this game.".into();
             return;
         }
-        let catalog = self.catalog.clone();
+        let catalog = compatible_catalog(&self.catalog, self.game);
         let installed = self.mods.clone();
         let azimuth_version = self.game_info.azimuth_version.clone();
         let generation = self.installation_generation;
@@ -1253,11 +1288,14 @@ impl App {
             self.status = "An installation is already running.".into();
             return;
         }
-        if self.game != Game::Fh2 || self.root.is_none() || primary.is_empty() {
+        if self.root.is_none()
+            || primary.is_empty()
+            || primary.iter().any(|item| !item.supports_game(self.game))
+        {
             self.status = self.t("No available profile mods can be installed.");
             return;
         }
-        let catalog = self.catalog.clone();
+        let catalog = compatible_catalog(&self.catalog, self.game);
         let installed = self.mods.clone();
         let azimuth_version = self.game_info.azimuth_version.clone();
         let generation = self.installation_generation;
@@ -1388,7 +1426,10 @@ impl App {
                 return;
             }
         };
-        let mod_folder = self.game.mods_folder().to_owned();
+        let game = self.game;
+        let allow_fh2_fallback = matches!(source, InstallSource::Shop)
+            && !root_loader
+            && mod_info.fast_furious_supported;
         self.installing = true;
         self.status = format!("Downloading {} package…", mod_info.name);
         if !self.worker(move |sender| {
@@ -1412,6 +1453,8 @@ impl App {
                     anyhow::bail!("This catalog entry has no usable package or GitHub repository.")
                 }
                 core::validate_installation_directory(&root, &target_dir)?;
+                let mod_folder =
+                    core::archive_source_folder(&mut archive, game, allow_fh2_fallback)?.to_owned();
                 let conflicts = core::archive_conflicts_file(
                     &mut archive,
                     &target_dir,
@@ -1479,6 +1522,15 @@ impl App {
             return;
         };
         let game = self.game;
+        let updates: Vec<_> = updates
+            .into_iter()
+            .map(|(item, update)| {
+                let allow_fh2_fallback = !item.root_loader
+                    && match_catalog(&self.catalog, &item)
+                        .is_some_and(|catalog| catalog.fast_furious_supported);
+                (item, update, allow_fh2_fallback)
+            })
+            .collect();
         let manifest = match self.manifest_dir(false) {
             Ok(path) => path,
             Err(error) => {
@@ -1494,7 +1546,7 @@ impl App {
         self.worker(move |sender| {
             let mut successes = Vec::new();
             let mut failures = Vec::new();
-            for (item, update) in updates {
+            for (item, update, allow_fh2_fallback) in updates {
                 let result = (|| -> Result<()> {
                     let mut archive = tempfile::tempfile()?;
                     let definitions = loader_definitions(game);
@@ -1523,6 +1575,8 @@ impl App {
                     } else {
                         &manifest
                     };
+                    let mod_folder =
+                        core::archive_source_folder(&mut archive, game, allow_fh2_fallback)?;
                     core::install_mod_archive_file(
                         &mut archive,
                         &root,
@@ -1531,7 +1585,7 @@ impl App {
                         true,
                         Some(manifest_dir),
                         item.root_loader,
-                        game.mods_folder(),
+                        mod_folder,
                     )?;
                     Ok(())
                 })();
@@ -1749,10 +1803,16 @@ impl App {
                             self.cover_errors.clear();
                             self.sort_catalog();
                             if self.selected_catalog.as_ref().is_none_or(|slug| {
-                                !self.catalog.iter().any(|item| &item.slug == slug)
+                                !self
+                                    .catalog
+                                    .iter()
+                                    .any(|item| &item.slug == slug && item.supports_game(self.game))
                             }) {
-                                self.selected_catalog =
-                                    self.catalog.first().map(|item| item.slug.clone());
+                                self.selected_catalog = self
+                                    .catalog
+                                    .iter()
+                                    .find(|item| item.supports_game(self.game))
+                                    .map(|item| item.slug.clone());
                             }
                             self.status = self.translator.format(
                                 "Loaded {p0} FH2 mods.",
@@ -2650,7 +2710,7 @@ impl App {
             ] {
                 let selected = self.tab == tab;
                 let response = ui.add_enabled(
-                    tab != Tab::Shop || self.game == Game::Fh2,
+                    tab != Tab::Shop || self.game != Game::Fh3,
                     egui::Button::new(RichText::new(label).color(if selected {
                         if matches!(
                             self.active_theme.as_str(),
@@ -2977,7 +3037,8 @@ impl eframe::App for App {
         self.draw_ini_editor(context);
         if let Some(report) = &mut self.bug_report {
             let mut open = true;
-            let mut open_issue = false;
+            let mut open_fh2mods_issue = false;
+            let mut open_github_issue = false;
             egui::Window::new("Review bug report")
                 .open(&mut open)
                 .default_size([760.0, 560.0])
@@ -2987,12 +3048,47 @@ impl eframe::App for App {
                     egui::ScrollArea::vertical().max_height(430.0).show(ui, |ui| {
                         ui.add(egui::TextEdit::multiline(&mut report.body).desired_width(f32::INFINITY).desired_rows(22));
                     });
-                    if ui.button("Copy report and open GitHub issue").clicked() {
-                        context.copy_text(report.body.clone());
-                        open_issue = true;
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let fh2mods_label = if report.fh2mods_issue_url.is_some() {
+                            "Copy report and open FH2Mods issue"
+                        } else {
+                            "Copy report and open GitHub issue (FH2Mods unavailable)"
+                        };
+                        if ui
+                            .add(egui::Button::new(fh2mods_label).fill(palette.accent))
+                            .clicked()
+                        {
+                            context.copy_text(report.body.clone());
+                            open_fh2mods_issue = true;
+                        }
+                        if ui.button("Copy report and open GitHub issue").clicked() {
+                            context.copy_text(report.body.clone());
+                            open_github_issue = true;
+                        }
+                    });
                 });
-            if open_issue {
+            if open_fh2mods_issue {
+                let (url, destination) = if let Some(url) = &report.fh2mods_issue_url {
+                    (url.clone(), "FH2Mods")
+                } else {
+                    (
+                        format!(
+                            "https://github.com/{}/issues/new?labels=bug",
+                            report.repository
+                        ),
+                        "GitHub fallback",
+                    )
+                };
+                if let Err(error) = open::that(url) {
+                    self.status =
+                        format!("Report copied, but could not open {destination}: {error}");
+                } else {
+                    self.status = format!(
+                        "Report copied. Paste and review it in the {destination} issue form."
+                    );
+                }
+            }
+            if open_github_issue {
                 let url = format!(
                     "https://github.com/{}/issues/new?labels=bug",
                     report.repository
@@ -3377,6 +3473,7 @@ fn table_row(
     cells: &[(&str, Color32)],
     selected: bool,
     header: bool,
+    striped: bool,
     palette: colors::Palette,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
@@ -3387,6 +3484,8 @@ fn table_row(
         ui.painter().rect_filled(rect, 0.0, palette.select);
     } else if response.hovered() && !header {
         ui.painter().rect_filled(rect, 0.0, palette.panel);
+    } else if striped && !header {
+        ui.painter().rect_filled(rect, 0.0, palette.stripe);
     }
     ui.painter().line_segment(
         [rect.left_bottom(), rect.right_bottom()],
@@ -3729,6 +3828,78 @@ mod layout_tests {
     use super::*;
 
     #[test]
+    fn zebra_stripes_only_unselected_data_rows() {
+        let palette = colors::Palette::for_theme("fh2mods");
+        for (selected, header, striped, expected) in [
+            (false, false, false, None),
+            (false, false, true, Some(palette.stripe)),
+            (true, false, true, Some(palette.select)),
+            (false, true, true, None),
+        ] {
+            let context = egui::Context::default();
+            let mut row_rect = egui::Rect::NOTHING;
+            let output = context.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    row_rect = table_row(
+                        ui,
+                        &[100.0],
+                        &[("row", palette.fg)],
+                        selected,
+                        header,
+                        striped,
+                        palette,
+                    )
+                    .rect;
+                });
+            });
+            let fill = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.rect == row_rect => Some(rect.fill),
+                _ => None,
+            });
+            assert_eq!(fill, expected);
+        }
+    }
+
+    #[test]
+    fn zebra_stripes_match_theme_brightness() {
+        for theme in [
+            "fh2mods",
+            "default",
+            "rusty",
+            "steam2003",
+            "xone",
+            "acrylic",
+        ] {
+            let palette = colors::Palette::for_theme(theme);
+            for background in [Color32::BLACK, Color32::WHITE] {
+                let base = background.blend(palette.editor);
+                let striped = base.blend(palette.stripe);
+                for (plain, striped) in base.to_array()[..3].iter().zip(&striped.to_array()[..3]) {
+                    let difference = i16::from(*striped) - i16::from(*plain);
+                    assert!(
+                        (2..=6).contains(&difference),
+                        "{theme}: {base:?} -> {striped:?}"
+                    );
+                }
+            }
+        }
+        let x360 = colors::Palette::for_theme("x360");
+        assert_eq!(x360.stripe, Color32::from_white_alpha(10));
+        let aero = colors::Palette::for_theme("frutiger_aero");
+        for background in [Color32::BLACK, Color32::WHITE] {
+            let base = background.blend(aero.editor);
+            let striped = base.blend(aero.stripe);
+            for (plain, striped) in base.to_array()[..3].iter().zip(&striped.to_array()[..3]) {
+                let difference = i16::from(*plain) - i16::from(*striped);
+                assert!(
+                    (5..=9).contains(&difference),
+                    "aero: {base:?} -> {striped:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn cached_download_counts_survive_restart_and_preserve_fresh_totals() {
         let preferences = Preferences {
             download_counts: HashMap::from([
@@ -3980,6 +4151,7 @@ mod layout_tests {
                     name: name.into(),
                     repository: repository.into(),
                     dll_name: dll.into(),
+                    fast_furious_supported: true,
                     ..Default::default()
                 };
                 assert_eq!(
@@ -3988,7 +4160,7 @@ mod layout_tests {
                 );
                 assert_eq!(
                     install_loader_dll(game, &item, InstallSource::Shop).is_ok(),
-                    game == Game::Fh2
+                    game != Game::Fh3
                 );
             }
         }
@@ -3999,6 +4171,7 @@ mod layout_tests {
         };
         assert!(install_loader_dll(Game::Fh3, &unrelated, InstallSource::Loader).is_err());
         assert!(install_loader_dll(Game::Fh3, &unrelated, InstallSource::Shop).is_err());
+        assert!(install_loader_dll(Game::Fh2FastFurious, &unrelated, InstallSource::Shop).is_err());
         assert_eq!(
             install_loader_dll(Game::Fh2, &unrelated, InstallSource::Shop).unwrap(),
             None
@@ -4025,6 +4198,51 @@ mod layout_tests {
             install_loader_dll(Game::Fh2, &spoofed_shop_loader, InstallSource::Shop).unwrap(),
             Some(("DWrite.dll", "Trinculo54/fh2-mod-platform"))
         );
+    }
+
+    #[test]
+    fn fast_furious_dependency_planning_excludes_unsupported_mods() {
+        let mut primary = CatalogMod {
+            name: "Primary".into(),
+            slug: "primary".into(),
+            fast_furious_supported: true,
+            ..Default::default()
+        };
+        primary.requirements = vec![
+            ModRequirement {
+                key: "supported".into(),
+                label: "Supported".into(),
+                required: true,
+                ..Default::default()
+            },
+            ModRequirement {
+                key: "unsupported".into(),
+                label: "Unsupported".into(),
+                required: true,
+                ..Default::default()
+            },
+        ];
+        let dependency = |slug: &str, supported: bool| CatalogMod {
+            name: slug.into(),
+            slug: slug.into(),
+            repository: format!("owner/{slug}"),
+            fast_furious_supported: supported,
+            ..Default::default()
+        };
+        let catalog = compatible_catalog(
+            &[
+                primary.clone(),
+                dependency("supported", true),
+                dependency("unsupported", false),
+            ],
+            Game::Fh2FastFurious,
+        );
+        let plan =
+            crate::dependencies::resolve(&primary, &catalog, &[], "", |_| Ok(Vec::new())).unwrap();
+        assert_eq!(plan.install.len(), 1);
+        assert_eq!(plan.install[0].slug, "supported");
+        assert_eq!(plan.manual.len(), 1);
+        assert!(plan.manual[0].contains("Unsupported"));
     }
 
     #[test]
@@ -4301,6 +4519,7 @@ mod layout_tests {
                         &[("Mod", Color32::WHITE), ("Version", Color32::WHITE)],
                         false,
                         false,
+                        false,
                         colors::Palette::for_theme("fh2mods"),
                     );
                     measured = Some((left, right, row.rect));
@@ -4330,6 +4549,7 @@ mod layout_tests {
                         &[200.0],
                         &[(key, Color32::WHITE)],
                         selected == *key,
+                        false,
                         false,
                         colors::Palette::for_theme("fh2mods"),
                     );

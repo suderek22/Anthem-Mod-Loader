@@ -1,15 +1,73 @@
 use crate::core::{Game, InstalledMod};
 use crate::logs;
 use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use url::Url;
 
 const LOG_LIMIT: u64 = 12 * 1024;
+const BYTES_PER_MB: u64 = 1024 * 1024;
 
 pub(super) struct BugReport {
     pub repository: String,
+    pub fh2mods_issue_url: Option<String>,
     pub body: String,
+}
+
+#[derive(Deserialize)]
+struct HardwareProbe {
+    cpu: String,
+    ram_bytes: u64,
+    graphics: Vec<GraphicsProbe>,
+}
+
+#[derive(Deserialize)]
+struct GraphicsProbe {
+    name: String,
+    adapter_ram: Option<u64>,
+}
+
+fn bytes_to_mb(bytes: u64) -> u64 {
+    bytes / BYTES_PER_MB
+}
+
+fn format_hardware(probe: HardwareProbe) -> String {
+    let graphics = probe
+        .graphics
+        .into_iter()
+        .map(|controller| match controller.adapter_ram {
+            Some(bytes) => format!(
+                "{} (reported VRAM: {} MB; WMI may cap values)",
+                controller.name,
+                bytes_to_mb(bytes)
+            ),
+            None => format!("{} (VRAM unavailable)", controller.name),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "CPU: {}\nRAM: {} MB\nGraphics: {}",
+        probe.cpu,
+        bytes_to_mb(probe.ram_bytes),
+        graphics
+    )
+}
+
+fn fh2mods_issue_url(slug: &str) -> Result<String> {
+    ensure!(
+        regex::Regex::new(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+            .unwrap()
+            .is_match(slug),
+        "The FH2Mods catalog returned an invalid mod slug."
+    );
+    let mut url = Url::parse("https://fh2mods.com/mods")?;
+    url.path_segments_mut()
+        .expect("HTTPS URL supports path segments")
+        .push(slug)
+        .push("issue");
+    Ok(url.into())
 }
 
 fn read_bounded(path: &Path) -> Result<String> {
@@ -88,7 +146,7 @@ fn mod_lines(text: &str, item: &InstalledMod) -> String {
 #[cfg(windows)]
 fn hardware() -> Result<String> {
     use std::os::windows::process::CommandExt;
-    let script = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $p=(Get-CimInstance Win32_Processor | ForEach-Object Name) -join ', '; $ram=(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory; $gpu=(Get-CimInstance Win32_VideoController | ForEach-Object { if ($null -eq $_.AdapterRAM) { \"$($_.Name) (VRAM unavailable)\" } else { \"$($_.Name) (reported VRAM: $($_.AdapterRAM) bytes; WMI may cap values)\" } }) -join ', '; if (-not $p -or -not $ram -or -not $gpu) { throw 'Incomplete hardware information' }; \"CPU: $p`nRAM: $ram bytes`nGraphics: $gpu\"";
+    let script = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $p=(Get-CimInstance Win32_Processor | ForEach-Object Name) -join ', '; $ram=(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory; $gpu=@(Get-CimInstance Win32_VideoController | ForEach-Object { [pscustomobject]@{ name=$_.Name; adapter_ram=$_.AdapterRAM } }); if (-not $p -or -not $ram -or -not $gpu) { throw 'Incomplete hardware information' }; [pscustomobject]@{ cpu=$p; ram_bytes=$ram; graphics=$gpu } | ConvertTo-Json -Compress -Depth 3";
     let output = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .creation_flags(0x08000000)
@@ -99,7 +157,13 @@ fn hardware() -> Result<String> {
         "Hardware query failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    let probe: HardwareProbe =
+        serde_json::from_slice(&output.stdout).context("Could not parse hardware query output")?;
+    ensure!(
+        !probe.cpu.is_empty() && !probe.graphics.is_empty(),
+        "Hardware query returned incomplete information."
+    );
+    Ok(format_hardware(probe))
 }
 
 #[cfg(not(windows))]
@@ -107,10 +171,15 @@ fn hardware() -> Result<String> {
     anyhow::bail!("Hardware detection is supported only on Windows")
 }
 
-pub(super) fn prepare(root: &Path, game: Game, item: &InstalledMod) -> Result<BugReport> {
+pub(super) fn prepare(
+    root: &Path,
+    game: Game,
+    item: &InstalledMod,
+    fh2mods_slug: Option<&str>,
+) -> Result<BugReport> {
     let details =
         hardware().unwrap_or_else(|error| format!("Hardware information unavailable: {error:#}"));
-    prepare_with_hardware(root, game, item, &details)
+    prepare_with_hardware(root, game, item, &details, fh2mods_slug)
 }
 
 fn prepare_with_hardware(
@@ -118,6 +187,7 @@ fn prepare_with_hardware(
     game: Game,
     item: &InstalledMod,
     details: &str,
+    fh2mods_slug: Option<&str>,
 ) -> Result<BugReport> {
     crate::github::validate_repository(&item.repository)?;
     let mods = root.join(game.mods_folder());
@@ -153,6 +223,7 @@ fn prepare_with_hardware(
 
     Ok(BugReport {
         repository: item.repository.clone(),
+        fh2mods_issue_url: fh2mods_slug.map(fh2mods_issue_url).transpose()?,
         body,
     })
 }
@@ -186,6 +257,31 @@ mod tests {
     }
 
     #[test]
+    fn formats_hardware_memory_in_megabytes() {
+        let probe = HardwareProbe {
+            cpu: "test CPU".into(),
+            ram_bytes: 3 * BYTES_PER_MB + 42,
+            graphics: vec![GraphicsProbe {
+                name: "test GPU".into(),
+                adapter_ram: Some(4 * BYTES_PER_MB + 42),
+            }],
+        };
+        assert_eq!(
+            format_hardware(probe),
+            "CPU: test CPU\nRAM: 3 MB\nGraphics: test GPU (reported VRAM: 4 MB; WMI may cap values)"
+        );
+    }
+
+    #[test]
+    fn builds_only_valid_fh2mods_issue_urls() {
+        assert_eq!(
+            fh2mods_issue_url("sample-mod").unwrap(),
+            "https://fh2mods.com/mods/sample-mod/issue"
+        );
+        assert!(fh2mods_issue_url("../issue").is_err());
+    }
+
+    #[test]
     fn missing_crashes_are_handled_without_hiding_directory_errors() {
         let dir = tempfile::tempdir().unwrap();
         assert!(latest_crash(&dir.path().join("missing")).unwrap().is_none());
@@ -216,11 +312,22 @@ mod tests {
             repository: "owner/repository".into(),
             ..Default::default()
         };
-        let report = prepare_with_hardware(dir.path(), Game::Fh2, &item, "CPU: test").unwrap();
+        let report = prepare_with_hardware(
+            dir.path(),
+            Game::Fh2,
+            &item,
+            "CPU: test",
+            Some("sample-mod"),
+        )
+        .unwrap();
         assert_eq!(report.repository, "owner/repository");
+        assert_eq!(
+            report.fh2mods_issue_url.as_deref(),
+            Some("https://fh2mods.com/mods/sample-mod/issue")
+        );
         for expected in ["CPU: test", "[Sample] failed", "crash data", "azimuth data"] {
             assert!(report.body.contains(expected));
         }
-        assert!(prepare_with_hardware(dir.path(), Game::Fh3, &item, "CPU: test").is_err());
+        assert!(prepare_with_hardware(dir.path(), Game::Fh3, &item, "CPU: test", None).is_err());
     }
 }

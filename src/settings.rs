@@ -39,6 +39,7 @@ pub struct ModOverride {
 pub struct Preferences {
     pub language: Option<String>,
     pub theme: String,
+    pub zebra_tables: bool,
     pub game: Game,
     pub azimuth_paths: HashMap<String, String>,
     pub legacy_azimuth_dir: String,
@@ -51,6 +52,7 @@ impl Default for Preferences {
         Self {
             language: None,
             theme: "fh2mods".into(),
+            zebra_tables: false,
             game: Game::Fh2,
             azimuth_paths: HashMap::new(),
             legacy_azimuth_dir: String::new(),
@@ -386,6 +388,20 @@ fn placeholders(source: &str) -> std::collections::BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zebra_preference_defaults_off_and_survives_serialization() {
+        let legacy: Preferences = serde_json::from_str(r#"{"theme":"x360"}"#).unwrap();
+        assert!(!legacy.zebra_tables);
+        let preferences = Preferences {
+            zebra_tables: true,
+            ..legacy
+        };
+        let saved = serde_json::to_vec(&preferences).unwrap();
+        let restored: Preferences = serde_json::from_slice(&saved).unwrap();
+        assert!(restored.zebra_tables);
+        assert_eq!(restored.theme, "x360");
+    }
 
     #[test]
     fn profiles_requirements_and_popularity_have_translations_in_every_language() {

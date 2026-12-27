@@ -49,12 +49,12 @@ There is no installer, and you do not need to copy this app into `fh2-mods`. The
 | Game | Installed-mod folder | Shop | Direct Play |
 | --- | --- | --- | --- |
 | Forza Horizon 2 | `fh2-mods` | Yes | Yes |
-| Forza Horizon 2 F&F | `fh2ff-mods` | No | Yes |
+| Forza Horizon 2 F&F | `fh2ff-mods` | Yes | Yes |
 | Forza Horizon 3 | `fh3-mods` | No | Yes |
 
 Each game keeps its own selected installation and cached mod state. **Play** starts Azimuth with `--game=fh2`, `--game=fh2-ff`, or `--game=fh3` and `--skip-launcher`. Add the game in Azimuth first. **Open Azimuth** opens the launcher without those arguments.
 
-Use **Install loader** if the platform or Extra Options is missing. Loader downloads work for each selected game independently of the FH2-only shop. Root loaders are installed beside `azimuth.exe`, not inside the mod folder:
+Use **Install loader** if the platform or Extra Options is missing. Loader downloads work for each selected game independently of the FH2/Fast & Furious shop. Root loaders are installed beside `azimuth.exe`, not inside the mod folder:
 
 - [FH2 Mod Platform](https://github.com/Trinculo54/fh2-mod-platform): `DWrite.dll`.
 - [Extra Options](https://github.com/RokkuDayo/ForzaHorizon2_ExtraOptions): `winmm.dll`.
@@ -68,7 +68,9 @@ Root loaders cannot be disabled through the platform's per-mod switch list. Game
 
 Select a mod on **Installed Mods** to enable/disable it, edit its INI, check for updates, or uninstall it. Enable/disable changes apply on the next game launch. INI edits save directly to the existing file.
 
-When enough space is available, the game tile switches to its 16:9 splash artwork if present. **Report a bug** requires a platform log and a GitHub repository. It prepares an editable local draft with hardware details and log excerpts, including the latest crash text if present (which may be unrelated). Each log is limited to its final 12 KiB, and WMI may underreport GPU memory. Review and remove sensitive information before copying the draft; paste it into the GitHub issue form yourself. GitHub may not apply the requested bug label for users without repository permissions.
+Right-click an installed mod to enable or disable it, check for updates, uninstall it, or reveal its folder in File Explorer. Root loaders cannot be disabled, and update checks require a GitHub repository.
+
+When enough space is available, the game tile switches to its 16:9 splash artwork if present. **Report a bug** requires a platform log and a GitHub repository. It prepares an editable local draft with hardware details and log excerpts, including the latest crash text if present (which may be unrelated). Memory is shown in MB, each log is limited to its final 12 KiB, and WMI may underreport GPU memory. Review and remove sensitive information before copying the draft. The FH2Mods author issue form is opened when the mod is listed in the catalog; otherwise, use the GitHub issue form. Reports are copied for review and are never submitted automatically.
 
 Drag a local `.dll` or `.zip` onto the Installed Mods list to install it into the selected game's mod folder. Drop one file at a time. ZIPs must contain one installable mod DLL; bundled matching INIs and resources are handled like shop packages. Existing files are listed before replacement, and existing INIs are preserved. The original dropped file is never moved or deleted.
 
@@ -90,11 +92,13 @@ Import and export use JSON and do not include mod DLLs. Missing mods are shown a
 
 ## Mods Shop and requirements
 
-The shop is for FH2 only and reads the official [FH2Mods](https://fh2mods.com/) catalog. Search or sort by name/creation date or **Most popular** (highest website download total first), select a mod, inspect its version, author, downloads, source, and requirements, then click **Download and install**. Download counts load in the background from the public mod-detail API at a rate-limited pace; a full catalog can take around two minutes. Each known total is saved locally as it arrives and reused on the next startup while fresh totals load. Failed or unavailable refreshes preserve the last known total; mods without any known total show as **Unknown** and sort below known totals. Refresh is available again when loading completes; errors are shown without discarding the catalog or counts already received.
+The shop reads the official [FH2Mods](https://fh2mods.com/) catalog for FH2 and Fast & Furious. In Fast & Furious it shows only mods marked as supported and installs their files to `fh2ff-mods`. If a supported mod package has only an `fh2-mods` folder, its files and resources are installed into `fh2ff-mods` instead; a dedicated `fh2ff-mods` folder takes precedence. Dependencies not marked as supported require manual review. Root loaders remain beside `azimuth.exe`. The shop is not available for FH3. Search or sort by name/creation date or **Most popular** (highest website download total first), select a mod, inspect its version, author, downloads, source, and requirements, then click **Download and install**. Download counts load in the background from the public mod-detail API at a rate-limited pace; a full catalog can take around two minutes. Each known total is saved locally as it arrives and reused on the next startup while fresh totals load. Failed or unavailable refreshes preserve the last known total; mods without any known total show as **Unknown** and sort below known totals. Refresh is available again when loading completes; errors are shown without discarding the catalog or counts already received.
 
 Requirement checks also appear for matched installed mods. Click a dependency to select its shop entry or open its FH2Mods page. Missing, disabled, outdated, and unknown versions are shown separately; an unknown version is not treated as compatible.
 
 Because the API can omit dependencies, the app verifies the selected mod's public Requirements page in the background. Results are reused until catalog refresh. Loading/failure messages are shown instead of incorrectly claiming that an unverified mod has no requirements.
+
+Packages with multiple mod DLLs and no specified primary DLL cannot be installed automatically; install those packages manually.
 
 When installing an FH2 catalog mod, the app checks required dependencies recursively and asks before installing or enabling them. Optional dependencies are not installed automatically. Unavailable or unverifiable requirements are reported; if the check fails, you may cancel or explicitly install without it. Existing file conflicts still require separate confirmation.
 
@@ -104,7 +108,7 @@ Without a saved language preference, the app starts in your supported system lan
 
 **FH2Mods** is the default theme. **Classic**, **Rusty**, **Steam 2003**, **XONE**, **X360**, **Acrylic**, and **Frutiger Aero** offer alternative appearances; existing saved choices are preserved. Acrylic and Frutiger Aero use Windows transparency; Frutiger Aero adds teal glass gradients and glossy panels. If the effect cannot be changed, the app reports the error and restores the previous glass theme or FH2Mods.
 
-Open **Settings**, select **General** for language or **Appearance** for theme, and click **Save preferences** to keep your choices. Language and theme changes apply immediately. **About** offers version copying, update checks, GitHub links, community links, credits, and the license. Bug reports open an editable GitHub issue with the app version, operating system, and architecture prefilled. Missing translations fall back to English; mod descriptions, names, logs, and upstream diagnostic details are kept as provided.
+Open **Settings**, select **General** for language or **Appearance** for theme and the optional zebra pattern on mod tables, and click **Save preferences** to keep your choices. Appearance and language changes apply immediately. **About** offers version copying, update checks, GitHub links, community links, credits, and the license. Bug reports open an editable GitHub issue with the app version, operating system, and architecture prefilled. Missing translations fall back to English; mod descriptions, names, logs, and upstream diagnostic details are kept as provided.
 
 ## Update checks and troubleshooting
 
@@ -135,7 +139,7 @@ cargo test --target x86_64-pc-windows-msvc
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.6.0` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
+`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.6.1` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
 
 ## Contributing
 

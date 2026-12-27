@@ -2,15 +2,39 @@ use super::{
     App, Dialog, ShopSort, match_catalog, pane_ui, split_rect, table_row, table_selection,
 };
 use crate::core::Game;
+use crate::registry::CatalogMod;
 use eframe::egui;
 use egui::RichText;
 use url::Url;
 
+fn visible_catalog<'a>(catalog: &'a [CatalogMod], game: Game, needle: &str) -> Vec<&'a CatalogMod> {
+    catalog
+        .iter()
+        .filter(|item| {
+            item.supports_game(game)
+                && format!(
+                    "{} {} {} {} {}",
+                    item.name,
+                    item.author,
+                    item.category,
+                    item.description,
+                    item.requirements
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+                .to_lowercase()
+                .contains(needle)
+        })
+        .collect()
+}
+
 impl App {
     pub(super) fn draw_shop(&mut self, ui: &mut egui::Ui) {
         let palette = self.palette();
-        if self.game != Game::Fh2 {
-            ui.label("The FH2Mods shop is available for Forza Horizon 2 only.");
+        if self.game == Game::Fh3 {
+            ui.label("The FH2Mods shop is not available for Forza Horizon 3.");
             return;
         }
         ui.horizontal(|ui| {
@@ -48,8 +72,13 @@ impl App {
             } else if self.catalog.is_empty() {
                 self.t("Registry catalog has not been loaded.")
             } else {
+                let count = self
+                    .catalog
+                    .iter()
+                    .filter(|item| item.supports_game(self.game))
+                    .count();
                 self.translator
-                    .format("Loaded {p0} FH2 mods.", &[&self.catalog.len().to_string()])
+                    .format("Loaded {p0} FH2 mods.", &[&count.to_string()])
             },
         );
         if self.catalog_downloads_loading {
@@ -116,7 +145,7 @@ impl App {
             .iter()
             .map(|(text, color)| (text.as_str(), *color))
             .collect();
-        let response = table_row(ui, &widths, &header_cells, false, true, palette);
+        let response = table_row(ui, &widths, &header_cells, false, true, false, palette);
         if response.clicked()
             && let Some(pos) = response.interact_pointer_pos()
         {
@@ -144,26 +173,7 @@ impl App {
             .filter_map(|installed| match_catalog(&self.catalog, installed))
             .map(|item| item.slug.as_str())
             .collect();
-        let visible: Vec<_> = self
-            .catalog
-            .iter()
-            .filter(|item| {
-                format!(
-                    "{} {} {} {} {}",
-                    item.name,
-                    item.author,
-                    item.category,
-                    item.description,
-                    item.requirements
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                )
-                .to_lowercase()
-                .contains(&needle)
-            })
-            .collect();
+        let visible = visible_catalog(&self.catalog, self.game, &needle);
         let focus_id = ui.make_persistent_id("shop-table-keyboard-focus");
         egui::ScrollArea::vertical()
             .id_salt("shop-list")
@@ -171,8 +181,7 @@ impl App {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for (index, item) in visible.iter().enumerate() {
-                    let installed =
-                        self.game == Game::Fh2 && installed_slugs.contains(item.slug.as_str());
+                    let installed = installed_slugs.contains(item.slug.as_str());
                     let selected = self.selected_catalog.as_deref() == Some(&item.slug);
                     let label = if installed {
                         format!("✓ {}", item.name)
@@ -188,7 +197,15 @@ impl App {
                         (nonempty(&item.author, "—"), palette.fg),
                         (item.published_at.get(..10).unwrap_or("Unknown"), palette.fg),
                     ];
-                    let response = table_row(ui, &widths, &cells, selected, false, palette);
+                    let response = table_row(
+                        ui,
+                        &widths,
+                        &cells,
+                        selected,
+                        false,
+                        self.zebra_tables_choice && index % 2 == 1,
+                        palette,
+                    );
                     if let Some(slug) = table_selection(
                         ui,
                         &response,
@@ -208,7 +225,11 @@ impl App {
         let item = self
             .selected_catalog
             .as_ref()
-            .and_then(|slug| self.catalog.iter().find(|item| &item.slug == slug))
+            .and_then(|slug| {
+                self.catalog
+                    .iter()
+                    .find(|item| &item.slug == slug && item.supports_game(self.game))
+            })
             .cloned();
         let Some(item) = item else {
             ui.heading(self.t("Select a catalog mod"));
@@ -378,7 +399,7 @@ impl App {
                 }
             }
             let can_install = self.root.is_some()
-                && (self.game == Game::Fh2)
+                && item.supports_game(self.game)
                 && (!item.download_url.is_empty() || !item.repository.is_empty())
                 && !self.installing;
             if ui
@@ -426,4 +447,31 @@ impl App {
 
 fn nonempty<'a>(value: &'a str, fallback: &'a str) -> &'a str {
     if value.is_empty() { fallback } else { value }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_furious_shop_shows_only_supported_search_results() {
+        let catalog = vec![
+            CatalogMod {
+                name: "Supported mod".into(),
+                author: "Author".into(),
+                fast_furious_supported: true,
+                ..Default::default()
+            },
+            CatalogMod {
+                name: "Unsupported mod".into(),
+                author: "Author".into(),
+                ..Default::default()
+            },
+        ];
+        let ff = visible_catalog(&catalog, Game::Fh2FastFurious, "author");
+        assert_eq!(ff.len(), 1);
+        assert_eq!(ff[0].name, "Supported mod");
+        assert_eq!(visible_catalog(&catalog, Game::Fh2, "author").len(), 2);
+        assert!(visible_catalog(&catalog, Game::Fh3, "").is_empty());
+    }
 }
