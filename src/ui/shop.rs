@@ -51,18 +51,54 @@ fn shop_view_selector(
     current: ShopView,
     translator: &Translator,
 ) -> Option<ShopView> {
-    let mut selected = None;
-    ui.horizontal(|ui| {
-        for (view, label) in [(ShopView::List, "List"), (ShopView::Tiles, "Tiles")] {
-            if ui
-                .selectable_label(current == view, translator.translate(label))
-                .clicked()
-            {
-                selected = Some(view);
+    let mut selected = current;
+    egui::ComboBox::from_id_salt("shop-view-selector")
+        .width(110.0)
+        .selected_text(translator.translate(match current {
+            ShopView::List => "List",
+            ShopView::Tiles => "Tiles",
+        }))
+        .show_ui(ui, |ui| {
+            for (view, label) in [(ShopView::List, "List"), (ShopView::Tiles, "Tiles")] {
+                ui.selectable_value(&mut selected, view, translator.translate(label));
             }
-        }
+        })
+        .response
+        .on_hover_text(translator.translate("Shop view"));
+    (selected != current).then_some(selected)
+}
+
+#[derive(Default)]
+struct ShopHeaderActions {
+    view: Option<ShopView>,
+    open: bool,
+    refresh: bool,
+}
+
+fn draw_shop_header(
+    ui: &mut egui::Ui,
+    current: ShopView,
+    translator: &Translator,
+    can_refresh: bool,
+) -> ShopHeaderActions {
+    let mut actions = ShopHeaderActions::default();
+    ui.horizontal(|ui| {
+        ui.label(translator.translate("Catalog from fh2mods.com"));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().interact_size.y = 34.0;
+            actions.view = shop_view_selector(ui, current, translator);
+            actions.open = ui
+                .add(egui::Button::new(translator.translate("Open FH2Mods")))
+                .clicked();
+            actions.refresh = ui
+                .add_enabled(
+                    can_refresh,
+                    egui::Button::new(translator.translate("Refresh catalog")),
+                )
+                .clicked();
+        });
     });
-    selected
+    actions
 }
 
 fn draw_tile(
@@ -82,23 +118,24 @@ fn draw_tile(
         egui::Sense::click(),
     );
     ui.painter().rect_filled(rect, 5.0, palette.panel);
-    if response.hovered() || response.has_focus() {
-        ui.painter().rect_stroke(
-            rect,
-            5.0,
-            egui::Stroke::new(1.0_f32, palette.accent),
-            egui::StrokeKind::Inside,
-        );
-    }
     let image_rect = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), rect.width()));
-    ui.painter().rect_filled(image_rect, 4.0, palette.editor);
+    let image_corners = egui::CornerRadius {
+        nw: 5,
+        ne: 5,
+        sw: 0,
+        se: 0,
+    };
+    ui.painter()
+        .rect_filled(image_rect, image_corners, palette.editor);
     if let Some(texture) = texture {
         let size = texture.size_vec2();
         let side = size.x.min(size.y);
         let uv_size = egui::vec2(side / size.x, side / size.y);
         let uv = egui::Rect::from_center_size(egui::pos2(0.5, 0.5), uv_size);
-        ui.painter()
-            .image(texture.id(), image_rect, uv, Color32::WHITE);
+        egui::Image::new(texture)
+            .uv(uv)
+            .corner_radius(image_corners)
+            .paint_at(ui, image_rect);
     } else {
         let message = if error.is_some() {
             translator.translate("Cover unavailable")
@@ -146,14 +183,12 @@ fn draw_tile(
             19.0,
         ),
     );
-    let by = translator.format(
-        "By {p0}",
-        &[nonempty(&item.author, &translator.translate("Unknown"))],
-    );
+    let unknown_author = translator.translate("Unknown");
+    let author = nonempty(&item.author, &unknown_author);
     let author_rect = name_rect.translate(egui::vec2(0.0, 21.0));
     for (text, text_rect, color) in [
         (item.name.as_str(), name_rect, palette.fg),
-        (by.as_str(), author_rect, palette.dim),
+        (author, author_rect, palette.dim),
     ] {
         let mut job = egui::text::LayoutJob::simple_singleline(
             text.to_owned(),
@@ -223,6 +258,14 @@ fn draw_tile(
             .clone()
             .on_hover_text(format!("Could not load cover: {error}"));
     }
+    if show_download {
+        ui.painter().rect_stroke(
+            rect,
+            5.0,
+            egui::Stroke::new(1.0_f32, palette.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
     if download_clicked {
         Some(TileAction::Download)
     } else if response.clicked() && !clicked_download_area {
@@ -245,34 +288,23 @@ impl App {
             ui.label("The FH2Mods shop is not available for Forza Horizon 3.");
             return;
         }
-        ui.horizontal(|ui| {
-            ui.label(self.t("Catalog from fh2mods.com"));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let width = (ui.available_width() / 2.0 - 4.0).max(120.0);
-                if ui
-                    .add_sized([width, 34.0], egui::Button::new(self.t("Open FH2Mods")))
-                    .clicked()
-                    && let Err(error) = open::that("https://fh2mods.com/mods")
-                {
-                    self.status = format!("Could not open FH2Mods: {error}");
-                }
-                if ui
-                    .add_enabled_ui(
-                        !self.catalog_loading && !self.catalog_downloads_loading,
-                        |ui| {
-                            ui.add_sized(
-                                [width, 34.0],
-                                egui::Button::new(self.t("Refresh catalog")),
-                            )
-                        },
-                    )
-                    .inner
-                    .clicked()
-                {
-                    self.refresh_catalog();
-                }
-            });
-        });
+        let actions = draw_shop_header(
+            ui,
+            self.prefs.shop_view,
+            &self.translator,
+            !self.catalog_loading && !self.catalog_downloads_loading,
+        );
+        if let Some(view) = actions.view {
+            self.set_shop_view(view);
+        }
+        if actions.open
+            && let Err(error) = open::that("https://fh2mods.com/mods")
+        {
+            self.status = format!("Could not open FH2Mods: {error}");
+        }
+        if actions.refresh {
+            self.refresh_catalog();
+        }
         ui.colored_label(
             palette.green,
             if self.catalog_loading {
@@ -297,7 +329,6 @@ impl App {
                 format!("Could not load all download counts: {error}"),
             );
         }
-        self.draw_shop_view_switch(ui);
         if self.prefs.shop_view == ShopView::Tiles && self.shop_tile_details {
             if self.selected_catalog.as_ref().is_some_and(|slug| {
                 self.catalog
@@ -772,33 +803,107 @@ mod tests {
             events,
             ..Default::default()
         };
-        for (label, expected) in [("Tiles", ShopView::Tiles), ("List", ShopView::List)] {
-            let output = context.run(input(vec![]), &mut draw);
-            let position = output
-                .shapes
-                .iter()
-                .find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(text) if text.galley.job.text == label => {
-                        Some(text.pos + text.galley.size() / 2.0)
-                    }
-                    _ => None,
-                })
-                .expect("view option should be visible");
-            for pressed in [true, false] {
-                let _ = context.run(
-                    input(vec![
-                        egui::Event::PointerMoved(position),
-                        egui::Event::PointerButton {
-                            pos: position,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: egui::Modifiers::NONE,
-                        },
-                    ]),
-                    &mut draw,
-                );
+        for (current, label, expected) in [
+            ("List", "Tiles", ShopView::Tiles),
+            ("Tiles", "List", ShopView::List),
+        ] {
+            for target in [current, label] {
+                let output = context.run(input(vec![]), &mut draw);
+                let position = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == target => {
+                            Some(text.pos + text.galley.size() / 2.0)
+                        }
+                        _ => None,
+                    })
+                    .expect("view option should be visible");
+                for pressed in [true, false] {
+                    let _ = context.run(
+                        input(vec![
+                            egui::Event::PointerMoved(position),
+                            egui::Event::PointerButton {
+                                pos: position,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ]),
+                        &mut draw,
+                    );
+                }
             }
             assert_eq!(view.get(), expected);
+        }
+    }
+
+    #[test]
+    fn shop_header_keeps_compact_controls_on_the_right() {
+        let context = egui::Context::default();
+        let translator = Translator::new("en").unwrap();
+        for width in [920.0, 1180.0] {
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        draw_shop_header(ui, ShopView::List, &translator, true);
+                    });
+                },
+            );
+            let text_x = |label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == label => {
+                            Some(text.pos.x)
+                        }
+                        _ => None,
+                    })
+                    .expect("header label should be visible")
+            };
+            let refresh = text_x("Refresh catalog");
+            let open = text_x("Open FH2Mods");
+            let selector = text_x("List");
+            assert!(
+                refresh > width - 440.0,
+                "controls should be compact and right-aligned"
+            );
+            assert!(refresh < open && open < selector);
+            assert!(selector > width - 150.0);
+            for label in ["Refresh catalog", "Open FH2Mods"] {
+                let text_rect = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == label => {
+                            Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let button_width = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(rect)
+                            if rect.rect.contains_rect(text_rect)
+                                && rect.fill != Color32::TRANSPARENT =>
+                        {
+                            Some(rect.rect.width())
+                        }
+                        _ => None,
+                    })
+                    .fold(f32::INFINITY, f32::min);
+                assert!(button_width < 180.0, "{label}: width {button_width}");
+            }
         }
     }
 
@@ -834,16 +939,121 @@ mod tests {
             });
         });
         assert!(output.shapes.iter().any(|shape| {
-            matches!(&shape.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == texture.id())
+            matches!(&shape.shape, egui::Shape::Rect(rect)
+                if rect.brush.as_ref().is_some_and(|brush| brush.fill_texture_id == texture.id()))
         }));
         assert!(output.shapes.iter().any(|shape| {
             matches!(&shape.shape, egui::Shape::Circle(circle) if circle.fill == palette.green)
         }));
-        for label in ["Example", "By Creator"] {
+        for label in ["Example", "Creator"] {
             assert!(output.shapes.iter().any(|shape| {
                 matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == label)
             }));
         }
+    }
+
+    #[test]
+    fn hovered_tile_outline_overlays_rounded_image() {
+        let context = egui::Context::default();
+        let translator = Translator::new("en").unwrap();
+        let item = CatalogMod {
+            slug: "example".into(),
+            name: "Example".into(),
+            ..Default::default()
+        };
+        let palette = super::super::colors::Palette::for_theme("fh2mods");
+        let texture = context.load_texture(
+            "rounded-cover",
+            egui::ColorImage::new([4, 2], Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        let rect = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(180.0, 232.0));
+        let mut draw = |ctx: &egui::Context| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                draw_tile(
+                    ui,
+                    rect,
+                    &item,
+                    Some(&texture),
+                    None,
+                    false,
+                    true,
+                    palette,
+                    &translator,
+                );
+            });
+        };
+        let screen = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(500.0, 400.0),
+        ));
+        let _ = context.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![egui::Event::PointerMoved(egui::pos2(60.0, 60.0))],
+                ..Default::default()
+            },
+            &mut draw,
+        );
+        let output = context.run(
+            egui::RawInput {
+                screen_rect: screen,
+                ..Default::default()
+            },
+            &mut draw,
+        );
+        let (image_index, image) = output
+            .shapes
+            .iter()
+            .enumerate()
+            .find_map(|(index, shape)| match &shape.shape {
+                egui::Shape::Rect(image)
+                    if image
+                        .brush
+                        .as_ref()
+                        .is_some_and(|brush| brush.fill_texture_id == texture.id()) =>
+                {
+                    Some((index, image))
+                }
+                _ => None,
+            })
+            .expect("cover should be rendered");
+        assert_eq!(
+            image.corner_radius,
+            egui::CornerRadius {
+                nw: 5,
+                ne: 5,
+                sw: 0,
+                se: 0
+            }
+        );
+        assert_eq!(
+            image.brush.as_ref().unwrap().uv,
+            egui::Rect::from_min_max(egui::pos2(0.25, 0.0), egui::pos2(0.75, 1.0))
+        );
+        let outline_index = output
+            .shapes
+            .iter()
+            .position(|shape| {
+                matches!(
+                    &shape.shape, egui::Shape::Rect(outline)
+                        if outline.rect == rect && outline.stroke.color == palette.accent
+                )
+            })
+            .expect("hovered tile should have an outline");
+        assert!(outline_index > image_index);
+        let output = context.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![egui::Event::PointerMoved(egui::pos2(180.0, 230.0))],
+                ..Default::default()
+            },
+            &mut draw,
+        );
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Rect(outline)
+                if outline.rect == rect && outline.stroke.color == palette.accent
+        )));
     }
 
     fn click_tile(position: egui::Pos2, enabled: bool) -> Option<TileAction> {
