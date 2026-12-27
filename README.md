@@ -114,6 +114,8 @@ Without a saved language preference, the app starts in your supported system lan
 
 Open **Settings**, select **General** for language or **Appearance** for theme, shop view, and the optional zebra pattern on mod tables. Changes apply immediately and are saved automatically. **About** offers version copying, update checks, GitHub links, community links, credits, and the license. Bug reports open an editable GitHub issue with the app version, operating system, and architecture prefilled. Missing translations fall back to English; mod descriptions, names, logs, and upstream diagnostic details are kept as provided.
 
+Select **Custom** in Appearance to adjust background and panel opacity (0–100%), the accent and background colours, and primary, secondary, success, warning and error text colours. Use a colour picker or enter a six-digit RGB hex value with an optional `#`. Text, images and accents remain opaque. Custom values are applied and saved immediately and remain available when switching themes.
+
 ## Update checks and troubleshooting
 
 Startup refreshes the shop, checks installed-mod updates, and checks for a new version of this app. A newer app release offers to open its download page. The current version is shown at bottom right.
