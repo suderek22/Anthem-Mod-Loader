@@ -17,6 +17,7 @@ This is a standalone Windows app, not a replacement for Azimuth or an in-game mo
 - Offers to install verified required dependencies before installing an FH2Mods catalog mod.
 - Reads platform logs and shows relevant warnings/errors for the selected mod. The Platform Log tab can copy the bounded log excerpt to the clipboard.
 - Launches FH2, FH2 F&F, or FH3 directly, or opens the Azimuth launcher.
+- Loads optional native plugins that can extend the interface and add compatible Azimuth games.
 
 ## Requirements for the portable EXE
 
@@ -64,6 +65,51 @@ Recognized root loaders are always downloaded from their official GitHub release
 
 Root loaders cannot be disabled through the platform's per-mod switch list. Game covers and version information are read from your local Azimuth data; no game art is bundled.
 
+## Plugins
+
+The **Plugins** tab manages native DLL plugins stored in
+`%APPDATA%\AnthemModLoader\plugins\<folder>\plugin.dll`. Plugins execute with
+the launcher's full permissions; install only plugins you trust. Enable or
+disable changes take effect after restarting. **Settings > Plugins** opens the
+plugins folder and shows settings contributed by installed plugins. Opening
+this settings page loads disabled plugins for their settings only; their
+native code still runs with the launcher's permissions. Their other
+contributions remain disabled.
+
+Drop a plugin folder or ZIP onto the Plugins page to install it. The launcher
+validates the package separately and offers to restart; existing plugins are
+not overwritten. A plugin becomes active after restarting the launcher.
+
+Plugins may add tabs, actions, requirement panels, themes, fonts, languages,
+and compatible Azimuth games. Plugin games keep separate paths, mod state,
+and profiles; they do not automatically gain access to the FH2Mods shop or
+built-in FH2/FH3 loaders. If a selected game provider is unavailable, choose
+an available game before reconnecting.
+
+Plugins with GitHub repositories can check and stage updates. Automatic
+download is opt-in, either globally or per plugin, and off by default;
+updates install after a restart. Disabled plugins are updated only after they
+are enabled. The Plugins tab supports searching, sorting, expanding details,
+and scheduling removal after confirmation. Removal deletes the plugin folder
+on restart but preserves settings stored separately under `plugin-data`.
+Previous
+plugin folders are retained in
+`%APPDATA%\AnthemModLoader\plugin-update-backups`; these backups can contain
+personal settings. The FH2Mods plugin catalog is not available yet.
+
+Two additional plugins can be built from this repository: **FH2Mods
+Changelog** displays release notes below shop requirements (three releases by
+default; configurable from one to five in Settings > Plugins), and
+**Calculator** adds a four-function calculator tab. The changelog plugin
+requests public FH2Mods data, caches results for the current session, and
+respects the service's rate limit. These plugins do not yet have published
+update repositories. See the creation guide for build and installation steps.
+They require a launcher build supporting the `select` and `button_row` widgets.
+
+The [plugin specification](https://github.com/suderek22/Anthem-Mod-Loader/blob/main/documents/plugin_specification.md) and
+[creation guide](https://github.com/suderek22/Anthem-Mod-Loader/blob/main/documents/plugin_creation.md) describe the versioned C
+interface and the Hello Plugin example.
+
 ## Managing mods
 
 Select a mod on **Installed Mods** to enable/disable it, edit its INI, check for updates, or uninstall it. Enable/disable changes apply on the next game launch. INI edits save directly to the existing file.
@@ -92,7 +138,7 @@ Import and export use JSON and do not include mod DLLs. Missing mods are shown a
 
 ## Mods Shop and requirements
 
-The shop reads the official [FH2Mods](https://fh2mods.com/) catalog for FH2 and Fast & Furious. In Fast & Furious it shows only mods marked as supported and installs their files to `fh2ff-mods`. If a supported mod package has only an `fh2-mods` folder, its files and resources are installed into `fh2ff-mods` instead; a dedicated `fh2ff-mods` folder takes precedence. Dependencies not marked as supported require manual review. Root loaders remain beside `azimuth.exe`. The shop is not available for FH3. Search or sort by name/creation date or **Most popular** (highest website download total first), select a mod, inspect its version, author, downloads, source, and requirements, then click **Download and install**. Download counts load in the background from the public mod-detail API at a rate-limited pace; a full catalog can take around two minutes. Each known total is saved locally as it arrives and reused on the next startup while fresh totals load. Failed or unavailable refreshes preserve the last known total; mods without any known total show as **Unknown** and sort below known totals. Refresh is available again when loading completes; errors are shown without discarding the catalog or counts already received.
+The shop reads the official [FH2Mods](https://fh2mods.com/) catalog for FH2 and Fast & Furious, showing mods marked for the selected game. Older entries without game tags default to FH2 compatibility and use the legacy Fast & Furious support flag. Fast & Furious files are installed to `fh2ff-mods`. If a supported mod package has only an `fh2-mods` folder, its files and resources are installed into `fh2ff-mods` instead; a dedicated `fh2ff-mods` folder takes precedence. Dependencies not marked as supported require manual review. Root loaders remain beside `azimuth.exe`. The shop is not available for FH3. Search or sort by name/creation date or **Most popular** (highest website download total first), select a mod, inspect its version, author, downloads, source, and requirements, then click **Download and install**. Download counts load in the background from the public mod-detail API at a rate-limited pace; a full catalog can take around two minutes. Each known total is saved locally as it arrives and reused on the next startup while fresh totals load. Failed or unavailable refreshes preserve the last known total; mods without any known total show as **Unknown** and sort below known totals. Refresh is available again when loading completes; errors are shown without discarding the catalog or counts already received.
 
 Choose **List** or **Tiles** in the shop or Appearance settings. Tiles show covers, names and authors; a green check marks installed mods. Select a tile for its full details, or hover over it and use the download icon to start the normal confirmation and dependency checks.
 
@@ -112,7 +158,7 @@ Without a saved language preference, the app starts in your supported system lan
 
 **FH2Mods** is the default theme. **Classic**, **Rusty**, **Steam 2003**, **XONE**, **X360**, **Acrylic**, and **Frutiger Aero** offer alternative appearances; existing saved choices are preserved. Acrylic and Frutiger Aero use Windows transparency; Frutiger Aero adds teal glass gradients and glossy panels. If the effect cannot be changed, the app reports the error and restores the previous glass theme or FH2Mods.
 
-Open **Settings**, select **General** for language or **Appearance** for theme, shop view, and the optional zebra pattern on mod tables. Changes apply immediately and are saved automatically. **About** offers version copying, update checks, GitHub links, community links, credits, and the license. Bug reports open an editable GitHub issue with the app version, operating system, and architecture prefilled. Missing translations fall back to English; mod descriptions, names, logs, and upstream diagnostic details are kept as provided.
+Open **Settings** using the gear at the top right, then select **General** for language or **Appearance** for theme, shop view, and the optional zebra pattern on mod tables. Changes apply immediately and are saved automatically. **About** offers version copying, update checks, GitHub links, community links, credits, and the license. Bug reports open an editable GitHub issue with the app version, operating system, and architecture prefilled. Missing translations fall back to English; mod descriptions, names, logs, and upstream diagnostic details are kept as provided.
 
 Select **Custom** in Appearance to adjust background and panel opacity (0–100%), the accent and background colours, and primary, secondary, success, warning and error text colours. Use a colour picker or enter a six-digit RGB hex value with an optional `#`. Text, images and accents remain opaque. Custom values are applied and saved immediately and remain available when switching themes.
 
@@ -145,7 +191,7 @@ cargo test --target x86_64-pc-windows-msvc
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.6.1` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
+`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.7.0` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
 
 ## Contributing
 

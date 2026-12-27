@@ -86,13 +86,16 @@ fn visible_catalog<'a>(
 ) -> Vec<&'a CatalogMod> {
     catalog
         .iter()
-        .filter(|item| catalog_matches(item, game, needle, category, translator))
+        .filter(|item| catalog_matches(item, game.clone(), needle, category, translator))
         .collect()
 }
 
 fn available_categories(catalog: &[CatalogMod], game: Game) -> Vec<String> {
     let mut categories = std::collections::BTreeMap::new();
-    for item in catalog.iter().filter(|item| item.supports_game(game)) {
+    for item in catalog
+        .iter()
+        .filter(|item| item.supports_game(game.clone()))
+    {
         let category = item.category.trim();
         if !category.is_empty() {
             categories
@@ -295,24 +298,11 @@ fn draw_tile(
         );
     }
     if installed {
-        let center = image_rect.left_top() + egui::vec2(16.0, 16.0);
-        ui.painter().circle_filled(center, 11.0, palette.green);
-        let brightness = u32::from(palette.green.r()) * 299
-            + u32::from(palette.green.g()) * 587
-            + u32::from(palette.green.b()) * 114;
-        let check_color = if brightness >= 150_000 {
-            Color32::BLACK
-        } else {
-            Color32::WHITE
-        };
-        ui.painter().add(egui::Shape::line(
-            vec![
-                center + egui::vec2(-5.0, 0.0),
-                center + egui::vec2(-1.5, 4.0),
-                center + egui::vec2(5.5, -4.0),
-            ],
-            egui::Stroke::new(2.0_f32, check_color),
-        ));
+        super::paint_installed_badge(
+            ui,
+            image_rect.left_top() + egui::vec2(16.0, 16.0),
+            palette.green,
+        );
     }
     let download_id = ui.make_persistent_id(("shop-tile-download", &item.slug));
     let show_download =
@@ -425,7 +415,7 @@ impl App {
 
     pub(super) fn draw_shop(&mut self, ui: &mut egui::Ui) {
         let palette = self.palette();
-        if self.game == Game::Fh3 {
+        if !self.game.supports_shop() {
             ui.label(self.t("The FH2Mods shop is not available for Forza Horizon 3."));
             return;
         }
@@ -458,7 +448,7 @@ impl App {
                 let count = self
                     .catalog
                     .iter()
-                    .filter(|item| item.supports_game(self.game))
+                    .filter(|item| item.supports_game(self.game.clone()))
                     .count();
                 self.translator
                     .format("Loaded {p0} FH2 mods.", &[&count.to_string()])
@@ -476,7 +466,7 @@ impl App {
             if self.selected_catalog.as_ref().is_some_and(|slug| {
                 self.catalog
                     .iter()
-                    .any(|item| &item.slug == slug && item.supports_game(self.game))
+                    .any(|item| &item.slug == slug && item.supports_game(self.game.clone()))
             }) {
                 if ui.button(self.t("Back to shop")).clicked() {
                     self.shop_tile_details = false;
@@ -503,7 +493,7 @@ impl App {
             &mut self.shop_sort,
             &mut self.shop_category,
             &self.catalog,
-            self.game,
+            self.game.clone(),
             &self.translator,
         );
         if self.shop_sort != prior_sort {
@@ -513,7 +503,7 @@ impl App {
             let needle = self.shop_query.trim().to_lowercase();
             let visible = visible_catalog(
                 &self.catalog,
-                self.game,
+                self.game.clone(),
                 &needle,
                 self.shop_category.as_deref(),
                 &self.translator,
@@ -551,7 +541,7 @@ impl App {
             .filter_map(|(index, item)| {
                 catalog_matches(
                     item,
-                    self.game,
+                    self.game.clone(),
                     &needle,
                     self.shop_category.as_deref(),
                     &self.translator,
@@ -609,7 +599,12 @@ impl App {
                                 .get(&item.cover_url)
                                 .map(String::as_str),
                             installed_slugs.contains(&item.slug),
-                            can_install(&item, self.game, self.root.is_some(), self.installing),
+                            can_install(
+                                &item,
+                                self.game.clone(),
+                                self.root.is_some(),
+                                self.installing,
+                            ),
                             palette,
                             &self.translator,
                         );
@@ -672,7 +667,7 @@ impl App {
             .collect();
         let visible = visible_catalog(
             &self.catalog,
-            self.game,
+            self.game.clone(),
             &needle,
             self.shop_category.as_deref(),
             &self.translator,
@@ -682,6 +677,7 @@ impl App {
             return;
         }
         let focus_id = ui.make_persistent_id("shop-table-keyboard-focus");
+        let mut plugin_status = None;
         egui::ScrollArea::vertical()
             .id_salt("shop-list")
             .auto_shrink([false, false])
@@ -713,6 +709,16 @@ impl App {
                         self.zebra_tables_choice && index % 2 == 1,
                         palette,
                     );
+                    response.context_menu(|ui| {
+                        if let Some(message) = super::plugins::draw_plugin_actions(
+                            ui,
+                            &self.plugins.loaded,
+                            "shop_context",
+                            &serde_json::json!({"game": self.game.name(), "root": self.root, "mod": item}),
+                        ) {
+                            plugin_status = Some(message);
+                        }
+                    });
                     if let Some(slug) = table_selection(
                         ui,
                         &response,
@@ -725,6 +731,9 @@ impl App {
                     }
                 }
             });
+        if let Some(message) = plugin_status {
+            self.status = message;
+        }
     }
 
     fn draw_catalog_details(&mut self, ui: &mut egui::Ui) {
@@ -735,7 +744,7 @@ impl App {
             .and_then(|slug| {
                 self.catalog
                     .iter()
-                    .find(|item| &item.slug == slug && item.supports_game(self.game))
+                    .find(|item| &item.slug == slug && item.supports_game(self.game.clone()))
             })
             .cloned();
         let Some(item) = item else {
@@ -909,7 +918,12 @@ impl App {
                         "The catalog page URL is not a trusted FH2Mods HTTPS link.".into();
                 }
             }
-            let can_install = can_install(&item, self.game, self.root.is_some(), self.installing);
+            let can_install = can_install(
+                &item,
+                self.game.clone(),
+                self.root.is_some(),
+                self.installing,
+            );
             if ui
                 .add_enabled_ui(can_install, |ui| {
                     ui.add_sized(
@@ -949,6 +963,24 @@ impl App {
                     self.t("API requirements may be incomplete. Refresh the catalog to retry."),
                 );
             }
+        }
+        let plugin_context =
+            serde_json::json!({"game": self.game.name(), "root": self.root, "mod": item});
+        if let Some(message) = super::plugins::draw_plugin_surface_panels(
+            ui,
+            &self.plugins.loaded,
+            "shop_requirements",
+            &plugin_context,
+        ) {
+            self.status = message;
+        }
+        if let Some(message) = super::plugins::draw_plugin_actions(
+            ui,
+            &self.plugins.loaded,
+            "shop_requirements",
+            &plugin_context,
+        ) {
+            self.status = message;
         }
     }
 }
@@ -1089,7 +1121,14 @@ mod tests {
         };
         let mut draw = |ctx: &egui::Context| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                shop_filters(ui, &mut sort, &mut category, &catalog, game, &translator);
+                shop_filters(
+                    ui,
+                    &mut sort,
+                    &mut category,
+                    &catalog,
+                    game.clone(),
+                    &translator,
+                );
             });
         };
         let output = context.run(input(vec![]), &mut draw);
@@ -1132,14 +1171,28 @@ mod tests {
         game = Game::Fh2FastFurious;
         let _ = context.run(input(vec![]), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                shop_filters(ui, &mut sort, &mut category, &catalog, game, &translator);
+                shop_filters(
+                    ui,
+                    &mut sort,
+                    &mut category,
+                    &catalog,
+                    game.clone(),
+                    &translator,
+                );
             });
         });
         assert_eq!(category, None);
         category = Some("cars".into());
         let _ = context.run(input(vec![]), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                shop_filters(ui, &mut sort, &mut category, &catalog, game, &translator);
+                shop_filters(
+                    ui,
+                    &mut sort,
+                    &mut category,
+                    &catalog,
+                    game.clone(),
+                    &translator,
+                );
             });
         });
         assert_eq!(category.as_deref(), Some("Cars"));
@@ -1150,7 +1203,7 @@ mod tests {
                     &mut sort,
                     &mut category,
                     &catalog[1..],
-                    game,
+                    game.clone(),
                     &translator,
                 );
             });
@@ -1629,6 +1682,36 @@ mod tests {
             2
         );
         assert!(visible_catalog(&catalog, Game::Fh3, "", None, &translator).is_empty());
+    }
+
+    #[test]
+    fn fast_furious_only_mod_is_excluded_from_fh2_shop_and_installation() {
+        let translator = Translator::new("en").unwrap();
+        let catalog = vec![
+            CatalogMod {
+                name: "Fast & Furious Extra Options".into(),
+                category: "FF only".into(),
+                repository: "owner/ff-extra-options".into(),
+                fast_furious_supported: true,
+                games: Some(vec!["fh2-fast-furious".into()]),
+                ..Default::default()
+            },
+            CatalogMod {
+                name: "Shared".into(),
+                games: Some(vec!["fh2".into(), "fh2-fast-furious".into()]),
+                ..Default::default()
+            },
+        ];
+        let fh2 = visible_catalog(&catalog, Game::Fh2, "", None, &translator);
+        assert_eq!(fh2.len(), 1);
+        assert_eq!(fh2[0].name, "Shared");
+        assert!(available_categories(&catalog, Game::Fh2).is_empty());
+        assert_eq!(
+            visible_catalog(&catalog, Game::Fh2FastFurious, "", None, &translator).len(),
+            2
+        );
+        assert!(!can_install(&catalog[0], Game::Fh2, true, false));
+        assert!(can_install(&catalog[0], Game::Fh2FastFurious, true, false));
     }
 
     #[test]

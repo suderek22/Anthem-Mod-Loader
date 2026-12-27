@@ -2,7 +2,7 @@ use crate::core::{Game, atomic_write};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -87,6 +87,13 @@ pub struct Preferences {
     pub language: Option<String>,
     pub theme: String,
     pub custom_theme: CustomTheme,
+    pub font: String,
+    pub disabled_plugins: HashSet<String>,
+    pub plugin_metadata: HashMap<String, crate::plugins::Metadata>,
+    pub plugin_auto_check_updates: HashSet<String>,
+    pub plugin_auto_install_updates: HashSet<String>,
+    pub plugin_auto_update_all: bool,
+    pub pending_plugin_removals: HashMap<String, String>,
     pub zebra_tables: bool,
     pub shop_view: ShopView,
     pub game: Game,
@@ -102,6 +109,13 @@ impl Default for Preferences {
             language: None,
             theme: "fh2mods".into(),
             custom_theme: CustomTheme::default(),
+            font: "default".into(),
+            disabled_plugins: HashSet::new(),
+            plugin_metadata: HashMap::new(),
+            plugin_auto_check_updates: HashSet::new(),
+            plugin_auto_install_updates: HashSet::new(),
+            plugin_auto_update_all: false,
+            pending_plugin_removals: HashMap::new(),
             zebra_tables: false,
             shop_view: ShopView::List,
             game: Game::Fh2,
@@ -142,16 +156,23 @@ impl Preferences {
 
     pub fn installation(&self, game: Game) -> String {
         self.azimuth_paths
-            .get(game.name())
+            .get(&game.storage_key())
             .cloned()
             .filter(|path| !path.is_empty())
-            .unwrap_or_else(|| self.legacy_azimuth_dir.clone())
+            .unwrap_or_else(|| {
+                if matches!(game, Game::Plugin(_)) {
+                    String::new()
+                } else {
+                    self.legacy_azimuth_dir.clone()
+                }
+            })
     }
 
     pub fn set_installation(&mut self, game: Game, path: String) {
-        self.azimuth_paths
-            .insert(game.name().to_owned(), path.clone());
-        self.legacy_azimuth_dir = path;
+        self.azimuth_paths.insert(game.storage_key(), path.clone());
+        if !matches!(game, Game::Plugin(_)) {
+            self.legacy_azimuth_dir = path;
+        }
     }
 
     pub fn record_updated_versions(
@@ -162,7 +183,7 @@ impl Preferences {
     ) {
         for (dll, version) in updates {
             self.mod_overrides
-                .entry(mod_override_key(root, game, dll))
+                .entry(mod_override_key(root, game.clone(), dll))
                 .or_default()
                 .version
                 .clone_from(version);
@@ -183,7 +204,7 @@ pub fn install_state_key(root: &Path, game: Game) -> String {
     let mut input = root.to_string_lossy().replace('/', "\\").to_lowercase();
     if game != Game::Fh2 {
         input.push('|');
-        input.push_str(game.name());
+        input.push_str(&game.storage_key());
     }
     let digest = format!("{:x}", Sha256::digest(input.as_bytes()));
     digest[..24].to_owned()
@@ -232,14 +253,14 @@ fn load_legacy_preferences() -> Result<Option<Preferences>> {
     }
     if let Some(states) = open_optional(&settings, "install_state")? {
         for game in Game::ALL {
-            let path = preferences.installation(game);
+            let path = preferences.installation(game.clone());
             if path.is_empty() {
                 continue;
             }
             let root = Path::new(&path)
                 .canonicalize()
                 .unwrap_or_else(|_| PathBuf::from(&path));
-            let key = install_state_key(&root, game);
+            let key = install_state_key(&root, game.clone());
             let Some(json) = get_optional(&states, &key)? else {
                 continue;
             };
@@ -248,7 +269,7 @@ fn load_legacy_preferences() -> Result<Option<Preferences>> {
             for (dll, fields) in state.mods {
                 let saved = preferences
                     .mod_overrides
-                    .entry(mod_override_key(&root, game, &dll))
+                    .entry(mod_override_key(&root, game.clone(), &dll))
                     .or_default();
                 saved.name = legacy_field(&fields, "name");
                 saved.description = legacy_field(&fields, "description");
@@ -260,7 +281,7 @@ fn load_legacy_preferences() -> Result<Option<Preferences>> {
             for (dll, version) in state.versions {
                 preferences
                     .mod_overrides
-                    .entry(mod_override_key(&root, game, &dll))
+                    .entry(mod_override_key(&root, game.clone(), &dll))
                     .or_default()
                     .version = version;
             }
@@ -336,6 +357,7 @@ fn system_language() -> String {
 pub struct Translator {
     language: String,
     catalog: HashMap<String, Vec<String>>,
+    plugin_catalog: Option<HashMap<String, String>>,
 }
 
 impl Translator {
@@ -388,7 +410,24 @@ impl Translator {
                 }
             }
         }
-        Ok(Self { language, catalog })
+        Ok(Self {
+            language,
+            catalog,
+            plugin_catalog: None,
+        })
+    }
+
+    pub fn for_plugin(language: &str, catalog: &HashMap<String, String>) -> Result<Self> {
+        for (source, translated) in catalog {
+            ensure!(
+                placeholders(translated) == placeholders(source),
+                "Translation placeholders differ for: {source}"
+            );
+        }
+        let mut translator = Self::new("en")?;
+        translator.language = language.to_owned();
+        translator.plugin_catalog = Some(catalog.clone());
+        Ok(translator)
     }
 
     pub fn language(&self) -> &str {
@@ -396,6 +435,13 @@ impl Translator {
     }
 
     pub fn translate(&self, source: &str) -> String {
+        if let Some(catalog) = &self.plugin_catalog {
+            return catalog
+                .get(source)
+                .filter(|value| !value.is_empty())
+                .cloned()
+                .unwrap_or_else(|| source.to_owned());
+        }
         if self.language == "en" {
             return source.to_owned();
         }
@@ -519,6 +565,38 @@ mod tests {
             ] {
                 assert_ne!(translator.translate(key), key, "{language}: {key}");
             }
+        }
+    }
+
+    #[test]
+    fn plugin_automatic_update_check_strings_are_translated() {
+        for (language, _) in LANGUAGES.iter().skip(1) {
+            let translator = Translator::new(language).unwrap();
+            for key in [
+                "Automatically check for updates",
+                "Plugin update check failed: {p0}",
+                "Plugin update failed: {p0}",
+                "Automatically download plugin updates",
+                "Updates are installed after restarting the launcher.",
+                "Downloading plugin update…",
+                "Processing plugin update…",
+                "Plugin update staged. Restart the launcher to install it.",
+                "Disabled plugins are updated after they are enabled.",
+                "Discard staged update",
+                "Staged plugin update discarded.",
+                "The FH2Mods plugin catalog is not available yet.",
+                "Unavailable plugin game",
+                "Open plugins folder",
+                "No built-in loader is available for this plugin game.",
+                "Choose an available game before connecting an installation.",
+            ] {
+                assert_ne!(translator.translate(key), key, "{language}: {key}");
+            }
+            assert!(
+                translator
+                    .format("Plugin update check failed: {p0}", &["reason"])
+                    .contains("reason")
+            );
         }
     }
 
@@ -662,6 +740,44 @@ mod tests {
             "Edit sample.ini"
         );
         assert_eq!(Game::Fh3.name(), "Forza Horizon 3");
+    }
+
+    #[test]
+    fn plugin_settings_have_translations_for_all_supported_languages() {
+        let extra: HashMap<String, Vec<String>> =
+            serde_json::from_slice(include_bytes!("../assets/translations_extra.json")).unwrap();
+        for key in [
+            "Plugins",
+            "Font",
+            "Default",
+            "Unavailable plugin font",
+            "Unavailable plugin theme",
+            "Unavailable plugin language",
+            "Plugins are native code and run with the launcher's permissions.",
+            "Changes to enabled plugins take effect after restarting the launcher.",
+            "Plugin changes take effect after restarting the launcher.",
+            "Restart the launcher to apply plugin changes.",
+            "Checking for plugin updates…",
+            "Open release",
+            "Drop a plugin folder or ZIP here to install.",
+            "Drop one plugin folder or ZIP at a time.",
+            "Drop the folder or ZIP over the Plugins page.",
+            "Open plugin settings first to verify the identity of disabled plugins.",
+            "Installing plugin…",
+            "Installed {p0}. Restart to initialize it.",
+            "Restart to initialize this plugin.",
+            "Restart launcher",
+            "{p0} was installed. Restart now to initialize it?",
+        ] {
+            let translations = &extra[key];
+            assert_eq!(translations.len(), LANGUAGES.len() - 1, "{key}");
+            assert!(
+                translations
+                    .iter()
+                    .all(|translation| !translation.is_empty()),
+                "{key}"
+            );
+        }
     }
 
     #[test]

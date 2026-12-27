@@ -11,13 +11,13 @@ fn catalog_match<'a>(
     catalog: &'a [CatalogMod],
     game: Game,
 ) -> Option<&'a CatalogMod> {
-    if game == Game::Fh3 {
+    if !game.supports_shop() {
         return None;
     }
     let mut matches = catalog.iter().filter(|candidate| {
         let matching_dll =
             !candidate.dll_name.is_empty() && candidate.dll_name.eq_ignore_ascii_case(&item.dll);
-        candidate.supports_game(game)
+        candidate.supports_game(game.clone())
             && !candidate.slug.is_empty()
             && ((!item.slug.is_empty()
                 && candidate.slug.eq_ignore_ascii_case(&item.slug)
@@ -36,7 +36,7 @@ fn installable_missing(
     let mut available: Vec<CatalogMod> = Vec::new();
     let mut unavailable = Vec::new();
     for item in missing {
-        if let Some(candidate) = catalog_match(item, catalog, game) {
+        if let Some(candidate) = catalog_match(item, catalog, game.clone()) {
             if !available
                 .iter()
                 .any(|entry| entry.slug.eq_ignore_ascii_case(&candidate.slug))
@@ -58,7 +58,7 @@ fn link_catalog_mod(
     game: Game,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        game != Game::Fh3 && profile.game == game,
+        game.supports_shop() && profile.game == game,
         "Catalog linking is unavailable for this profile."
     );
     let mut candidates = catalog.iter().filter(|candidate| {
@@ -121,7 +121,7 @@ fn catalog_link_selector(
             let mut candidates: Vec<_> = catalog
                 .iter()
                 .filter(|candidate| {
-                    candidate.supports_game(game)
+                    candidate.supports_game(game.clone())
                         && !candidate.slug.is_empty()
                         && (candidate.dll_name.is_empty()
                             || candidate.dll_name.eq_ignore_ascii_case(dll))
@@ -180,7 +180,7 @@ mod tests {
             dll_name: "sample.dll".into(),
             ..Default::default()
         };
-        assert!(catalog_match(&profile.mods[0], &[item.clone()], profile.game).is_none());
+        assert!(catalog_match(&profile.mods[0], &[item.clone()], profile.game.clone()).is_none());
         assert!(
             link_catalog_mod(
                 &mut profile,
@@ -519,7 +519,7 @@ impl App {
                 .iter_mut()
                 .find(|profile| profile.name == profile_name)
                 .ok_or_else(|| anyhow::anyhow!("Profile no longer exists."))?;
-            link_catalog_mod(profile, dll, slug, &self.catalog, self.game)?;
+            link_catalog_mod(profile, dll, slug, &self.catalog, self.game.clone())?;
             self.persist_profiles(updated)
         })();
         match result {
@@ -541,8 +541,8 @@ impl App {
         let Some(root) = self.root.as_deref() else {
             return;
         };
-        let result =
-            profiles::store_path(root, self.game).and_then(|path| profiles::load_all(&path));
+        let result = profiles::store_path(root, self.game.clone())
+            .and_then(|path| profiles::load_all(&path));
         match result {
             Ok(profiles) => {
                 if profiles.iter().any(|profile| profile.game != self.game) {
@@ -567,7 +567,7 @@ impl App {
             .root
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("Connect an Azimuth installation first"))?;
-        profiles::save_all(&profiles::store_path(root, self.game)?, &profiles)?;
+        profiles::save_all(&profiles::store_path(root, self.game.clone())?, &profiles)?;
         self.profiles = profiles;
         Ok(())
     }
@@ -604,7 +604,7 @@ impl App {
                 let saved = self
                     .prefs
                     .mod_overrides
-                    .get(&mod_override_key(root, self.game, &item.dll_name))
+                    .get(&mod_override_key(root, self.game.clone(), &item.dll_name))
                     .map(|value| value.slug.as_str())
                     .filter(|slug| !slug.is_empty());
                 let slug = saved.or_else(|| {
@@ -613,7 +613,7 @@ impl App {
                 Some((item.dll_name.to_lowercase(), slug.to_owned()))
             })
             .collect();
-        profiles::capture(name, root, self.game, &self.mods, &slugs)
+        profiles::capture(name, root, self.game.clone(), &self.mods, &slugs)
     }
 
     pub(super) fn update_profile(&mut self, name: &str) {
@@ -661,7 +661,7 @@ impl App {
             .iter()
             .map(|item| item.dll.clone())
             .collect();
-        match profiles::apply(root, self.game, profile, &self.mods) {
+        match profiles::apply(root, self.game.clone(), profile, &self.mods) {
             Ok(warnings) => {
                 self.refresh_mods();
                 let mut messages = warnings;
@@ -798,7 +798,7 @@ impl App {
                         if missing.is_empty() {
                             ui.label(self.t("All profile mods are installed."));
                         } else {
-                            let (available, unavailable) = installable_missing(&missing, &self.catalog, self.game);
+                            let (available, unavailable) = installable_missing(&missing, &self.catalog, self.game.clone());
                             ui.horizontal(|ui| {
                                 ui.strong(self.translator.format("Missing mods ({p0})", &[&missing.len().to_string()]));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -817,14 +817,14 @@ impl App {
                                         egui::Label::new(&item.dll).truncate().halign(egui::Align::LEFT),
                                     ).on_hover_text(&item.dll);
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if let Some(candidate) = catalog_match(item, &self.catalog, self.game) {
+                                        if let Some(candidate) = catalog_match(item, &self.catalog, self.game.clone()) {
                                             if ui.add_enabled(!self.installing && self.dialog.is_none(), egui::Button::new(self.t("Install")).min_size(egui::vec2(80.0, 28.0))).clicked() {
                                                 self.dialog = Some(Dialog::ConfirmShop(candidate.clone()));
                                             }
                                         } else {
-                                            if self.game != Game::Fh3 && !self.catalog.is_empty() {
+                                            if self.game.supports_shop() && !self.catalog.is_empty() {
                                                 let selected = ui.add_enabled_ui(!self.installing && self.dialog.is_none(), |ui| {
-                                                    catalog_link_selector(ui, &profile.name, &item.dll, &self.catalog, self.game, &self.translator)
+                                                    catalog_link_selector(ui, &profile.name, &item.dll, &self.catalog, self.game.clone(), &self.translator)
                                                 }).inner;
                                                 if let Some(slug) = selected {
                                                     self.link_profile_mod(&profile.name, &item.dll, &slug);

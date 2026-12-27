@@ -1,5 +1,6 @@
 mod bug_report;
 mod installed;
+mod plugins;
 mod profiles;
 mod settings;
 mod shop;
@@ -244,6 +245,8 @@ enum Tab {
     #[default]
     Installed,
     Shop,
+    Plugins,
+    Plugin,
     Logs,
     Settings,
     Help,
@@ -384,6 +387,8 @@ enum Dialog {
     Overwrite(PendingInstall),
     LocalOverwrite(PendingLocalInstall),
     Uninstall(InstalledMod),
+    RemovePlugin(String, Option<crate::plugins::Metadata>),
+    RestartAfterPluginInstall(String),
     UpdateAll(u64, Vec<(InstalledMod, ReleaseUpdate)>),
     AppUpdate(String),
     ApplyProfile(crate::profiles::Profile),
@@ -401,10 +406,27 @@ enum InstallSource {
     Shop,
 }
 
+fn resolve_saved_game(saved: &Game, plugins: &[crate::plugins::Plugin]) -> Option<Game> {
+    match saved {
+        Game::Plugin(saved) => plugins
+            .iter()
+            .find(|plugin| plugin.metadata.id == saved.plugin_id)
+            .and_then(|plugin| {
+                plugin
+                    .contributions
+                    .games
+                    .iter()
+                    .find(|game| game.id == saved.id)
+                    .map(|game| game.game(&plugin.metadata.id))
+            }),
+        game => Some(game.clone()),
+    }
+}
+
 fn compatible_catalog(catalog: &[CatalogMod], game: Game) -> Vec<CatalogMod> {
     catalog
         .iter()
-        .filter(|item| item.supports_game(game))
+        .filter(|item| item.supports_game(game.clone()))
         .cloned()
         .collect()
 }
@@ -414,7 +436,7 @@ fn install_loader_dll(
     mod_info: &CatalogMod,
     source: InstallSource,
 ) -> Result<Option<(&'static str, &'static str)>> {
-    let loader = loader_definitions(game)
+    let loader = loader_definitions(game.clone())
         .into_iter()
         .find(|(_, _, repo)| repo.eq_ignore_ascii_case(&mod_info.repository));
     match source {
@@ -500,6 +522,20 @@ enum UiEvent {
         ask_before_install: bool,
     },
     AppUpdate(Result<Option<ReleaseUpdate>, String>),
+    PluginUpdateCheck {
+        id: String,
+        automatic: bool,
+        result: Result<Option<ReleaseUpdate>, String>,
+    },
+    PluginUpdateStaged {
+        id: String,
+        result: Result<(), String>,
+    },
+    PluginUpdateDiscarded {
+        id: String,
+        result: Result<(), String>,
+    },
+    PluginInstalled(Result<crate::plugins::Metadata, String>),
     PackagePrepared {
         mod_info: CatalogMod,
         result: Result<PendingInstall, String>,
@@ -549,12 +585,156 @@ fn update_event_is_current(event: &UiEvent, generation: u64) -> bool {
     }
 }
 
+fn navigation_color(selected: bool, palette: colors::Palette, theme: &str) -> Color32 {
+    if selected {
+        if matches!(theme, "steam2003" | "xone" | "x360" | "frutiger_aero") {
+            palette.fg
+        } else {
+            palette.accent
+        }
+    } else {
+        palette.dim
+    }
+}
+
+fn navigation_tab(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+    palette: colors::Palette,
+    theme: &str,
+) -> egui::Response {
+    let color = navigation_color(selected, palette, theme);
+    let response = ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(label).color(color))
+            .frame(false)
+            .min_size(egui::vec2(98.0, 36.0)),
+    );
+    if response.hovered() && response.enabled() {
+        ui.painter().rect_filled(
+            response.rect.shrink2(egui::vec2(2.0, 3.0)),
+            4.0,
+            palette.fg.gamma_multiply(0.09),
+        );
+    }
+    if selected {
+        ui.painter().line_segment(
+            [response.rect.left_bottom(), response.rect.right_bottom()],
+            egui::Stroke::new(2.0_f32, palette.accent),
+        );
+    }
+    response
+}
+
+fn navigation_bar(
+    ui: &mut egui::Ui,
+    settings_selected: bool,
+    settings_label: &str,
+    palette: colors::Palette,
+    theme: &str,
+    tabs: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        let width = (ui.available_width() - 36.0 - ui.spacing().item_spacing.x).max(0.0);
+        egui::ScrollArea::horizontal()
+            .id_salt("navigation-tabs")
+            .max_width(width)
+            .auto_shrink([false, true])
+            .show(ui, tabs);
+
+        let response = ui
+            .add(
+                egui::Button::new("")
+                    .frame(false)
+                    .min_size(egui::vec2(36.0, 36.0)),
+            )
+            .on_hover_text(settings_label);
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                ui.is_enabled(),
+                settings_selected,
+                settings_label,
+            )
+        });
+        if response.hovered() {
+            ui.painter().rect_filled(
+                response.rect.shrink2(egui::vec2(2.0, 3.0)),
+                4.0,
+                palette.fg.gamma_multiply(0.09),
+            );
+        }
+        let color = navigation_color(settings_selected, palette, theme);
+        let center = response.rect.center();
+        let points = (0..32)
+            .map(|index| {
+                let angle = std::f32::consts::TAU * index as f32 / 32.0;
+                let radius = if index % 4 == 0 || index % 4 == 3 {
+                    7.5
+                } else {
+                    10.0
+                };
+                center + egui::vec2(angle.cos(), angle.sin()) * radius
+            })
+            .collect();
+        ui.painter().add(egui::Shape::closed_line(
+            points,
+            egui::Stroke::new(1.7_f32, color),
+        ));
+        ui.painter()
+            .circle_stroke(center, 3.5, egui::Stroke::new(1.7_f32, color));
+        if settings_selected {
+            ui.painter().line_segment(
+                [response.rect.left_bottom(), response.rect.right_bottom()],
+                egui::Stroke::new(2.0_f32, palette.accent),
+            );
+        }
+        response
+    })
+    .inner
+}
+
+fn paint_installed_badge(ui: &egui::Ui, center: egui::Pos2, green: egui::Color32) {
+    ui.painter().circle_filled(center, 11.0, green);
+    let brightness =
+        u32::from(green.r()) * 299 + u32::from(green.g()) * 587 + u32::from(green.b()) * 114;
+    let check_color = if brightness >= 150_000 {
+        egui::Color32::BLACK
+    } else {
+        egui::Color32::WHITE
+    };
+    ui.painter().add(egui::Shape::line(
+        vec![
+            center + egui::vec2(-5.0, 0.0),
+            center + egui::vec2(-1.5, 4.0),
+            center + egui::vec2(5.5, -4.0),
+        ],
+        egui::Stroke::new(2.0_f32, check_color),
+    ));
+}
+
 pub struct App {
     prefs: Preferences,
     translator: Translator,
     root: Option<PathBuf>,
     path_input: String,
     game: Game,
+    missing_plugin_game: Option<String>,
+    plugins: crate::plugins::Discovery,
+    disabled_plugin_settings: HashMap<std::path::PathBuf, Result<crate::plugins::Plugin, String>>,
+    newly_installed_plugins: Vec<crate::plugins::Metadata>,
+    pending_plugin_restart: Option<String>,
+    plugin_updates: HashMap<String, ReleaseUpdate>,
+    plugin_update_pending: HashSet<String>,
+    plugin_update_errors: HashMap<String, String>,
+    plugin_update_installing: HashSet<String>,
+    plugin_updates_staged: HashSet<String>,
+    selected_plugin_tab: Option<(String, String)>,
+    selected_plugin_settings: Option<String>,
+    plugin_query: String,
+    plugin_sort_by_name: bool,
     tab: Tab,
     status: String,
     mods: Vec<InstalledMod>,
@@ -621,7 +801,77 @@ pub struct App {
     last_context: Option<egui::Context>,
 }
 
+#[cfg(windows)]
+fn wait_for_previous_process(pid: u32) -> Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            return Ok(());
+        }
+        return Err(error).context("Could not wait for the previous launcher");
+    }
+    let result = unsafe { WaitForSingleObject(handle, INFINITE) };
+    let wait_error = (result != WAIT_OBJECT_0).then(std::io::Error::last_os_error);
+    unsafe { CloseHandle(handle) };
+    if let Some(error) = wait_error {
+        return Err(error).context("Could not wait for the previous launcher");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn wait_for_previous_process(_pid: u32) -> Result<()> {
+    anyhow::bail!("Restart is only supported on Windows")
+}
+
 pub fn run() -> Result<()> {
+    let mut arguments = std::env::args_os().skip(1);
+    let first = arguments.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("--inspect-plugin")) {
+        let directory = arguments.next().context("Missing plugin directory")?;
+        let output = arguments.next().context("Missing plugin metadata output")?;
+        anyhow::ensure!(
+            arguments.next().is_none(),
+            "Unexpected plugin inspection argument"
+        );
+        let plugin = crate::plugins::load(Path::new(&directory))?;
+        fs::write(output, serde_json::to_vec(&plugin.metadata)?)?;
+        return Ok(());
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--restart-after")) {
+        let pid = arguments
+            .next()
+            .context("Missing previous process ID")?
+            .to_str()
+            .context("Invalid previous process ID")?
+            .parse::<u32>()
+            .context("Invalid previous process ID")?;
+        anyhow::ensure!(arguments.next().is_none(), "Unexpected restart argument");
+        wait_for_previous_process(pid)?;
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--validate-plugin")) {
+        let directory = arguments.next().context("Missing plugin directory")?;
+        let id = arguments.next().context("Missing plugin ID")?;
+        let repository = arguments.next().context("Missing plugin repository")?;
+        let version = arguments.next().context("Missing plugin version")?;
+        anyhow::ensure!(
+            arguments.next().is_none(),
+            "Unexpected plugin validation argument"
+        );
+        return crate::plugin_updates::validate_candidate_identity(
+            Path::new(&directory),
+            id.to_str().context("Plugin ID is not UTF-8")?,
+            repository
+                .to_str()
+                .context("Plugin repository is not UTF-8")?,
+            version.to_str().context("Plugin version is not UTF-8")?,
+        );
+    }
     if std::env::args().any(|argument| argument == "--smoke-test") {
         let translator = Translator::new("en")?;
         anyhow::ensure!(
@@ -688,15 +938,96 @@ pub fn run() -> Result<()> {
 impl App {
     fn new(
         context: &eframe::CreationContext<'_>,
-        prefs: Preferences,
-        translator: Translator,
+        mut prefs: Preferences,
+        mut translator: Translator,
         initial_slug: Option<String>,
         link_receiver: Option<LinkReceiver>,
     ) -> Self {
-        let theme_choice = initialize_theme(&context.egui_ctx, &prefs.theme, &prefs.custom_theme);
-        let font_error = configure_fonts(&context.egui_ctx).err();
-        let game = prefs.game;
-        let path_input = prefs.installation(game);
+        let mut staged = HashSet::new();
+        let plugins = match crate::plugins::plugins_dir().and_then(|path| {
+            let mut errors = Vec::new();
+            if !prefs.pending_plugin_removals.is_empty() {
+                match crate::plugin_updates::staged_ids(&path) {
+                    Ok(staged) => {
+                        let before = prefs.pending_plugin_removals.len();
+                        errors.extend(crate::plugins::apply_pending_removals(
+                            &path, &mut prefs, &staged,
+                        ));
+                        if prefs.pending_plugin_removals.len() != before
+                            && let Err(error) = prefs.save()
+                        {
+                            errors.push(format!("Could not save plugin removals: {error:#}"));
+                        }
+                    }
+                    Err(error) => {
+                        errors.push(format!("Could not check staged plugin updates: {error:#}"));
+                    }
+                }
+            }
+            let mut updates_disabled = prefs.disabled_plugins.clone();
+            updates_disabled.extend(prefs.pending_plugin_removals.keys().cloned());
+            errors.extend(crate::plugin_updates::apply_staged(
+                &path,
+                &updates_disabled,
+            ));
+            let mut discovered = crate::plugins::discover(&path, &prefs.disabled_plugins)?;
+            discovered.errors.extend(errors);
+            match crate::plugin_updates::staged_ids(&path) {
+                Ok(ids) => staged = ids,
+                Err(error) => discovered
+                    .errors
+                    .push(format!("Could not read staged plugin updates: {error:#}")),
+            }
+            Ok(discovered)
+        }) {
+            Ok(plugins) => plugins,
+            Err(error) => crate::plugins::Discovery {
+                loaded: Vec::new(),
+                disabled: Vec::new(),
+                errors: vec![format!("Could not load plugins: {error:#}")],
+            },
+        };
+        let plugin_language = prefs
+            .language
+            .as_ref()
+            .filter(|language| language.starts_with("plugin:"))
+            .cloned();
+        let language_error = plugin_language.as_deref().and_then(|language| {
+            match translator_with_plugins(language, &plugins.loaded) {
+                Ok(selected) => {
+                    translator = selected;
+                    None
+                }
+                Err(error) => Some(error),
+            }
+        });
+        let theme_choice = if prefs.theme.starts_with("plugin:") {
+            configure_theme_with_plugins(
+                &context.egui_ctx,
+                &prefs.theme,
+                &prefs.custom_theme,
+                &plugins.loaded,
+            );
+            prefs.theme.clone()
+        } else {
+            initialize_theme(&context.egui_ctx, &prefs.theme, &prefs.custom_theme)
+        };
+        let font_error =
+            configure_fonts_with_plugins(&context.egui_ctx, &prefs.font, &plugins.loaded).err();
+        if font_error.is_some() {
+            if let Err(error) = configure_fonts(&context.egui_ctx) {
+                eprintln!("Could not restore default fonts: {error:#}");
+            }
+        }
+        let resolved_game = resolve_saved_game(&prefs.game, &plugins.loaded);
+        let game_unavailable = resolved_game.is_none();
+        let missing_plugin_game = game_unavailable.then(|| prefs.game.name().to_owned());
+        let game = resolved_game.unwrap_or_default();
+        let path_input = if game_unavailable {
+            String::new()
+        } else {
+            prefs.installation(game.clone())
+        };
         let root = if path_input.trim().is_empty() {
             None
         } else {
@@ -709,18 +1040,46 @@ impl App {
             }
         };
         let (tx, rx) = mpsc::channel();
-        let language_choice = prefs.preferred_language();
+        let language_choice = plugin_language.unwrap_or_else(|| prefs.preferred_language());
         let zebra_tables_choice = prefs.zebra_tables;
-        let initial_status = match font_error {
-            Some(error) => format!("Could not load system language fonts: {error:#}"),
+        let mut initial_status = match font_error {
+            Some(error) => format!("Could not load selected fonts: {error:#}"),
             None => translator.translate("Choose your Azimuth installation to get started."),
         };
+        if !plugins.errors.is_empty() {
+            initial_status.push_str(" Some plugins could not be loaded; see the Plugins tab.");
+        }
+        if game_unavailable {
+            initial_status.push_str(" The selected plugin game is unavailable; choose a game.");
+        }
+        if let Some(error) = language_error {
+            initial_status.push_str(&format!(" Plugin language unavailable: {error:#}"));
+        }
+        if theme_choice.starts_with("plugin:")
+            && crate::plugins::find_theme(&plugins.loaded, &theme_choice).is_none()
+        {
+            initial_status.push_str(" The selected plugin theme is unavailable.");
+        }
         let mut app = Self {
             prefs,
             translator,
             root,
             path_input,
             game,
+            missing_plugin_game,
+            plugins,
+            plugin_updates: HashMap::new(),
+            plugin_update_pending: HashSet::new(),
+            plugin_update_errors: HashMap::new(),
+            plugin_update_installing: HashSet::new(),
+            plugin_updates_staged: staged,
+            disabled_plugin_settings: HashMap::new(),
+            newly_installed_plugins: Vec::new(),
+            pending_plugin_restart: None,
+            selected_plugin_tab: None,
+            selected_plugin_settings: None,
+            plugin_query: String::new(),
+            plugin_sort_by_name: false,
             tab: Tab::Installed,
             status: initial_status,
             mods: Vec::new(),
@@ -789,6 +1148,7 @@ impl App {
         app.refresh_all();
         app.refresh_catalog();
         app.check_app_update();
+        app.check_automatic_plugin_updates();
         if app.root.is_some() {
             app.check_all_updates(false, false);
         }
@@ -796,7 +1156,9 @@ impl App {
     }
 
     fn palette(&self) -> colors::Palette {
-        if self.active_theme == "custom" {
+        if let Some(theme) = crate::plugins::find_theme(&self.plugins.loaded, &self.active_theme) {
+            colors::Palette::for_custom(&theme.colors)
+        } else if self.active_theme == "custom" {
             colors::Palette::for_custom(&self.prefs.custom_theme)
         } else {
             colors::Palette::for_theme(&self.active_theme)
@@ -875,10 +1237,10 @@ impl App {
             self.mod_health.clear();
             return;
         };
-        match core::list_installed_mods(root, self.game) {
+        match core::list_installed_mods(root, self.game.clone()) {
             Ok(mut mods) => {
                 for item in &mut mods {
-                    let key = mod_override_key(root, self.game, &item.dll_name);
+                    let key = mod_override_key(root, self.game.clone(), &item.dll_name);
                     if let Some(saved) = self.prefs.mod_overrides.get(&key) {
                         if should_apply_saved_name(&item.name, &item.dll_name, &saved.name) {
                             item.name.clone_from(&saved.name);
@@ -901,7 +1263,7 @@ impl App {
                             item.author.clone_from(&saved.author);
                         }
                     }
-                    if self.game != Game::Fh3 {
+                    if self.game.supports_shop() {
                         let matches: Vec<_> = self
                             .catalog
                             .iter()
@@ -972,7 +1334,7 @@ impl App {
             self.game_info = GameInfo::default();
             return;
         };
-        match core::read_game_info(root, self.game) {
+        match core::read_game_info(root, self.game.clone()) {
             Ok(info) => {
                 if let Some(path) = &info.cover_path
                     && let Ok(image) = image::open(path)
@@ -1142,14 +1504,15 @@ impl App {
                 "Wait for the current installation to finish before changing games.".into();
             return;
         }
-        if self.game == game {
+        if self.game == game && self.missing_plugin_game.is_none() {
             return;
         }
         self.invalidate_installation_updates();
         self.profiles_open = false;
-        self.game = game;
-        self.prefs.game = game;
-        self.path_input = self.prefs.installation(game);
+        self.game = game.clone();
+        self.missing_plugin_game = None;
+        self.prefs.game = game.clone();
+        self.path_input = self.prefs.installation(game.clone());
         self.root = if self.path_input.trim().is_empty() {
             None
         } else {
@@ -1167,12 +1530,12 @@ impl App {
             !self
                 .catalog
                 .iter()
-                .any(|item| &item.slug == slug && item.supports_game(game))
+                .any(|item| &item.slug == slug && item.supports_game(game.clone()))
         }) {
             self.selected_catalog = self
                 .catalog
                 .iter()
-                .find(|item| item.supports_game(game))
+                .find(|item| item.supports_game(game.clone()))
                 .map(|item| item.slug.clone());
         }
         if let Err(error) = self.prefs.save() {
@@ -1182,12 +1545,16 @@ impl App {
         if self.root.is_some() {
             self.check_all_updates(false, false);
         }
-        if game == Game::Fh3 {
+        if !game.supports_shop() {
             self.tab = Tab::Installed;
         }
     }
 
     fn connect_installation(&mut self) {
+        if self.missing_plugin_game.is_some() {
+            self.status = self.t("Choose an available game before connecting an installation.");
+            return;
+        }
         if self.installing {
             self.status =
                 "Wait for the current installation to finish before changing paths.".into();
@@ -1200,7 +1567,7 @@ impl App {
                 self.path_input = root.display().to_string();
                 self.root = Some(root);
                 self.prefs
-                    .set_installation(self.game, self.path_input.clone());
+                    .set_installation(self.game.clone(), self.path_input.clone());
                 match self.prefs.save() {
                     Ok(()) => self.status = "Azimuth installation connected.".into(),
                     Err(error) => {
@@ -1249,7 +1616,7 @@ impl App {
             .context("Could not locate local application data")?
             .join("AnthemModLoader")
             .join("install-manifests")
-            .join(install_state_key(root, self.game));
+            .join(install_state_key(root, self.game.clone()));
         Ok(if loaders { base.join("loaders") } else { base })
     }
 
@@ -1277,7 +1644,7 @@ impl App {
                 return;
             }
         };
-        let game = self.game;
+        let game = self.game.clone();
         self.installing = true;
         self.status = self.t("Preparing dropped mod…");
         if !self.worker(move |sender| {
@@ -1335,12 +1702,12 @@ impl App {
             self.status = "An installation is already running.".into();
             return;
         }
-        if self.root.is_none() || !primary.supports_game(self.game) {
+        if self.root.is_none() || !primary.supports_game(self.game.clone()) {
             self.status =
                 self.t("Connect an installation and select a mod supported for this game.");
             return;
         }
-        let catalog = compatible_catalog(&self.catalog, self.game);
+        let catalog = compatible_catalog(&self.catalog, self.game.clone());
         let installed = self.mods.clone();
         let azimuth_version = self.game_info.azimuth_version.clone();
         let generation = self.installation_generation;
@@ -1372,12 +1739,14 @@ impl App {
         }
         if self.root.is_none()
             || primary.is_empty()
-            || primary.iter().any(|item| !item.supports_game(self.game))
+            || primary
+                .iter()
+                .any(|item| !item.supports_game(self.game.clone()))
         {
             self.status = self.t("No available profile mods can be installed.");
             return;
         }
-        let catalog = compatible_catalog(&self.catalog, self.game);
+        let catalog = compatible_catalog(&self.catalog, self.game.clone());
         let installed = self.mods.clone();
         let azimuth_version = self.game_info.azimuth_version.clone();
         let generation = self.installation_generation;
@@ -1485,7 +1854,7 @@ impl App {
             self.status = "Connect an Azimuth installation first.".into();
             return;
         };
-        let loader = match install_loader_dll(self.game, &mod_info, source) {
+        let loader = match install_loader_dll(self.game.clone(), &mod_info, source) {
             Ok(loader) => loader,
             Err(error) => {
                 self.status = format!("{error:#}");
@@ -1508,7 +1877,7 @@ impl App {
                 return;
             }
         };
-        let game = self.game;
+        let game = self.game.clone();
         let allow_fh2_fallback = matches!(source, InstallSource::Shop)
             && !root_loader
             && mod_info.fast_furious_supported;
@@ -1603,7 +1972,7 @@ impl App {
             self.status = "Connect an Azimuth installation first.".into();
             return;
         };
-        let game = self.game;
+        let game = self.game.clone();
         let updates: Vec<_> = updates
             .into_iter()
             .map(|(item, update)| {
@@ -1631,7 +2000,7 @@ impl App {
             for (item, update, allow_fh2_fallback) in updates {
                 let result = (|| -> Result<()> {
                     let mut archive = tempfile::tempfile()?;
-                    let definitions = loader_definitions(game);
+                    let definitions = loader_definitions(game.clone());
                     let required = if item.root_loader {
                         let (dll, _, repository) = definitions
                             .iter()
@@ -1657,8 +2026,11 @@ impl App {
                     } else {
                         &manifest
                     };
-                    let mod_folder =
-                        core::archive_source_folder(&mut archive, game, allow_fh2_fallback)?;
+                    let mod_folder = core::archive_source_folder(
+                        &mut archive,
+                        game.clone(),
+                        allow_fh2_fallback,
+                    )?;
                     core::install_mod_archive_file(
                         &mut archive,
                         &root,
@@ -1667,7 +2039,7 @@ impl App {
                         true,
                         Some(manifest_dir),
                         item.root_loader,
-                        mod_folder,
+                        &mod_folder,
                     )?;
                     Ok(())
                 })();
@@ -1922,16 +2294,15 @@ impl App {
                             self.thumbnail_errors.clear();
                             self.sort_catalog();
                             if self.selected_catalog.as_ref().is_none_or(|slug| {
-                                !self
-                                    .catalog
-                                    .iter()
-                                    .any(|item| &item.slug == slug && item.supports_game(self.game))
+                                !self.catalog.iter().any(|item| {
+                                    &item.slug == slug && item.supports_game(self.game.clone())
+                                })
                             }) {
                                 self.shop_tile_details = false;
                                 self.selected_catalog = self
                                     .catalog
                                     .iter()
-                                    .find(|item| item.supports_game(self.game))
+                                    .find(|item| item.supports_game(self.game.clone()))
                                     .map(|item| item.slug.clone());
                             }
                             self.status = self.translator.format(
@@ -1961,7 +2332,7 @@ impl App {
                                                 .mod_overrides
                                                 .entry(mod_override_key(
                                                     root,
-                                                    self.game,
+                                                    self.game.clone(),
                                                     &item.dll_name,
                                                 ))
                                                 .or_default()
@@ -2117,6 +2488,9 @@ impl App {
                         self.about_update_status = self
                             .translator
                             .format("Version {p0} is available.", &[&update.version]);
+                        if let Some(Dialog::RestartAfterPluginInstall(name)) = &self.dialog {
+                            self.pending_plugin_restart = Some(name.clone());
+                        }
                         self.dialog = Some(Dialog::AppUpdate(update.version));
                     }
                     Ok(None) => {
@@ -2128,6 +2502,85 @@ impl App {
                         self.status = format!("App update check failed: {error}");
                     }
                 },
+                UiEvent::PluginUpdateCheck {
+                    id,
+                    automatic,
+                    result,
+                } => {
+                    self.plugin_update_pending.remove(&id);
+                    match result {
+                        Ok(Some(update)) => {
+                            self.plugin_update_errors.remove(&id);
+                            if !automatic {
+                                self.status =
+                                    format!("Plugin update available: {}.", update.version);
+                            }
+                            self.plugin_updates.insert(id.clone(), update.clone());
+                            if automatic
+                                && (self.prefs.plugin_auto_update_all
+                                    || self.prefs.plugin_auto_install_updates.contains(&id))
+                            {
+                                self.stage_plugin_update(&id, update);
+                            }
+                        }
+                        Ok(None) => {
+                            self.plugin_update_errors.remove(&id);
+                            self.plugin_updates.remove(&id);
+                            if !automatic {
+                                self.status = "Plugin is up to date.".into();
+                            }
+                        }
+                        Err(error) => {
+                            if !automatic {
+                                self.status = format!("Plugin update check failed: {error}");
+                            }
+                            self.plugin_update_errors.insert(id, error);
+                        }
+                    }
+                }
+                UiEvent::PluginUpdateStaged { id, result } => {
+                    self.plugin_update_installing.remove(&id);
+                    match result {
+                        Ok(()) => {
+                            self.plugin_update_errors.remove(&id);
+                            self.plugin_updates_staged.insert(id);
+                            self.status =
+                                self.t("Plugin update staged. Restart the launcher to install it.");
+                        }
+                        Err(error) => {
+                            self.status = format!("Could not stage plugin update: {error}");
+                            self.plugin_update_errors.insert(id, error);
+                        }
+                    }
+                }
+                UiEvent::PluginUpdateDiscarded { id, result } => {
+                    self.plugin_update_installing.remove(&id);
+                    match result {
+                        Ok(()) => {
+                            self.plugin_updates_staged.remove(&id);
+                            self.plugin_update_errors.remove(&id);
+                            self.status = self.t("Staged plugin update discarded.");
+                        }
+                        Err(error) => {
+                            self.status = format!("Could not discard plugin update: {error}");
+                            self.plugin_update_errors.insert(id, error);
+                        }
+                    }
+                }
+                UiEvent::PluginInstalled(result) => {
+                    self.installing = false;
+                    match result {
+                        Ok(metadata) => {
+                            self.status = self.translator.format(
+                                "Installed {p0}. Restart to initialize it.",
+                                &[&metadata.name],
+                            );
+                            self.pending_plugin_restart = Some(metadata.name.clone());
+                            self.newly_installed_plugins.push(metadata);
+                        }
+                        Err(error) => self.status = format!("Could not install plugin: {error}"),
+                    }
+                }
                 UiEvent::DependenciesResolved {
                     generation,
                     primary,
@@ -2197,7 +2650,7 @@ impl App {
                             let dll_name = installed.installed.first().cloned().unwrap_or_default();
                             let metadata_result = if let Some(root) = self.root.as_deref() {
                                 self.prefs.mod_overrides.insert(
-                                    mod_override_key(root, self.game, &dll_name),
+                                    mod_override_key(root, self.game.clone(), &dll_name),
                                     ModOverride {
                                         name: mod_info.name.clone(),
                                         description: mod_info.description.clone(),
@@ -2291,7 +2744,7 @@ impl App {
                     self.installing = false;
                     let save_result = if let Some(root) = self.root.as_deref() {
                         self.prefs
-                            .record_updated_versions(root, self.game, &successes);
+                            .record_updated_versions(root, self.game.clone(), &successes);
                         for (dll, _) in &successes {
                             self.updates.remove(&dll.to_lowercase());
                             self.latest_mods.insert(dll.to_lowercase());
@@ -2401,6 +2854,11 @@ impl App {
     }
 
     fn update_dialog(&mut self) {
+        if self.dialog.is_none()
+            && let Some(name) = self.pending_plugin_restart.take()
+        {
+            self.dialog = Some(Dialog::RestartAfterPluginInstall(name));
+        }
         let Some(dialog) = self.dialog.clone() else {
             return;
         };
@@ -2419,6 +2877,12 @@ impl App {
                 format!("{}: {}", self.t("Mod files already exist"), item.name)
             }
             Dialog::Uninstall(item) => format!("{}: {}", self.t("Uninstall mod"), item.name),
+            Dialog::RemovePlugin(folder, metadata) => format!(
+                "{}: {}",
+                self.t("Remove plugin"),
+                metadata.as_ref().map_or(folder.as_str(), |item| &item.name)
+            ),
+            Dialog::RestartAfterPluginInstall(_) => self.t("Restart launcher"),
             Dialog::UpdateAll(..) => self.t("Update all mods"),
             Dialog::AppUpdate(version) => format!(
                 "{}: {version}",
@@ -2449,7 +2913,14 @@ impl App {
             .show(&self.last_context.clone().unwrap(), |ui| {
                 match &dialog {
                     Dialog::ChooseLoader => {
-                        let loaders = loader_definitions(self.game);
+                        let loaders = loader_definitions(self.game.clone());
+                        if loaders.is_empty() {
+                            ui.label(self.t("No built-in loader is available for this plugin game."));
+                            if ui.button(self.t("Cancel")).clicked() {
+                                answer = Some(false);
+                            }
+                            return;
+                        }
                         self.loader_choice = self.loader_choice.min(loaders.len() - 1);
                         egui::ComboBox::from_id_salt("loader-choice")
                             .selected_text(loaders[self.loader_choice].1)
@@ -2468,7 +2939,7 @@ impl App {
                         });
                     }
                     Dialog::ConfirmLoader(item) | Dialog::ConfirmShop(item) | Dialog::ConfirmLink(item) => {
-                        let destination = if loader_definitions(self.game).iter().any(|(_, _, repo)| repo.eq_ignore_ascii_case(&item.repository)) {
+                        let destination = if loader_definitions(self.game.clone()).iter().any(|(_, _, repo)| repo.eq_ignore_ascii_case(&item.repository)) {
                                 self.root.as_ref().map(|root| root.display().to_string()).unwrap_or_default()
                             } else {
                                 self.root
@@ -2534,6 +3005,34 @@ impl App {
                                 answer = Some(false);
                             }
                             if ui.button(self.t("Uninstall")).clicked() {
+                                answer = Some(true);
+                            }
+                        });
+                    }
+                    Dialog::RemovePlugin(folder, _) => {
+                        ui.label(self.translator.format(
+                            "Remove plugin folder {p0} and all its contents after restart? Settings stored outside the folder are preserved. This cannot be undone.",
+                            &[folder],
+                        ));
+                        ui.horizontal(|ui| {
+                            if ui.button(self.t("Cancel")).clicked() {
+                                answer = Some(false);
+                            }
+                            if ui.button(self.t("Remove")).clicked() {
+                                answer = Some(true);
+                            }
+                        });
+                    }
+                    Dialog::RestartAfterPluginInstall(name) => {
+                        ui.label(self.translator.format(
+                            "{p0} was installed. Restart now to initialize it?",
+                            &[name],
+                        ));
+                        ui.horizontal(|ui| {
+                            if ui.button(self.t("No")).clicked() {
+                                answer = Some(false);
+                            }
+                            if ui.button(self.t("Yes")).clicked() {
                                 answer = Some(true);
                             }
                         });
@@ -2638,15 +3137,17 @@ impl App {
             match dialog {
                 Dialog::ChooseLoader => {
                     if accepted {
-                        let loaders = loader_definitions(self.game);
-                        let (dll, name, repository) =
-                            loaders[self.loader_choice.min(loaders.len() - 1)];
-                        self.dialog = Some(Dialog::ConfirmLoader(CatalogMod {
-                            name: name.to_owned(),
-                            repository: repository.to_owned(),
-                            dll_name: dll.to_owned(),
-                            ..Default::default()
-                        }));
+                        let loaders = loader_definitions(self.game.clone());
+                        if let Some((dll, name, repository)) = loaders.get(self.loader_choice) {
+                            self.dialog = Some(Dialog::ConfirmLoader(CatalogMod {
+                                name: (*name).to_owned(),
+                                repository: (*repository).to_owned(),
+                                dll_name: (*dll).to_owned(),
+                                ..Default::default()
+                            }));
+                        } else {
+                            self.status = "The selected loader is unavailable.".into();
+                        }
                     }
                 }
                 Dialog::ConfirmLoader(item) => {
@@ -2689,6 +3190,32 @@ impl App {
                 Dialog::Uninstall(item) => {
                     if accepted {
                         self.perform_uninstall(item);
+                    }
+                }
+                Dialog::RemovePlugin(folder, metadata) => {
+                    if accepted {
+                        self.schedule_plugin_removal(&folder, metadata.as_ref());
+                    }
+                }
+                Dialog::RestartAfterPluginInstall(name) => {
+                    if accepted {
+                        if self.installing || !self.plugin_update_installing.is_empty() {
+                            self.status = self.t("Wait for the current operation to finish.");
+                            self.dialog = Some(Dialog::RestartAfterPluginInstall(name));
+                            return;
+                        }
+                        let restart = std::env::current_exe().and_then(|executable| {
+                            std::process::Command::new(executable)
+                                .arg("--restart-after")
+                                .arg(std::process::id().to_string())
+                                .spawn()
+                        });
+                        match restart {
+                            Ok(_) => self.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                            Err(error) => {
+                                self.status = format!("Could not restart launcher: {error}")
+                            }
+                        }
                     }
                 }
                 Dialog::UpdateAll(generation, items) => {
@@ -2772,9 +3299,11 @@ impl App {
             Ok(removed) => {
                 self.updates.remove(&item.dll_name.to_lowercase());
                 self.latest_mods.remove(&item.dll_name.to_lowercase());
-                self.prefs
-                    .mod_overrides
-                    .remove(&mod_override_key(root, self.game, &item.dll_name));
+                self.prefs.mod_overrides.remove(&mod_override_key(
+                    root,
+                    self.game.clone(),
+                    &item.dll_name,
+                ));
                 if let Err(error) = self.prefs.save() {
                     self.status =
                         format!("Removed the mod, but could not save preferences: {error:#}");
@@ -2842,50 +3371,69 @@ impl App {
                 self.connect_installation();
             }
         });
-        ui.horizontal(|ui| {
-            for (tab, label) in [
-                (Tab::Installed, self.t("Installed Mods")),
-                (Tab::Shop, self.t("Mods Shop")),
-                (Tab::Logs, self.t("Platform Log")),
-                (Tab::Settings, self.t("Settings")),
-                (Tab::Help, self.t("How to?")),
-            ] {
-                let selected = self.tab == tab;
-                let response = ui.add_enabled(
-                    tab != Tab::Shop || self.game != Game::Fh3,
-                    egui::Button::new(RichText::new(label).color(if selected {
-                        if matches!(
-                            self.active_theme.as_str(),
-                            "steam2003" | "xone" | "x360" | "frutiger_aero"
-                        ) {
-                            palette.fg
-                        } else {
-                            palette.accent
+        let settings_label = self.t("Settings");
+        let theme = self.active_theme.clone();
+        let settings = navigation_bar(
+            ui,
+            self.tab == Tab::Settings,
+            &settings_label,
+            palette,
+            &theme,
+            |ui| {
+                ui.horizontal(|ui| {
+                    for (tab, label) in [
+                        (Tab::Installed, self.t("Installed Mods")),
+                        (Tab::Shop, self.t("Mods Shop")),
+                        (Tab::Plugins, self.t("Plugins")),
+                        (Tab::Logs, self.t("Platform Log")),
+                        (Tab::Help, self.t("How to?")),
+                    ] {
+                        let selected = self.tab == tab;
+                        let response = navigation_tab(
+                            ui,
+                            &label,
+                            selected,
+                            tab != Tab::Shop
+                                || (self.missing_plugin_game.is_none()
+                                    && self.game.supports_shop()),
+                            palette,
+                            &self.active_theme,
+                        );
+                        if response.clicked() {
+                            self.tab = tab;
                         }
-                    } else {
-                        palette.dim
-                    }))
-                    .frame(false)
-                    .min_size(egui::vec2(98.0, 36.0)),
-                );
-                if response.clicked() {
-                    self.tab = tab;
-                }
-                if response.hovered() && response.enabled() {
-                    ui.painter().rect_filled(
-                        response.rect.shrink2(egui::vec2(2.0, 3.0)),
-                        4.0,
-                        palette.fg.gamma_multiply(0.09),
-                    );
-                }
-                if selected {
-                    ui.painter().line_segment(
-                        [response.rect.left_bottom(), response.rect.right_bottom()],
-                        egui::Stroke::new(2.0_f32, palette.accent),
-                    );
-                }
-            }
-        });
+                    }
+                    let plugin_tabs: Vec<_> = self
+                        .plugins
+                        .loaded
+                        .iter()
+                        .flat_map(|plugin| {
+                            plugin.contributions.tabs.iter().map(|tab| {
+                                (
+                                    plugin.metadata.id.clone(),
+                                    tab.id.clone(),
+                                    tab.label.clone(),
+                                )
+                            })
+                        })
+                        .collect();
+                    for (plugin, id, label) in plugin_tabs {
+                        let selected = self.tab == Tab::Plugin
+                            && self.selected_plugin_tab.as_ref()
+                                == Some(&(plugin.clone(), id.clone()));
+                        if navigation_tab(ui, &label, selected, true, palette, &self.active_theme)
+                            .clicked()
+                        {
+                            self.selected_plugin_tab = Some((plugin, id));
+                            self.tab = Tab::Plugin;
+                        }
+                    }
+                });
+            },
+        );
+        if settings.clicked() {
+            self.tab = Tab::Settings;
+        }
         ui.separator();
     }
 
@@ -3034,6 +3582,7 @@ fn draw_ini_text(
 
 fn background_clear_color(theme: &str, window_effect: Option<window_effect::Effect>) -> [f32; 4] {
     if theme == "custom"
+        || theme.starts_with("plugin:")
         || window_effect.is_some_and(|effect| {
             effect != window_effect::Effect::None
                 && effect == window_effect::Effect::for_theme(theme)
@@ -3069,7 +3618,12 @@ impl eframe::App for App {
                     self.status = format!("Could not change window transparency: {error:#}");
                     self.active_theme = previous.theme().into();
                     self.theme_choice.clone_from(&self.active_theme);
-                    configure_selected_theme(context, &self.active_theme, &self.prefs.custom_theme);
+                    configure_theme_with_plugins(
+                        context,
+                        &self.active_theme,
+                        &self.prefs.custom_theme,
+                        &self.plugins.loaded,
+                    );
                     self.window_effect = Some(previous);
                 }
             }
@@ -3181,6 +3735,8 @@ impl eframe::App for App {
                 match self.tab {
                     Tab::Installed => self.draw_installed(ui),
                     Tab::Shop => self.draw_shop(ui),
+                    Tab::Plugins => self.draw_plugins(ui),
+                    Tab::Plugin => self.draw_plugin_tab(ui),
                     Tab::Logs => self.draw_logs(ui),
                     Tab::Settings => self.draw_settings(ui),
                     Tab::Help => self.draw_help(ui),
@@ -3463,7 +4019,7 @@ fn file_drag_position(context: &egui::Context) -> Result<egui::Pos2> {
 }
 
 #[cfg(windows)]
-fn configure_fonts(context: &egui::Context) -> Result<()> {
+fn default_font_definitions() -> Result<egui::FontDefinitions> {
     let fonts_dir =
         PathBuf::from(std::env::var_os("WINDIR").context("WINDIR is not set")?).join("Fonts");
     let mut definitions = egui::FontDefinitions::default();
@@ -3498,12 +4054,90 @@ fn configure_fonts(context: &egui::Context) -> Result<()> {
                 .push(name.to_owned());
         }
     }
-    context.set_fonts(definitions);
-    Ok(())
+    Ok(definitions)
 }
 
 #[cfg(not(windows))]
-fn configure_fonts(_context: &egui::Context) -> Result<()> {
+fn default_font_definitions() -> Result<egui::FontDefinitions> {
+    Ok(egui::FontDefinitions::default())
+}
+
+fn configure_fonts(context: &egui::Context) -> Result<()> {
+    context.set_fonts(default_font_definitions()?);
+    Ok(())
+}
+
+fn configure_fonts_with_plugins(
+    context: &egui::Context,
+    selection: &str,
+    plugins: &[crate::plugins::Plugin],
+) -> Result<()> {
+    let mut definitions = default_font_definitions()?;
+    if selection != "default" {
+        let (plugin, font) = crate::plugins::find_font(plugins, selection)
+            .context("The selected plugin font is not loaded")?;
+        if let Some(builtin) = &font.builtin {
+            let source = match builtin.as_str() {
+                "proportional" => egui::FontFamily::Proportional,
+                "monospace" => egui::FontFamily::Monospace,
+                _ => anyhow::bail!("Unknown builtin font family {builtin}"),
+            };
+            let family = definitions
+                .families
+                .get(&source)
+                .cloned()
+                .context("Builtin font family is unavailable")?;
+            definitions
+                .families
+                .insert(egui::FontFamily::Proportional, family);
+        } else {
+            let file = font.file.as_ref().context("Plugin font has no file")?;
+            let relative = std::path::Path::new(file);
+            anyhow::ensure!(
+                !relative.as_os_str().is_empty()
+                    && relative
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_))),
+                "Plugin font path must be relative to the plugin folder"
+            );
+            let directory = plugin
+                .directory
+                .canonicalize()
+                .context("Could not resolve plugin folder")?;
+            let path = directory
+                .join(relative)
+                .canonicalize()
+                .context("Could not resolve plugin font")?;
+            anyhow::ensure!(
+                path.starts_with(&directory),
+                "Plugin font resolves outside its folder"
+            );
+            let metadata = fs::metadata(&path).context("Could not inspect plugin font")?;
+            anyhow::ensure!(
+                metadata.is_file() && metadata.len() <= 32 * 1024 * 1024,
+                "Plugin font must be a file of at most 32 MiB"
+            );
+            let mut data = Vec::new();
+            fs::File::open(&path)
+                .context("Could not open plugin font")?
+                .take(32 * 1024 * 1024 + 1)
+                .read_to_end(&mut data)
+                .context("Could not read plugin font")?;
+            anyhow::ensure!(data.len() <= 32 * 1024 * 1024, "Plugin font exceeds 32 MiB");
+            ab_glyph::FontRef::try_from_slice(&data)
+                .map_err(|_| anyhow::anyhow!("Plugin font is invalid"))?;
+            let name = "selected-plugin-font".to_owned();
+            definitions
+                .font_data
+                .insert(name.clone(), egui::FontData::from_owned(data).into());
+            definitions
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, name);
+        }
+    }
+    context.set_fonts(definitions);
     Ok(())
 }
 
@@ -3523,6 +4157,53 @@ fn configure_selected_theme(context: &egui::Context, name: &str, custom: &Custom
         configure_theme_palette(context, name, colors::Palette::for_custom(custom), light);
     } else {
         configure_theme(context, name);
+    }
+}
+
+fn configure_theme_with_plugins(
+    context: &egui::Context,
+    name: &str,
+    custom: &CustomTheme,
+    plugins: &[crate::plugins::Plugin],
+) {
+    if let Some(theme) = crate::plugins::find_theme(plugins, name) {
+        let palette = colors::Palette::for_custom(&theme.colors);
+        configure_theme_palette(
+            context,
+            "custom",
+            palette,
+            colors::Palette::custom_background_is_light(&theme.colors),
+        );
+        let mut style = (*context.style()).clone();
+        match theme.layout {
+            crate::plugins::ThemeLayout::Standard => {}
+            crate::plugins::ThemeLayout::Compact => {
+                style.spacing.item_spacing = egui::vec2(4.0, 4.0);
+                style.spacing.button_padding = egui::vec2(8.0, 4.0);
+                style.spacing.interact_size.y = 28.0;
+            }
+            crate::plugins::ThemeLayout::Spacious => {
+                style.spacing.item_spacing = egui::vec2(12.0, 12.0);
+                style.spacing.button_padding = egui::vec2(16.0, 9.0);
+                style.spacing.interact_size.y = 40.0;
+            }
+        }
+        context.set_style(style);
+    } else {
+        configure_selected_theme(context, name, custom);
+    }
+}
+
+fn translator_with_plugins(
+    language: &str,
+    plugins: &[crate::plugins::Plugin],
+) -> Result<Translator> {
+    if language.starts_with("plugin:") {
+        let language_data = crate::plugins::find_language(plugins, language)
+            .context("The selected plugin language is not loaded")?;
+        Translator::for_plugin(language, &language_data.translations)
+    } else {
+        Translator::new(language)
     }
 }
 
@@ -4052,6 +4733,130 @@ mod layout_tests {
     use super::*;
 
     #[test]
+    fn settings_gear_stays_at_right_and_works_when_tabs_overflow() {
+        for (width, tab_count) in [(700.0, 3), (700.0, 12), (250.0, 12)] {
+            let context = egui::Context::default();
+            let selected = std::cell::Cell::new(false);
+            let gear_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+            let tab_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+            let tabs_clip = std::cell::Cell::new(egui::Rect::NOTHING);
+            let palette = colors::Palette::for_theme("fh2mods");
+            let mut draw = |ctx: &egui::Context| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let right = ui.max_rect().right();
+                    let gear =
+                        navigation_bar(ui, selected.get(), "Settings", palette, "fh2mods", |ui| {
+                            tabs_clip.set(ui.clip_rect());
+                            ui.horizontal(|ui| {
+                                for index in 0..tab_count {
+                                    let tab = navigation_tab(
+                                        ui,
+                                        &format!("Tab {index}"),
+                                        !selected.get() && index == 0,
+                                        true,
+                                        palette,
+                                        "fh2mods",
+                                    );
+                                    if index == 0 {
+                                        tab_rect.set(tab.rect);
+                                        if tab.clicked() {
+                                            selected.set(false);
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    assert!((gear.rect.right() - right).abs() < 1.0);
+                    gear_rect.set(gear.rect);
+                    if gear.clicked() {
+                        selected.set(true);
+                    }
+                });
+            };
+            let input = |events| egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 300.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let output = context.run(input(vec![]), &mut draw);
+            assert!(output.shapes.iter().any(|shape| matches!(
+                &shape.shape,
+                egui::Shape::Path(path) if path.points.len() == 32 && path.stroke.color == egui::epaint::ColorMode::Solid(palette.dim)
+            )));
+            assert!(tabs_clip.get().right() <= gear_rect.get().left());
+            for (position, expected) in [
+                (gear_rect.get().center(), true),
+                (tab_rect.get().center(), false),
+            ] {
+                let _ = context.run(input(vec![egui::Event::PointerMoved(position)]), &mut draw);
+                for pressed in [true, false] {
+                    let _ = context.run(
+                        input(vec![egui::Event::PointerButton {
+                            pos: position,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        }]),
+                        &mut draw,
+                    );
+                }
+                assert_eq!(selected.get(), expected);
+                if expected {
+                    let output = context.run(input(vec![]), &mut draw);
+                    assert!(output.shapes.iter().any(|shape| matches!(
+                        &shape.shape,
+                        egui::Shape::Path(path) if path.points.len() == 32 && path.stroke.color == egui::epaint::ColorMode::Solid(palette.accent)
+                    )));
+                }
+            }
+            if tab_count == 12 {
+                let tab_left = tab_rect.get().left();
+                let gear = gear_rect.get();
+                let _ = context.run(
+                    input(vec![
+                        egui::Event::PointerMoved(tab_rect.get().center()),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(-300.0, 0.0),
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]),
+                    &mut draw,
+                );
+                let _ = context.run(input(vec![]), &mut draw);
+                assert!(
+                    tab_rect.get().left() < tab_left,
+                    "width {width}: {} -> {}",
+                    tab_left,
+                    tab_rect.get().left()
+                );
+                assert_eq!(gear_rect.get(), gear);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restart_waits_for_previous_process_to_exit() {
+        let mut child = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Milliseconds 800",
+            ])
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        wait_for_previous_process(child.id()).unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(300));
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
     fn zebra_stripes_only_unselected_data_rows() {
         let palette = colors::Palette::for_theme("fh2mods");
         for (selected, header, striped, expected) in [
@@ -4370,7 +5175,7 @@ mod layout_tests {
     #[test]
     fn loader_installation_is_independent_of_fh2_shop() {
         for game in Game::ALL {
-            for (dll, name, repository) in loader_definitions(game) {
+            for (dll, name, repository) in loader_definitions(game.clone()) {
                 let item = CatalogMod {
                     name: name.into(),
                     repository: repository.into(),
@@ -4379,11 +5184,11 @@ mod layout_tests {
                     ..Default::default()
                 };
                 assert_eq!(
-                    install_loader_dll(game, &item, InstallSource::Loader).unwrap(),
+                    install_loader_dll(game.clone(), &item, InstallSource::Loader).unwrap(),
                     Some((dll, repository))
                 );
                 assert_eq!(
-                    install_loader_dll(game, &item, InstallSource::Shop).is_ok(),
+                    install_loader_dll(game.clone(), &item, InstallSource::Shop).is_ok(),
                     game != Game::Fh3
                 );
             }
@@ -4725,9 +5530,13 @@ mod layout_tests {
         let source = temp.path().join("example.DLL");
         fs::write(&source, b"mod").unwrap();
         for game in [Game::Fh2, Game::Fh2FastFurious, Game::Fh3] {
-            let pending =
-                prepare_local_install(&source, root.clone(), game, temp.path().join("state"))
-                    .unwrap();
+            let pending = prepare_local_install(
+                &source,
+                root.clone(),
+                game.clone(),
+                temp.path().join("state"),
+            )
+            .unwrap();
             assert!(pending.conflicts.is_empty());
             let LocalPackageKind::Dll(name) = &pending.kind else {
                 panic!("expected DLL");
@@ -4744,9 +5553,13 @@ mod layout_tests {
                 fs::read(root.join(game.mods_folder()).join("example.DLL")).unwrap(),
                 b"mod"
             );
-            let conflict =
-                prepare_local_install(&source, root.clone(), game, temp.path().join("state"))
-                    .unwrap();
+            let conflict = prepare_local_install(
+                &source,
+                root.clone(),
+                game.clone(),
+                temp.path().join("state"),
+            )
+            .unwrap();
             assert_eq!(conflict.conflicts, vec!["example.DLL"]);
             drop(conflict);
             assert_eq!(

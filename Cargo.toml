@@ -1,25 +1,34 @@
 [package]
 name = "anthem-mod-loader"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 authors = ["suderek22"]
 description = "Portable companion for Azimuth and the Forza mod platforms"
 build = "build.rs"
 
+[workspace]
+members = ['plugins\calculator', 'plugins\changelog', 'plugins\sdk-rust']
+default-members = ["."]
+resolver = "3"
+
 [dependencies]
+ab_glyph = "0.2"
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+egui_commonmark = { version = "0.20", default-features = false }
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+libloading = "0.8"
 open = "5"
 percent-encoding = "2"
+pulldown-cmark = { version = "0.12", default-features = false }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rfd = "0.15"
 roxmltree = "0.20"
 scraper = "0.22"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"

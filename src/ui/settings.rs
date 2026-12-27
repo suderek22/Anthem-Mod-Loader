@@ -11,6 +11,7 @@ impl App {
         let previous_language = self.language_choice.clone();
         let previous_zebra = self.zebra_tables_choice;
         let previous_custom_theme = self.prefs.custom_theme.clone();
+        let previous_font = self.prefs.font.clone();
         let size = ui.available_size();
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let sidebar = egui::Rect::from_min_size(rect.min, egui::vec2(190.0, rect.height()));
@@ -26,9 +27,16 @@ impl App {
             egui::StrokeKind::Inside,
         );
         let mut navigation = super::pane_ui(ui, sidebar.shrink(8.0));
-        for (index, topic) in ["General", "Appearance", "Integrations", "Updates", "About"]
-            .iter()
-            .enumerate()
+        for (index, topic) in [
+            "General",
+            "Appearance",
+            "Plugins",
+            "Integrations",
+            "Updates",
+            "About",
+        ]
+        .iter()
+        .enumerate()
         {
             let button = egui::Button::new(self.t(topic))
                 .selected(self.settings_topic == index)
@@ -50,6 +58,22 @@ impl App {
             match self.settings_topic {
                 0 => {
                     ui.label(self.t("Language"));
+                    let plugin_languages: Vec<_> = self
+                        .plugins
+                        .loaded
+                        .iter()
+                        .flat_map(|plugin| {
+                            plugin.contributions.languages.iter().map(|language| {
+                                (
+                                    crate::plugins::contribution_id(
+                                        &plugin.metadata.id,
+                                        &language.id,
+                                    ),
+                                    language.label.clone(),
+                                )
+                            })
+                        })
+                        .collect();
                     egui::ComboBox::from_id_salt("language-select")
                         .width((ui.available_width() - 24.0).clamp(0.0, 260.0))
                         .height(460.0)
@@ -57,8 +81,20 @@ impl App {
                             LANGUAGES
                                 .iter()
                                 .find(|(code, _)| *code == self.language_choice)
-                                .map(|(_, label)| *label)
-                                .unwrap_or("English"),
+                                .map(|(_, label)| (*label).to_owned())
+                                .or_else(|| {
+                                    plugin_languages
+                                        .iter()
+                                        .find(|(id, _)| id == &self.language_choice)
+                                        .map(|(_, label)| label.clone())
+                                })
+                                .unwrap_or_else(|| {
+                                    if self.language_choice.starts_with("plugin:") {
+                                        self.t("Unavailable plugin language")
+                                    } else {
+                                        "English".into()
+                                    }
+                                }),
                         )
                         .show_ui(ui, |ui| {
                             for (code, label) in LANGUAGES {
@@ -67,6 +103,9 @@ impl App {
                                     code.to_owned(),
                                     label,
                                 );
+                            }
+                            for (id, label) in &plugin_languages {
+                                ui.selectable_value(&mut self.language_choice, id.clone(), label);
                             }
                         });
                     ui.label(self.t("English is always used when a translation is unavailable."));
@@ -78,6 +117,9 @@ impl App {
                     appearance_scroll_area(ui, |ui| self.draw_appearance_settings(ui));
                 }
                 2 => {
+                    self.draw_plugin_settings(ui);
+                }
+                3 => {
                     ui.heading(self.t("Integrations"));
                     ui.label(self.t("Register fh2mods:// links for this Windows user to open mods in this app. No administrator rights are needed. Register again if you move the portable app. Website download buttons will be added later."));
                     if ui.button(self.t("Register FH2Mods links")).clicked() {
@@ -93,7 +135,7 @@ impl App {
                         }
                     }
                 }
-                3 => {
+                4 => {
                     ui.heading(self.t("Updates"));
                     ui.label(self.t("GitHub updates use public release pages: no token or GitHub CLI is needed. Mod startup checks reuse release data for one hour. Manual checks and the app's startup check fetch fresh data."));
                     if ui.button(self.t("Clear cached GitHub checks")).clicked() {
@@ -109,8 +151,21 @@ impl App {
             }
         }
         let mut preferences_changed = false;
+        if self.prefs.font != previous_font {
+            match super::configure_fonts_with_plugins(
+                ui.ctx(),
+                &self.prefs.font,
+                &self.plugins.loaded,
+            ) {
+                Ok(()) => preferences_changed = true,
+                Err(error) => {
+                    self.prefs.font = previous_font;
+                    self.status = format!("Could not apply plugin font: {error:#}");
+                }
+            }
+        }
         if self.language_choice != previous_language {
-            match crate::settings::Translator::new(&self.language_choice) {
+            match super::translator_with_plugins(&self.language_choice, &self.plugins.loaded) {
                 Ok(translator) => {
                     self.translator = translator;
                     self.prefs.language = Some(self.language_choice.clone());
@@ -138,10 +193,20 @@ impl App {
         }
         if self.theme_choice != self.active_theme {
             self.active_theme.clone_from(&self.theme_choice);
-            super::configure_selected_theme(ui.ctx(), &self.active_theme, &self.prefs.custom_theme);
+            super::configure_theme_with_plugins(
+                ui.ctx(),
+                &self.active_theme,
+                &self.prefs.custom_theme,
+                &self.plugins.loaded,
+            );
             ui.ctx().request_repaint();
         } else if custom_theme_changed && self.active_theme == "custom" {
-            super::configure_selected_theme(ui.ctx(), &self.active_theme, &self.prefs.custom_theme);
+            super::configure_theme_with_plugins(
+                ui.ctx(),
+                &self.active_theme,
+                &self.prefs.custom_theme,
+                &self.plugins.loaded,
+            );
             ui.ctx().request_repaint();
         }
     }
@@ -150,6 +215,19 @@ impl App {
         ui.label(self.t("Theme"));
         let classic_label = self.t("Classic");
         let custom_label = self.t("Custom");
+        let plugin_themes: Vec<_> = self
+            .plugins
+            .loaded
+            .iter()
+            .flat_map(|plugin| {
+                plugin.contributions.themes.iter().map(|theme| {
+                    (
+                        crate::plugins::contribution_id(&plugin.metadata.id, &theme.id),
+                        theme.label.clone(),
+                    )
+                })
+            })
+            .collect();
         egui::ComboBox::from_id_salt("theme-select")
             .width((ui.available_width() - 24.0).clamp(0.0, 260.0))
             .height(390.0)
@@ -162,7 +240,17 @@ impl App {
                 "acrylic" => "Acrylic".into(),
                 "frutiger_aero" => "Frutiger Aero".into(),
                 "custom" => custom_label.clone(),
-                _ => "FH2Mods".into(),
+                id => plugin_themes
+                    .iter()
+                    .find(|(theme, _)| theme == id)
+                    .map(|(_, label)| label.clone())
+                    .unwrap_or_else(|| {
+                        if id.starts_with("plugin:") {
+                            self.t("Unavailable plugin theme")
+                        } else {
+                            "FH2Mods".into()
+                        }
+                    }),
             })
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.theme_choice, "fh2mods".into(), "FH2Mods");
@@ -178,10 +266,49 @@ impl App {
                     "Frutiger Aero",
                 );
                 ui.selectable_value(&mut self.theme_choice, "custom".into(), custom_label);
+                for (id, label) in &plugin_themes {
+                    ui.selectable_value(&mut self.theme_choice, id.clone(), label);
+                }
             });
         if self.theme_choice == "fh2mods" {
             ui.label(self.t("FH2Mods uses the website's midnight surfaces, pink accents, rounded panels and outlined controls."));
         }
+        let plugin_fonts: Vec<_> = self
+            .plugins
+            .loaded
+            .iter()
+            .flat_map(|plugin| {
+                plugin.contributions.fonts.iter().map(|font| {
+                    (
+                        crate::plugins::contribution_id(&plugin.metadata.id, &font.id),
+                        font.label.clone(),
+                    )
+                })
+            })
+            .collect();
+        ui.add_space(8.0);
+        ui.label(self.t("Font"));
+        let selected_font = plugin_fonts
+            .iter()
+            .find(|(id, _)| id == &self.prefs.font)
+            .map(|(_, label)| label.clone())
+            .unwrap_or_else(|| {
+                if self.prefs.font == "default" {
+                    self.t("Default")
+                } else {
+                    self.t("Unavailable plugin font")
+                }
+            });
+        let default_font = self.t("Default");
+        egui::ComboBox::from_id_salt("font-select")
+            .width((ui.available_width() - 24.0).clamp(0.0, 260.0))
+            .selected_text(selected_font)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.prefs.font, "default".into(), default_font);
+                for (id, label) in &plugin_fonts {
+                    ui.selectable_value(&mut self.prefs.font, id.clone(), label);
+                }
+            });
         ui.add_space(8.0);
         let zebra_label = self.t("Zebra pattern for tables");
         ui.checkbox(&mut self.zebra_tables_choice, zebra_label);
