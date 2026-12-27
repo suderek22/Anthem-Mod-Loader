@@ -585,6 +585,18 @@ fn update_event_is_current(event: &UiEvent, generation: u64) -> bool {
     }
 }
 
+fn navigation_color(selected: bool, palette: colors::Palette, theme: &str) -> Color32 {
+    if selected {
+        if matches!(theme, "steam2003" | "xone" | "x360" | "frutiger_aero") {
+            palette.fg
+        } else {
+            palette.accent
+        }
+    } else {
+        palette.dim
+    }
+}
+
 fn navigation_tab(
     ui: &mut egui::Ui,
     label: &str,
@@ -593,15 +605,7 @@ fn navigation_tab(
     palette: colors::Palette,
     theme: &str,
 ) -> egui::Response {
-    let color = if selected {
-        if matches!(theme, "steam2003" | "xone" | "x360" | "frutiger_aero") {
-            palette.fg
-        } else {
-            palette.accent
-        }
-    } else {
-        palette.dim
-    };
+    let color = navigation_color(selected, palette, theme);
     let response = ui.add_enabled(
         enabled,
         egui::Button::new(RichText::new(label).color(color))
@@ -622,6 +626,74 @@ fn navigation_tab(
         );
     }
     response
+}
+
+fn navigation_bar(
+    ui: &mut egui::Ui,
+    settings_selected: bool,
+    settings_label: &str,
+    palette: colors::Palette,
+    theme: &str,
+    tabs: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        let width = (ui.available_width() - 36.0 - ui.spacing().item_spacing.x).max(0.0);
+        egui::ScrollArea::horizontal()
+            .id_salt("navigation-tabs")
+            .max_width(width)
+            .auto_shrink([false, true])
+            .show(ui, tabs);
+
+        let response = ui
+            .add(
+                egui::Button::new("")
+                    .frame(false)
+                    .min_size(egui::vec2(36.0, 36.0)),
+            )
+            .on_hover_text(settings_label);
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                ui.is_enabled(),
+                settings_selected,
+                settings_label,
+            )
+        });
+        if response.hovered() {
+            ui.painter().rect_filled(
+                response.rect.shrink2(egui::vec2(2.0, 3.0)),
+                4.0,
+                palette.fg.gamma_multiply(0.09),
+            );
+        }
+        let color = navigation_color(settings_selected, palette, theme);
+        let center = response.rect.center();
+        let points = (0..32)
+            .map(|index| {
+                let angle = std::f32::consts::TAU * index as f32 / 32.0;
+                let radius = if index % 4 == 0 || index % 4 == 3 {
+                    7.5
+                } else {
+                    10.0
+                };
+                center + egui::vec2(angle.cos(), angle.sin()) * radius
+            })
+            .collect();
+        ui.painter().add(egui::Shape::closed_line(
+            points,
+            egui::Stroke::new(1.7_f32, color),
+        ));
+        ui.painter()
+            .circle_stroke(center, 3.5, egui::Stroke::new(1.7_f32, color));
+        if settings_selected {
+            ui.painter().line_segment(
+                [response.rect.left_bottom(), response.rect.right_bottom()],
+                egui::Stroke::new(2.0_f32, palette.accent),
+            );
+        }
+        response
+    })
+    .inner
 }
 
 fn paint_installed_badge(ui: &egui::Ui, center: egui::Pos2, green: egui::Color32) {
@@ -3299,17 +3371,21 @@ impl App {
                 self.connect_installation();
             }
         });
-        egui::ScrollArea::horizontal()
-            .id_salt("navigation-tabs")
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
+        let settings_label = self.t("Settings");
+        let theme = self.active_theme.clone();
+        let settings = navigation_bar(
+            ui,
+            self.tab == Tab::Settings,
+            &settings_label,
+            palette,
+            &theme,
+            |ui| {
                 ui.horizontal(|ui| {
                     for (tab, label) in [
                         (Tab::Installed, self.t("Installed Mods")),
                         (Tab::Shop, self.t("Mods Shop")),
                         (Tab::Plugins, self.t("Plugins")),
                         (Tab::Logs, self.t("Platform Log")),
-                        (Tab::Settings, self.t("Settings")),
                         (Tab::Help, self.t("How to?")),
                     ] {
                         let selected = self.tab == tab;
@@ -3353,7 +3429,11 @@ impl App {
                         }
                     }
                 });
-            });
+            },
+        );
+        if settings.clicked() {
+            self.tab = Tab::Settings;
+        }
         ui.separator();
     }
 
@@ -4651,6 +4731,112 @@ fn match_catalog<'a>(catalog: &'a [CatalogMod], item: &InstalledMod) -> Option<&
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn settings_gear_stays_at_right_and_works_when_tabs_overflow() {
+        for (width, tab_count) in [(700.0, 3), (700.0, 12), (250.0, 12)] {
+            let context = egui::Context::default();
+            let selected = std::cell::Cell::new(false);
+            let gear_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+            let tab_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+            let tabs_clip = std::cell::Cell::new(egui::Rect::NOTHING);
+            let palette = colors::Palette::for_theme("fh2mods");
+            let mut draw = |ctx: &egui::Context| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let right = ui.max_rect().right();
+                    let gear =
+                        navigation_bar(ui, selected.get(), "Settings", palette, "fh2mods", |ui| {
+                            tabs_clip.set(ui.clip_rect());
+                            ui.horizontal(|ui| {
+                                for index in 0..tab_count {
+                                    let tab = navigation_tab(
+                                        ui,
+                                        &format!("Tab {index}"),
+                                        !selected.get() && index == 0,
+                                        true,
+                                        palette,
+                                        "fh2mods",
+                                    );
+                                    if index == 0 {
+                                        tab_rect.set(tab.rect);
+                                        if tab.clicked() {
+                                            selected.set(false);
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    assert!((gear.rect.right() - right).abs() < 1.0);
+                    gear_rect.set(gear.rect);
+                    if gear.clicked() {
+                        selected.set(true);
+                    }
+                });
+            };
+            let input = |events| egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 300.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let output = context.run(input(vec![]), &mut draw);
+            assert!(output.shapes.iter().any(|shape| matches!(
+                &shape.shape,
+                egui::Shape::Path(path) if path.points.len() == 32 && path.stroke.color == egui::epaint::ColorMode::Solid(palette.dim)
+            )));
+            assert!(tabs_clip.get().right() <= gear_rect.get().left());
+            for (position, expected) in [
+                (gear_rect.get().center(), true),
+                (tab_rect.get().center(), false),
+            ] {
+                let _ = context.run(input(vec![egui::Event::PointerMoved(position)]), &mut draw);
+                for pressed in [true, false] {
+                    let _ = context.run(
+                        input(vec![egui::Event::PointerButton {
+                            pos: position,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        }]),
+                        &mut draw,
+                    );
+                }
+                assert_eq!(selected.get(), expected);
+                if expected {
+                    let output = context.run(input(vec![]), &mut draw);
+                    assert!(output.shapes.iter().any(|shape| matches!(
+                        &shape.shape,
+                        egui::Shape::Path(path) if path.points.len() == 32 && path.stroke.color == egui::epaint::ColorMode::Solid(palette.accent)
+                    )));
+                }
+            }
+            if tab_count == 12 {
+                let tab_left = tab_rect.get().left();
+                let gear = gear_rect.get();
+                let _ = context.run(
+                    input(vec![
+                        egui::Event::PointerMoved(tab_rect.get().center()),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(-300.0, 0.0),
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]),
+                    &mut draw,
+                );
+                let _ = context.run(input(vec![]), &mut draw);
+                assert!(
+                    tab_rect.get().left() < tab_left,
+                    "width {width}: {} -> {}",
+                    tab_left,
+                    tab_rect.get().left()
+                );
+                assert_eq!(gear_rect.get(), gear);
+            }
+        }
+    }
 
     #[cfg(windows)]
     #[test]
