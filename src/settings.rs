@@ -427,6 +427,89 @@ mod tests {
     }
 
     #[test]
+    fn new_shop_settings_and_report_strings_have_all_translations() {
+        let extra: HashMap<String, Vec<String>> =
+            serde_json::from_slice(include_bytes!("../assets/translations_extra.json")).unwrap();
+        let keys = [
+            "Reveal in File Explorer",
+            "Zebra pattern for tables",
+            "Shop view",
+            "List",
+            "Tiles",
+            "Back to shop",
+            "Cover unavailable",
+            "Download unavailable",
+            "Review bug report",
+            "Review and remove sensitive information before copying. Logs are not sent automatically.",
+            "Copy report and open FH2Mods issue",
+            "Copy report and open GitHub issue (FH2Mods unavailable)",
+            "Copy report and open GitHub issue",
+            "GitHub fallback",
+            "Could not save preferences: {p0}",
+            "Could not load translations: {p0}",
+            "Could not open mod folder: {p0}",
+            "Could not change mod state: {p0}",
+            "Mod state saved; it takes effect on the next game start.",
+            "Connect an installation and select a mod supported for this game.",
+            "Could not start thumbnail loader.",
+            "Could not load cover: {p0}",
+            "The FH2Mods shop is not available for Forza Horizon 3.",
+            "Could not open FH2Mods: {p0}",
+            "Checking the FH2Mods website…",
+            "Could not prepare bug report: {p0}",
+            "Report copied, but could not open {p0}: {p1}",
+            "Report copied. Paste and review it in the {p0} issue form.",
+        ];
+        let categories = [
+            "Addons",
+            "Audio",
+            "Camera",
+            "Cameras",
+            "Car Packs",
+            "Cars",
+            "Framework",
+            "Gameplay",
+            "Graphics",
+            "HUD",
+            "Immersion",
+            "Input",
+            "Launchers",
+            "Liveries",
+            "Menu",
+            "Online",
+            "QOL",
+            "QoL",
+            "Radio",
+            "ReShade",
+            "Tools",
+            "Tracks",
+            "Trainer",
+            "Tuning",
+            "Utility",
+            "Visuals",
+        ];
+        for key in keys.iter().chain(categories.iter()) {
+            let translations = extra.get(*key).unwrap_or_else(|| panic!("Missing: {key}"));
+            assert_eq!(translations.len(), LANGUAGES.len() - 1, "{key}");
+            for (index, translation) in translations.iter().enumerate() {
+                assert!(!translation.is_empty(), "{}: {key}", LANGUAGES[index + 1].0);
+            }
+        }
+        for (language, _) in LANGUAGES.iter().skip(1) {
+            let translator = Translator::new(language).unwrap();
+            for key in keys {
+                assert_ne!(translator.translate(key), key, "{language}: {key}");
+            }
+            let message = translator.format(
+                "Report copied, but could not open {p0}: {p1}",
+                &["FH2Mods", "example error"],
+            );
+            assert!(message.contains("FH2Mods") && message.contains("example error"));
+            assert!(!message.contains("{p"));
+        }
+    }
+
+    #[test]
     fn profiles_requirements_and_popularity_have_translations_in_every_language() {
         let extra: HashMap<String, Vec<String>> =
             serde_json::from_slice(include_bytes!("../assets/translations_extra.json")).unwrap();

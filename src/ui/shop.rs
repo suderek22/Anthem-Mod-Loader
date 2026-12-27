@@ -8,12 +8,57 @@ use eframe::egui;
 use egui::{Color32, RichText};
 use url::Url;
 
-fn catalog_matches(item: &CatalogMod, game: Game, needle: &str, category: Option<&str>) -> bool {
+const SHOP_CATEGORIES: &[&str] = &[
+    "Addons",
+    "Audio",
+    "Camera",
+    "Cameras",
+    "Car Packs",
+    "Cars",
+    "Framework",
+    "Gameplay",
+    "Graphics",
+    "HUD",
+    "Immersion",
+    "Input",
+    "Launchers",
+    "Liveries",
+    "Menu",
+    "Online",
+    "QOL",
+    "Radio",
+    "ReShade",
+    "Tools",
+    "Tracks",
+    "Trainer",
+    "Tuning",
+    "Utility",
+    "Visuals",
+];
+
+fn category_label(category: &str, translator: &Translator) -> String {
+    let category = category.trim();
+    if translator.language() == "en" {
+        return category.to_owned();
+    }
+    SHOP_CATEGORIES
+        .iter()
+        .find(|label| label.eq_ignore_ascii_case(category))
+        .map_or_else(|| category.to_owned(), |label| translator.translate(label))
+}
+
+fn catalog_matches(
+    item: &CatalogMod,
+    game: Game,
+    needle: &str,
+    category: Option<&str>,
+    translator: &Translator,
+) -> bool {
     item.supports_game(game)
         && category.is_none_or(|selected| {
             item.category.trim().to_lowercase() == selected.trim().to_lowercase()
         })
-        && format!(
+        && (format!(
             "{} {} {} {} {}",
             item.name,
             item.author,
@@ -27,6 +72,9 @@ fn catalog_matches(item: &CatalogMod, game: Game, needle: &str, category: Option
         )
         .to_lowercase()
         .contains(needle)
+            || category_label(&item.category, translator)
+                .to_lowercase()
+                .contains(needle))
 }
 
 fn visible_catalog<'a>(
@@ -34,10 +82,11 @@ fn visible_catalog<'a>(
     game: Game,
     needle: &str,
     category: Option<&str>,
+    translator: &Translator,
 ) -> Vec<&'a CatalogMod> {
     catalog
         .iter()
-        .filter(|item| catalog_matches(item, game, needle, category))
+        .filter(|item| catalog_matches(item, game, needle, category, translator))
         .collect()
 }
 
@@ -100,11 +149,20 @@ fn shop_filters(
             });
         egui::ComboBox::from_id_salt("shop-category")
             .width(width)
-            .selected_text(selected_category.as_deref().unwrap_or(&all_categories))
+            .selected_text(
+                selected_category
+                    .as_deref()
+                    .map(|category| category_label(category, translator))
+                    .unwrap_or_else(|| all_categories.clone()),
+            )
             .show_ui(ui, |ui| {
                 ui.selectable_value(selected_category, None, all_categories);
                 for category in &categories {
-                    ui.selectable_value(selected_category, Some(category.clone()), category);
+                    ui.selectable_value(
+                        selected_category,
+                        Some(category.clone()),
+                        category_label(category, translator),
+                    );
                 }
             });
     });
@@ -339,7 +397,7 @@ fn draw_tile(
     if let Some(error) = error {
         response
             .clone()
-            .on_hover_text(format!("Could not load cover: {error}"));
+            .on_hover_text(translator.format("Could not load cover: {p0}", &[error]));
     }
     if show_download {
         ui.painter().rect_stroke(
@@ -368,7 +426,7 @@ impl App {
     pub(super) fn draw_shop(&mut self, ui: &mut egui::Ui) {
         let palette = self.palette();
         if self.game == Game::Fh3 {
-            ui.label("The FH2Mods shop is not available for Forza Horizon 3.");
+            ui.label(self.t("The FH2Mods shop is not available for Forza Horizon 3."));
             return;
         }
         let actions = draw_shop_header(
@@ -383,7 +441,9 @@ impl App {
         if actions.open
             && let Err(error) = open::that("https://fh2mods.com/mods")
         {
-            self.status = format!("Could not open FH2Mods: {error}");
+            self.status = self
+                .translator
+                .format("Could not open FH2Mods: {p0}", &[&error.to_string()]);
         }
         if actions.refresh {
             self.refresh_catalog();
@@ -456,6 +516,7 @@ impl App {
                 self.game,
                 &needle,
                 self.shop_category.as_deref(),
+                &self.translator,
             );
             if self
                 .selected_catalog
@@ -488,8 +549,14 @@ impl App {
             .iter()
             .enumerate()
             .filter_map(|(index, item)| {
-                catalog_matches(item, self.game, &needle, self.shop_category.as_deref())
-                    .then_some(index)
+                catalog_matches(
+                    item,
+                    self.game,
+                    &needle,
+                    self.shop_category.as_deref(),
+                    &self.translator,
+                )
+                .then_some(index)
             })
             .collect();
         if visible.is_empty() && !self.catalog.is_empty() {
@@ -608,6 +675,7 @@ impl App {
             self.game,
             &needle,
             self.shop_category.as_deref(),
+            &self.translator,
         );
         if visible.is_empty() && !self.catalog.is_empty() {
             ui.label(self.t("No matching catalog mods."));
@@ -712,7 +780,11 @@ impl App {
                     ui.label(RichText::new(self.t("Loading cover…")).color(palette.dim));
                 } else if let Some(error) = self.cover_errors.get(&item.cover_url) {
                     ui.label(
-                        RichText::new(format!("Could not load cover: {error}")).color(palette.red),
+                        RichText::new(
+                            self.translator
+                                .format("Could not load cover: {p0}", &[error]),
+                        )
+                        .color(palette.red),
                     );
                 } else {
                     ui.label(RichText::new(self.t("No cover available")).color(palette.dim));
@@ -855,7 +927,7 @@ impl App {
         ui.separator();
         ui.strong(self.t("Requirements"));
         if item.requirements.is_empty() && self.requirements_pending.contains(&item.slug) {
-            ui.label("Checking the FH2Mods website…");
+            ui.label(self.t("Checking the FH2Mods website…"));
         } else if item.requirements.is_empty()
             && let Some(error) = self.requirements_errors.get(&item.slug)
         {
@@ -888,6 +960,106 @@ fn nonempty<'a>(value: &'a str, fallback: &'a str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn category_selector_displays_translations_but_filters_with_api_values() {
+        let context = egui::Context::default();
+        let translator = Translator::new("pl").unwrap();
+        let catalog = vec![
+            CatalogMod {
+                name: "Example".into(),
+                category: "Cars".into(),
+                ..Default::default()
+            },
+            CatalogMod {
+                name: "Another".into(),
+                category: "cars".into(),
+                ..Default::default()
+            },
+        ];
+        let mut sort = ShopSort::Newest;
+        let mut category = None;
+        let mut draw = |ctx: &egui::Context| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                shop_filters(
+                    ui,
+                    &mut sort,
+                    &mut category,
+                    &catalog,
+                    Game::Fh2,
+                    &translator,
+                );
+            });
+        };
+        let input = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(920.0, 400.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        for label in ["Wszystkie kategorie", "Samochody"] {
+            let output = context.run(input(vec![]), &mut draw);
+            let position = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label => {
+                        Some(text.pos + text.galley.size() / 2.0)
+                    }
+                    _ => None,
+                })
+                .expect("translated category should be visible");
+            for pressed in [true, false] {
+                let _ = context.run(
+                    input(vec![
+                        egui::Event::PointerMoved(position),
+                        egui::Event::PointerButton {
+                            pos: position,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]),
+                    &mut draw,
+                );
+            }
+        }
+        let output = context.run(input(vec![]), &mut draw);
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == "Samochody")
+        }));
+        drop(draw);
+        assert_eq!(category.as_deref(), Some("Cars"));
+        assert_eq!(
+            visible_catalog(
+                &catalog,
+                Game::Fh2,
+                "samochody",
+                category.as_deref(),
+                &translator
+            )
+            .len(),
+            2
+        );
+        assert_eq!(
+            visible_catalog(
+                &catalog,
+                Game::Fh2,
+                "cars",
+                category.as_deref(),
+                &translator
+            )
+            .len(),
+            2
+        );
+        assert_eq!(category_label("Unknown", &translator), "Unknown");
+        assert_eq!(
+            category_label("QoL", &translator),
+            category_label("QOL", &translator)
+        );
+    }
 
     #[test]
     fn category_selector_is_next_to_sort_and_resets_when_unavailable() {
@@ -1435,6 +1607,7 @@ mod tests {
 
     #[test]
     fn fast_furious_shop_shows_only_supported_search_results() {
+        let translator = Translator::new("en").unwrap();
         let catalog = vec![
             CatalogMod {
                 name: "Supported mod".into(),
@@ -1448,18 +1621,19 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let ff = visible_catalog(&catalog, Game::Fh2FastFurious, "author", None);
+        let ff = visible_catalog(&catalog, Game::Fh2FastFurious, "author", None, &translator);
         assert_eq!(ff.len(), 1);
         assert_eq!(ff[0].name, "Supported mod");
         assert_eq!(
-            visible_catalog(&catalog, Game::Fh2, "author", None).len(),
+            visible_catalog(&catalog, Game::Fh2, "author", None, &translator).len(),
             2
         );
-        assert!(visible_catalog(&catalog, Game::Fh3, "", None).is_empty());
+        assert!(visible_catalog(&catalog, Game::Fh3, "", None, &translator).is_empty());
     }
 
     #[test]
     fn categories_combine_with_game_and_search_and_ignore_empty_or_duplicate_labels() {
+        let translator = Translator::new("en").unwrap();
         let catalog = vec![
             CatalogMod {
                 name: "Roadster".into(),
@@ -1496,15 +1670,26 @@ mod tests {
             ["Cars", "Visuals"]
         );
         assert!(available_categories(&catalog, Game::Fh3).is_empty());
-        let matches = visible_catalog(&catalog, Game::Fh2FastFurious, "alex", Some("CARS"));
+        let matches = visible_catalog(
+            &catalog,
+            Game::Fh2FastFurious,
+            "alex",
+            Some("CARS"),
+            &translator,
+        );
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].name, "Roadster");
         assert_eq!(
-            visible_catalog(&catalog, Game::Fh2, "alex", Some("cars")).len(),
+            visible_catalog(&catalog, Game::Fh2, "alex", Some("cars"), &translator).len(),
             2
         );
-        assert!(visible_catalog(&catalog, Game::Fh2, "lights", Some("Cars")).is_empty());
-        assert!(visible_catalog(&catalog, Game::Fh2, "", Some("Car")).is_empty());
-        assert_eq!(visible_catalog(&catalog, Game::Fh2, "", None).len(), 4);
+        assert!(
+            visible_catalog(&catalog, Game::Fh2, "lights", Some("Cars"), &translator).is_empty()
+        );
+        assert!(visible_catalog(&catalog, Game::Fh2, "", Some("Car"), &translator).is_empty());
+        assert_eq!(
+            visible_catalog(&catalog, Game::Fh2, "", None, &translator).len(),
+            4
+        );
     }
 }

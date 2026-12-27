@@ -766,7 +766,9 @@ impl App {
 
     fn save_preferences(&mut self) {
         if let Err(error) = self.prefs.save() {
-            self.status = format!("Could not save preferences: {error:#}");
+            self.status = self
+                .translator
+                .format("Could not save preferences: {p0}", &[&format!("{error:#}")]);
         }
     }
 
@@ -1292,7 +1294,7 @@ impl App {
         }
         if self.root.is_none() || !primary.supports_game(self.game) {
             self.status =
-                "Connect an installation and select a mod supported for this game.".into();
+                self.t("Connect an installation and select a mod supported for this game.");
             return;
         }
         let catalog = compatible_catalog(&self.catalog, self.game);
@@ -1695,8 +1697,8 @@ impl App {
             });
         }) {
             self.thumbnail_pending.remove(&url);
-            self.thumbnail_errors
-                .insert(url, "Could not start thumbnail loader.".into());
+            let message = self.t("Could not start thumbnail loader.");
+            self.thumbnail_errors.insert(url, message);
         }
     }
 
@@ -1824,7 +1826,9 @@ impl App {
                     match result {
                         Ok(report) => self.bug_report = Some(report),
                         Err(error) => {
-                            self.status = format!("Could not prepare bug report: {error}")
+                            self.status = self
+                                .translator
+                                .format("Could not prepare bug report: {p0}", &[&error]);
                         }
                     }
                 }
@@ -3134,16 +3138,17 @@ impl eframe::App for App {
                 }
             });
         self.draw_ini_editor(context);
+        let translator = &self.translator;
         if let Some(report) = &mut self.bug_report {
             let mut open = true;
             let mut open_fh2mods_issue = false;
             let mut open_github_issue = false;
-            egui::Window::new("Review bug report")
+            egui::Window::new(translator.translate("Review bug report"))
                 .open(&mut open)
                 .default_size([760.0, 560.0])
                 .resizable(true)
                 .show(context, |ui| {
-                    ui.label("Review and remove sensitive information before copying. Logs are not sent automatically.");
+                    ui.label(translator.translate("Review and remove sensitive information before copying. Logs are not sent automatically."));
                     egui::ScrollArea::vertical().max_height(430.0).show(ui, |ui| {
                         ui.add(egui::TextEdit::multiline(&mut report.body).desired_width(f32::INFINITY).desired_rows(22));
                     });
@@ -3154,13 +3159,13 @@ impl eframe::App for App {
                             "Copy report and open GitHub issue (FH2Mods unavailable)"
                         };
                         if ui
-                            .add(egui::Button::new(fh2mods_label).fill(palette.accent))
+                            .add(egui::Button::new(translator.translate(fh2mods_label)).fill(palette.accent))
                             .clicked()
                         {
                             context.copy_text(report.body.clone());
                             open_fh2mods_issue = true;
                         }
-                        if ui.button("Copy report and open GitHub issue").clicked() {
+                        if ui.button(translator.translate("Copy report and open GitHub issue")).clicked() {
                             context.copy_text(report.body.clone());
                             open_github_issue = true;
                         }
@@ -3168,22 +3173,25 @@ impl eframe::App for App {
                 });
             if open_fh2mods_issue {
                 let (url, destination) = if let Some(url) = &report.fh2mods_issue_url {
-                    (url.clone(), "FH2Mods")
+                    (url.clone(), "FH2Mods".to_owned())
                 } else {
                     (
                         format!(
                             "https://github.com/{}/issues/new?labels=bug",
                             report.repository
                         ),
-                        "GitHub fallback",
+                        translator.translate("GitHub fallback"),
                     )
                 };
                 if let Err(error) = open::that(url) {
-                    self.status =
-                        format!("Report copied, but could not open {destination}: {error}");
+                    self.status = translator.format(
+                        "Report copied, but could not open {p0}: {p1}",
+                        &[&destination, &error.to_string()],
+                    );
                 } else {
-                    self.status = format!(
-                        "Report copied. Paste and review it in the {destination} issue form."
+                    self.status = translator.format(
+                        "Report copied. Paste and review it in the {p0} issue form.",
+                        &[&destination],
                     );
                 }
             }
@@ -3193,10 +3201,15 @@ impl eframe::App for App {
                     report.repository
                 );
                 if let Err(error) = open::that(url) {
-                    self.status = format!("Report copied, but could not open GitHub: {error}");
+                    self.status = translator.format(
+                        "Report copied, but could not open {p0}: {p1}",
+                        &["GitHub", &error.to_string()],
+                    );
                 } else {
-                    self.status =
-                        "Report copied. Paste and review it in the GitHub issue form.".into();
+                    self.status = translator.format(
+                        "Report copied. Paste and review it in the {p0} issue form.",
+                        &["GitHub"],
+                    );
                 }
             }
             if !open {

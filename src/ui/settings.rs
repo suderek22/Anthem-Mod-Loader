@@ -170,7 +170,10 @@ impl App {
                 }
                 Err(error) => {
                     self.language_choice = previous_language;
-                    self.status = format!("Could not load translations: {error:#}");
+                    self.status = self.translator.format(
+                        "Could not load translations: {p0}",
+                        &[&format!("{error:#}")],
+                    );
                 }
             }
         }
