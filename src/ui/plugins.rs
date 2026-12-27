@@ -218,7 +218,12 @@ fn plugin_card_header(
             egui::vec2(width, 0.0),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
-                ui.strong(metadata.map_or(folder, |item| &item.name));
+                let name_size = egui::TextStyle::Body.resolve(ui.style()).size * 1.15;
+                ui.label(
+                    egui::RichText::new(metadata.map_or(folder, |item| &item.name))
+                        .size(name_size)
+                        .strong(),
+                );
                 if let Some(metadata) = metadata {
                     ui.label(format!("{} · v{}", metadata.author, metadata.version));
                     ui.label(&metadata.description);

@@ -226,6 +226,19 @@ fn plugin_card_header_has_centered_arrow_large_target_and_separate_actions() {
     let header = header_rect.get();
     assert!(header.height() >= 50.0);
     assert!(header.width() >= 300.0);
+    let text_size = |label: &str| {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.galley.job.sections[0].format.font_id.size)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(text_size("Example") >= text_size("Author · v1.0") * 1.1);
     let badge = output
         .shapes
         .iter()
