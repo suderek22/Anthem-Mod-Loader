@@ -15,7 +15,7 @@ This is a standalone Windows app, not a replacement for Azimuth or an in-game mo
 - Shows dependency requirements and checks for missing, disabled, or outdated dependencies.
 - Saves per-game, per-installation mod profiles with INI settings and imports or exports them as JSON.
 - Offers to install verified required dependencies before installing an FH2Mods catalog mod.
-- Reads platform logs and shows relevant warnings/errors for the selected mod. The Platform Log tab can copy the entire selected log to the clipboard.
+- Reads platform logs and shows relevant warnings/errors for the selected mod. The Platform Log tab can copy the bounded log excerpt to the clipboard.
 - Launches FH2, FH2 F&F, or FH3 directly, or opens the Azimuth launcher.
 
 ## Requirements for the portable EXE
@@ -59,6 +59,8 @@ Use **Install loader** if the platform or Extra Options is missing. Loader downl
 - [FH2 Mod Platform](https://github.com/Trinculo54/fh2-mod-platform): `DWrite.dll`.
 - [Extra Options](https://github.com/RokkuDayo/ForzaHorizon2_ExtraOptions): `winmm.dll`.
 - [FH3 Mod Platform](https://github.com/Levilente/FH3_ModPlatform): `DINPUT8.dll` in current releases. Legacy DWrite installations are recognized when confirmed by the FH3 log.
+
+Recognized root loaders are always downloaded from their official GitHub releases, including when selected in the shop; a catalog-provided package URL is not used for root installation.
 
 Root loaders cannot be disabled through the platform's per-mod switch list. Game covers and version information are read from your local Azimuth data; no game art is bundled.
 
@@ -108,7 +110,7 @@ Open **Settings**, select **General** for language or **Appearance** for theme, 
 
 Startup refreshes the shop, checks installed-mod updates, and checks for a new version of this app. A newer app release offers to open its download page. The current version is shown at bottom right.
 
-GitHub checks use public release pages, not the anonymous REST API release quota, and need no account or CLI. Successful mod checks are cached for one hour; manual checks and the application's own startup check fetch fresh metadata. GitHub can still throttle public requests: the app shows the retry time and respects it across restarts.
+GitHub checks use public release pages, not the anonymous REST API release quota, and need no account or CLI. Successful mod checks are cached for one hour; manual checks and the application's own startup check fetch fresh metadata. GitHub can still throttle public requests: the app shows the retry time and respects it across restarts. Log displays and mod-health checks examine at most the last 2 MiB of a log and indicate when earlier content was omitted.
 
 Use **Settings > Updates > Clear cached GitHub checks** for unwanted or invalid release metadata. This does not remove GitHub's retry delay. **Platform Log**, last-run status, and **How to?** provide more troubleshooting information. A missing log is not proof that a mod initialized successfully.
 

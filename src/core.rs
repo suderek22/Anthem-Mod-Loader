@@ -479,7 +479,7 @@ pub fn list_installed_mods(root: &Path, game: Game) -> Result<Vec<InstalledMod>>
             let legacy = root.join("DWrite.dll");
             let log = mods_dir.join("platform.log");
             let log_mentions_legacy = if log.is_file() {
-                fs::read_to_string(&log)
+                crate::logs::read_log_head(&log)
                     .with_context(|| format!("Could not read FH3 platform log {}", log.display()))?
                     .to_lowercase()
                     .contains("loaded as dwrite.dll")
@@ -494,7 +494,7 @@ pub fn list_installed_mods(root: &Path, game: Game) -> Result<Vec<InstalledMod>>
             let actual_name = dll.file_name().unwrap().to_string_lossy().into_owned();
             let mut version = String::new();
             if dll_name != "winmm.dll" {
-                if let Ok(log) = fs::read_to_string(mods_dir.join("platform.log"))
+                if let Ok(log) = crate::logs::read_log_head(&mods_dir.join("platform.log"))
                     && let Some(capture) = regex::Regex::new(r"FH[23] Mod Platform ([0-9.]+)")
                         .unwrap()
                         .captures(&log)

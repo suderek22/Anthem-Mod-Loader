@@ -350,7 +350,7 @@ fn install_loader_dll(
     game: Game,
     mod_info: &CatalogMod,
     source: InstallSource,
-) -> Result<Option<&'static str>> {
+) -> Result<Option<(&'static str, &'static str)>> {
     let loader = loader_definitions(game)
         .into_iter()
         .find(|(_, _, repo)| repo.eq_ignore_ascii_case(&mod_info.repository));
@@ -369,7 +369,7 @@ fn install_loader_dll(
             );
         }
     }
-    Ok(loader.map(|(dll, _, _)| dll))
+    Ok(loader.map(|(dll, _, repository)| (dll, repository)))
 }
 
 #[derive(Clone)]
@@ -1378,7 +1378,7 @@ impl App {
             root.join(self.game.mods_folder())
         };
         let required_dll = loader
-            .map(str::to_owned)
+            .map(|(dll, _)| dll.to_owned())
             .or_else(|| (!mod_info.dll_name.is_empty()).then(|| mod_info.dll_name.clone()));
         let root_loader = loader.is_some();
         let manifest_dir = match self.manifest_dir(root_loader) {
@@ -1395,7 +1395,12 @@ impl App {
             let result = (|| -> Result<PendingInstall> {
                 let mut archive =
                     tempfile::tempfile().context("Could not create temporary package file")?;
-                if !mod_info.download_url.is_empty() {
+                if let Some((_, repository)) = loader {
+                    let update = github::latest_release(repository, None, true)?
+                        .context("No downloadable ZIP release is available for this loader")?;
+                    github::validate_release_repository(&update.download_url, repository)?;
+                    github::download_release(&update, &mut archive)?
+                } else if !mod_info.download_url.is_empty() {
                     github::download_catalog_asset(&mod_info.download_url, &mut archive)?
                 } else if !mod_info.repository.is_empty() {
                     let update = github::latest_release(&mod_info.repository, None, false)?
@@ -1492,19 +1497,20 @@ impl App {
             for (item, update) in updates {
                 let result = (|| -> Result<()> {
                     let mut archive = tempfile::tempfile()?;
-                    github::download_release(&update, &mut archive)?;
                     let definitions = loader_definitions(game);
                     let required = if item.root_loader {
-                        definitions
+                        let (dll, _, repository) = definitions
                             .iter()
                             .find(|(_, _, repository)| {
                                 repository.eq_ignore_ascii_case(&item.repository)
                             })
-                            .map(|(dll, _, _)| *dll)
-                            .unwrap_or(&item.dll_name)
+                            .context("The installed loader is not recognized for this game")?;
+                        github::validate_release_repository(&update.download_url, repository)?;
+                        *dll
                     } else {
                         &item.dll_name
                     };
+                    github::download_release(&update, &mut archive)?;
                     let target = if item.root_loader {
                         &root
                     } else {
@@ -2700,10 +2706,9 @@ impl App {
                 .clicked()
             {
                 if let Some(path) = &self.log_path {
-                    match fs::read(path) {
-                        Ok(bytes) => {
-                            ui.ctx()
-                                .copy_text(String::from_utf8_lossy(&bytes).into_owned());
+                    match logs::read_log_for_copy(path) {
+                        Ok(text) => {
+                            ui.ctx().copy_text(text);
                             self.status = self.t("Log copied to clipboard.");
                         }
                         Err(error) => {
@@ -3979,7 +3984,7 @@ mod layout_tests {
                 };
                 assert_eq!(
                     install_loader_dll(game, &item, InstallSource::Loader).unwrap(),
-                    Some(dll)
+                    Some((dll, repository))
                 );
                 assert_eq!(
                     install_loader_dll(game, &item, InstallSource::Shop).is_ok(),
@@ -4011,6 +4016,15 @@ mod layout_tests {
             ..Default::default()
         };
         assert!(install_loader_dll(Game::Fh3, &external_url, InstallSource::Loader).is_err());
+        let spoofed_shop_loader = CatalogMod {
+            repository: "Trinculo54/fh2-mod-platform".into(),
+            download_url: "https://drive.google.com/attacker.zip".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            install_loader_dll(Game::Fh2, &spoofed_shop_loader, InstallSource::Shop).unwrap(),
+            Some(("DWrite.dll", "Trinculo54/fh2-mod-platform"))
+        );
     }
 
     #[test]
