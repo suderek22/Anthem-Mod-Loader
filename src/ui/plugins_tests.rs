@@ -91,6 +91,87 @@ fn markdown_renders_formatting_and_filters_unsafe_links() {
 }
 
 #[test]
+fn markdown_list_markers_align_with_text_and_html_is_hidden() {
+    for (height, spacing) in [(28.0, 4.0), (34.0, 8.0), (40.0, 12.0)] {
+        let context = egui::Context::default();
+        let output = context.run(plugin_test_input(vec![]), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.style_mut().spacing.interact_size.y = height;
+                ui.style_mut().spacing.item_spacing.y = spacing;
+                draw_markdown(
+                    ui,
+                    concat!(
+                        "## Highlights\n\n- First item\n\n- New `config.ini` file\n\n",
+                        "<img src=\"https://example.com/image.png\" />\n\n",
+                        "Normal <b>text</b> and <https://example.com>"
+                    ),
+                );
+            });
+        });
+        let circles: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Circle(circle) => Some(circle.center),
+                _ => None,
+            })
+            .collect();
+        for (index, label) in ["First item", "New "].iter().enumerate() {
+            let text = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == *label => Some(text),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(
+                (circles[index].y - (text.pos.y + text.galley.size().y / 2.0)).abs() < 3.0,
+                "{label}: marker {:?}, text {:?}",
+                circles[index],
+                text.pos
+            );
+        }
+        let rendered: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !rendered
+                .iter()
+                .any(|text| text.contains("<img") || text.contains("<b>") || text.contains("</b>"))
+        );
+        assert!(rendered.iter().any(|text| text.contains("text")));
+        assert!(
+            rendered
+                .iter()
+                .any(|text| text.contains("https://example.com"))
+        );
+    }
+}
+
+#[test]
+fn markdown_html_stripping_preserves_text_code_and_autolinks() {
+    let input = "Before <b>bold</b> and <https://example.com>\n\n\
+<div title=\"a > b\">Visible text</div>\n\n\
+<!-- hidden comment -->\n\n\
+<img\n src=\"https://example.com/image.png\" />\n\n\
+`<tag>` and 1 < 2\n\n```html\n<img src=\"sample\">\n```";
+    let stripped = strip_markdown_html(input);
+    assert!(stripped.contains("Before bold and <https://example.com>"));
+    assert!(stripped.contains("Visible text"));
+    assert!(stripped.contains("`<tag>` and 1 < 2"));
+    assert!(stripped.contains("```html\n<img src=\"sample\">\n```"));
+    assert!(!stripped.contains("hidden comment"));
+    assert!(!stripped.contains("example.com/image.png"));
+    assert!(!stripped.contains("<div"));
+}
+
+#[test]
 fn markdown_link_clicks_only_open_safe_urls() {
     for (destination, allowed) in [
         ("https://example.com/notes", true),

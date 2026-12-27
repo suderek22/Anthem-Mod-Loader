@@ -62,7 +62,8 @@ its threads have stopped, including when a plugin is unloaded.
 
 The `markdown` widget takes a `text` string and renders CommonMark formatting,
 including hyperlinks. Only HTTP and HTTPS links without embedded credentials
-can be opened. HTML is shown as text, not executed. This widget requires a
+can be opened. Raw HTML tags and comments are skipped rather than rendered;
+surrounding text and code examples remain visible. This widget requires a
 launcher build that supports it.
 
 Action surfaces are `installed_toolbar`, `installed_game`, `installed_detail`,
@@ -82,6 +83,10 @@ spacing and installed-mod pane proportions.
 Languages contain `id`, `label`, and a `translations` object mapping English
 strings to translated strings. Missing entries fall back to English; format
 placeholders such as `{p0}` must be preserved.
+These contributions add launcher languages; plugin-generated labels and widget
+text are not automatically translated, and the selected launcher language is
+not currently passed to plugins. Plugins can provide and persist their own
+language choice as described in the creation guide.
 
 Fonts contain `id`, `label`, and either `file` (a relative path to a TTF/OTF
 file in the plugin folder) or `builtin` (`monospace` or `proportional`). Font

@@ -175,14 +175,87 @@ fn remove_unsafe_markdown_links(commands: &mut Vec<egui::OutputCommand>, start: 
     rejected
 }
 
+fn strip_markdown_html(text: &str) -> String {
+    #[derive(Default)]
+    enum HtmlState {
+        #[default]
+        Text,
+        Tag(Option<char>),
+        Comment,
+    }
+
+    // Match egui_commonmark's parser options so HTML spans exclude code and links.
+    let options = pulldown_cmark::Options::ENABLE_TABLES
+        | pulldown_cmark::Options::ENABLE_TASKLISTS
+        | pulldown_cmark::Options::ENABLE_STRIKETHROUGH
+        | pulldown_cmark::Options::ENABLE_FOOTNOTES
+        | pulldown_cmark::Options::ENABLE_DEFINITION_LIST;
+    let mut result = String::with_capacity(text.len());
+    let mut last = 0;
+    let mut state = HtmlState::default();
+    for (event, range) in pulldown_cmark::Parser::new_ext(text, options).into_offset_iter() {
+        if matches!(
+            event,
+            pulldown_cmark::Event::Html(_) | pulldown_cmark::Event::InlineHtml(_)
+        ) {
+            result.push_str(&text[last..range.start]);
+            let mut chars = text[range.clone()].chars().peekable();
+            while let Some(ch) = chars.next() {
+                match &mut state {
+                    HtmlState::Text if ch == '<' => {
+                        if chars.clone().take(3).collect::<String>() == "!--" {
+                            chars.next();
+                            chars.next();
+                            chars.next();
+                            state = HtmlState::Comment;
+                        } else {
+                            state = HtmlState::Tag(None);
+                        }
+                    }
+                    HtmlState::Text => result.push(ch),
+                    HtmlState::Tag(quote) => {
+                        if ch == '\n' || ch == '\r' {
+                            result.push(ch);
+                        }
+                        if *quote == Some(ch) {
+                            *quote = None;
+                        } else if quote.is_none() {
+                            if ch == '"' || ch == '\'' {
+                                *quote = Some(ch);
+                            } else if ch == '>' {
+                                state = HtmlState::Text;
+                            }
+                        }
+                    }
+                    HtmlState::Comment => {
+                        if ch == '\n' || ch == '\r' {
+                            result.push(ch);
+                        }
+                        if ch == '-' && chars.clone().take(2).collect::<String>() == "->" {
+                            chars.next();
+                            chars.next();
+                            state = HtmlState::Text;
+                        }
+                    }
+                }
+            }
+            last = range.end;
+        }
+    }
+    result.push_str(&text[last..]);
+    result
+}
+
 fn draw_markdown(ui: &mut egui::Ui, text: &str) -> bool {
     let start = ui.ctx().output(|output| output.commands.len());
     ui.scope(|ui| {
         ui.style_mut().url_in_tooltip = true;
+        // Larger launcher interaction sizes misalign list markers with their text.
+        ui.spacing_mut().interact_size.y = ui.text_style_height(&egui::TextStyle::Body);
         let mut cache = egui_commonmark::CommonMarkCache::default();
         egui_commonmark::CommonMarkViewer::new()
             .explicit_image_uri_scheme(true)
-            .show(ui, &mut cache, text);
+            .show(ui, &mut cache, &strip_markdown_html(text));
     });
     ui.ctx()
         .output_mut(|output| remove_unsafe_markdown_links(&mut output.commands, start))

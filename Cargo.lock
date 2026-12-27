@@ -110,6 +110,7 @@ dependencies = [
  "libloading",
  "open",
  "percent-encoding",
+ "pulldown-cmark",
  "raw-window-handle",
  "regex",
  "reqwest",
