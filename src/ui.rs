@@ -1412,7 +1412,10 @@ impl App {
                 return;
             }
         };
-        let mod_folder = self.game.mods_folder().to_owned();
+        let game = self.game;
+        let allow_fh2_fallback = matches!(source, InstallSource::Shop)
+            && !root_loader
+            && mod_info.fast_furious_supported;
         self.installing = true;
         self.status = format!("Downloading {} package…", mod_info.name);
         if !self.worker(move |sender| {
@@ -1436,6 +1439,8 @@ impl App {
                     anyhow::bail!("This catalog entry has no usable package or GitHub repository.")
                 }
                 core::validate_installation_directory(&root, &target_dir)?;
+                let mod_folder =
+                    core::archive_source_folder(&mut archive, game, allow_fh2_fallback)?.to_owned();
                 let conflicts = core::archive_conflicts_file(
                     &mut archive,
                     &target_dir,
@@ -1503,6 +1508,15 @@ impl App {
             return;
         };
         let game = self.game;
+        let updates: Vec<_> = updates
+            .into_iter()
+            .map(|(item, update)| {
+                let allow_fh2_fallback = !item.root_loader
+                    && match_catalog(&self.catalog, &item)
+                        .is_some_and(|catalog| catalog.fast_furious_supported);
+                (item, update, allow_fh2_fallback)
+            })
+            .collect();
         let manifest = match self.manifest_dir(false) {
             Ok(path) => path,
             Err(error) => {
@@ -1518,7 +1532,7 @@ impl App {
         self.worker(move |sender| {
             let mut successes = Vec::new();
             let mut failures = Vec::new();
-            for (item, update) in updates {
+            for (item, update, allow_fh2_fallback) in updates {
                 let result = (|| -> Result<()> {
                     let mut archive = tempfile::tempfile()?;
                     let definitions = loader_definitions(game);
@@ -1547,6 +1561,8 @@ impl App {
                     } else {
                         &manifest
                     };
+                    let mod_folder =
+                        core::archive_source_folder(&mut archive, game, allow_fh2_fallback)?;
                     core::install_mod_archive_file(
                         &mut archive,
                         &root,
@@ -1555,7 +1571,7 @@ impl App {
                         true,
                         Some(manifest_dir),
                         item.root_loader,
-                        game.mods_folder(),
+                        mod_folder,
                     )?;
                     Ok(())
                 })();
