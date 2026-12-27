@@ -1685,6 +1685,36 @@ mod tests {
     }
 
     #[test]
+    fn fast_furious_only_mod_is_excluded_from_fh2_shop_and_installation() {
+        let translator = Translator::new("en").unwrap();
+        let catalog = vec![
+            CatalogMod {
+                name: "Fast & Furious Extra Options".into(),
+                category: "FF only".into(),
+                repository: "owner/ff-extra-options".into(),
+                fast_furious_supported: true,
+                games: Some(vec!["fh2-fast-furious".into()]),
+                ..Default::default()
+            },
+            CatalogMod {
+                name: "Shared".into(),
+                games: Some(vec!["fh2".into(), "fh2-fast-furious".into()]),
+                ..Default::default()
+            },
+        ];
+        let fh2 = visible_catalog(&catalog, Game::Fh2, "", None, &translator);
+        assert_eq!(fh2.len(), 1);
+        assert_eq!(fh2[0].name, "Shared");
+        assert!(available_categories(&catalog, Game::Fh2).is_empty());
+        assert_eq!(
+            visible_catalog(&catalog, Game::Fh2FastFurious, "", None, &translator).len(),
+            2
+        );
+        assert!(!can_install(&catalog[0], Game::Fh2, true, false));
+        assert!(can_install(&catalog[0], Game::Fh2FastFurious, true, false));
+    }
+
+    #[test]
     fn categories_combine_with_game_and_search_and_ignore_empty_or_duplicate_labels() {
         let translator = Translator::new("en").unwrap();
         let catalog = vec![

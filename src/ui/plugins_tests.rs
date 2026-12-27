@@ -187,6 +187,105 @@ fn plugin_test_input(events: Vec<egui::Event>) -> egui::RawInput {
     }
 }
 
+#[test]
+fn plugin_card_header_has_centered_arrow_large_target_and_separate_actions() {
+    let context = egui::Context::default();
+    let header_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+    let settings_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+    let settings_clicked = std::cell::Cell::new(false);
+    let open = std::cell::Cell::new(false);
+    let metadata = crate::plugins::Metadata {
+        id: "example".into(),
+        name: "Example".into(),
+        author: "Author".into(),
+        version: "1.0".into(),
+        repository: String::new(),
+        description: "A plugin description.".into(),
+    };
+    let green = egui::Color32::from_rgb(50, 180, 90);
+    let mut draw = |ctx: &egui::Context| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ctx,
+                egui::Id::new("card-test"),
+                false,
+            );
+            let response =
+                plugin_card_header(ui, &mut state, "example", Some(&metadata), green, |ui| {
+                    let _ = ui.button("Disable");
+                    let settings = ui.button("Settings");
+                    settings_rect.set(settings.rect);
+                    settings_clicked.set(settings_clicked.get() || settings.clicked());
+                });
+            header_rect.set(response.rect);
+            open.set(state.is_open());
+            state.store(ctx);
+        });
+    };
+    let output = context.run(plugin_test_input(vec![]), &mut draw);
+    let header = header_rect.get();
+    assert!(header.height() >= 50.0);
+    assert!(header.width() >= 300.0);
+    let badge = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Circle(circle) if circle.fill == green => Some(circle.center),
+            _ => None,
+        })
+        .unwrap();
+    assert!((12.0..40.0).contains(&(settings_rect.get().left() - badge.x)));
+    let arrow = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Path(path) if path.points.len() == 3 => {
+                Some(egui::Rect::from_points(&path.points))
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!((arrow.center().y - header.center().y).abs() < 1.0);
+
+    for (position, expected) in [
+        (egui::pos2(header.left() + 8.0, header.bottom() - 3.0), true),
+        (egui::pos2(header.right() - 8.0, header.center().y), false),
+    ] {
+        for pressed in [true, false] {
+            let _ = context.run(
+                plugin_test_input(vec![
+                    egui::Event::PointerMoved(position),
+                    egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]),
+                &mut draw,
+            );
+        }
+        assert_eq!(open.get(), expected);
+    }
+    let position = settings_rect.get().center();
+    for pressed in [true, false] {
+        let _ = context.run(
+            plugin_test_input(vec![
+                egui::Event::PointerMoved(position),
+                egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            &mut draw,
+        );
+    }
+    assert!(settings_clicked.get());
+    assert!(!open.get());
+}
+
 fn click_plugin_text(context: &egui::Context, draw: &mut impl FnMut(&egui::Context), label: &str) {
     let output = context.run(plugin_test_input(vec![]), &mut *draw);
     let position = output

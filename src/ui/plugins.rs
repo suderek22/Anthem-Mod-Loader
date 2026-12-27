@@ -202,6 +202,65 @@ fn load_disabled_plugin_settings(
     }
 }
 
+fn plugin_card_header(
+    ui: &mut egui::Ui,
+    state: &mut egui::collapsing_header::CollapsingState,
+    folder: &str,
+    metadata: Option<&crate::plugins::Metadata>,
+    badge_color: egui::Color32,
+    actions: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let mut badge_left = ui.max_rect().right();
+    let row = ui.horizontal(|ui| {
+        ui.allocate_space(egui::vec2(32.0, 0.0));
+        let width = (ui.available_width() - 230.0).max(60.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.strong(metadata.map_or(folder, |item| &item.name));
+                if let Some(metadata) = metadata {
+                    ui.label(format!("{} · v{}", metadata.author, metadata.version));
+                    ui.label(&metadata.description);
+                }
+            },
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            actions(ui);
+            let (badge, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+            badge_left = badge.left();
+            super::paint_installed_badge(ui, badge.center(), badge_color);
+        });
+    });
+    let rect = row.response.rect;
+    let clickable = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(badge_left.max(rect.left()), rect.bottom()),
+    );
+    let response = ui.interact(clickable, state.id().with("header"), egui::Sense::click());
+    if response.clicked() {
+        state.toggle(ui);
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::CollapsingHeader,
+            ui.is_enabled(),
+            state.is_open(),
+            metadata.map_or(folder, |item| &item.name),
+        )
+    });
+    let icon = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 16.0, rect.center().y),
+        egui::Vec2::splat(ui.spacing().icon_width),
+    );
+    egui::collapsing_header::paint_default_icon(
+        ui,
+        state.openness(ui.ctx()),
+        &response.clone().with_new_rect(icon),
+    );
+    response
+}
+
 pub(super) fn draw_plugin_actions(
     ui: &mut egui::Ui,
     plugins: &[Plugin],
@@ -883,38 +942,18 @@ impl App {
                 .any(|item| item.id == folder);
             ui.group(|ui| {
                 ui.set_min_width(ui.available_width());
-                let state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
                     ui.ctx(),
                     ui.make_persistent_id(("plugin-card", &folder)),
                     false,
                 );
-                let mut name_clicked = false;
-                let mut header = state.show_header(ui, |ui| {
-                    let (badge, _) =
-                        ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
-                    super::paint_installed_badge(ui, badge.center(), self.palette().green);
-                    let width = (ui.available_width() - 230.0).max(120.0);
-                    name_clicked = ui
-                        .allocate_ui_with_layout(
-                            egui::vec2(width, 0.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.strong(
-                                    metadata.as_ref().map_or(folder.as_str(), |item| &item.name),
-                                );
-                                if let Some(metadata) = metadata.as_ref() {
-                                    ui.label(format!(
-                                        "{} · v{}",
-                                        metadata.author, metadata.version
-                                    ));
-                                    ui.label(&metadata.description);
-                                }
-                            },
-                        )
-                        .response
-                        .interact(egui::Sense::click())
-                        .clicked();
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                plugin_card_header(
+                    ui,
+                    &mut state,
+                    &folder,
+                    metadata.as_ref(),
+                    self.palette().green,
+                    |ui| {
                         if pending {
                             if ui.button(self.t("Cancel removal")).clicked() {
                                 self.cancel_plugin_removal(&folder);
@@ -936,12 +975,9 @@ impl App {
                                 self.tab = Tab::Settings;
                             }
                         }
-                    });
-                });
-                if name_clicked {
-                    header.toggle();
-                }
-                header.body_unindented(|ui| {
+                    },
+                );
+                state.show_body_unindented(ui, |ui| {
                     ui.separator();
                     if pending {
                         ui.label(self.t("Plugin will be removed after restarting the launcher."));

@@ -70,10 +70,20 @@ pub struct CatalogMod {
     pub downloads: Option<u64>,
     #[serde(default)]
     pub fast_furious_supported: bool,
+    #[serde(default)]
+    pub games: Option<Vec<String>>,
 }
 
 impl CatalogMod {
     pub fn supports_game(&self, game: Game) -> bool {
+        if let Some(games) = &self.games {
+            let id = match game {
+                Game::Fh2 => "fh2",
+                Game::Fh2FastFurious => "fh2-fast-furious",
+                Game::Fh3 | Game::Plugin(_) => return false,
+            };
+            return games.iter().any(|entry| entry.eq_ignore_ascii_case(id));
+        }
         match game {
             Game::Fh2 => true,
             Game::Fh2FastFurious => self.fast_furious_supported,
@@ -198,10 +208,10 @@ fn repository_from_source(source: &str) -> String {
         .unwrap_or_default()
 }
 
-fn map_mod(item: &Value) -> Option<CatalogMod> {
+fn map_mod(item: &Value) -> Result<Option<CatalogMod>> {
     let name = text(item, &["title", "name", "display_name"]);
     if name.is_empty() {
-        return None;
+        return Ok(None);
     }
     let source_url = text(
         item,
@@ -219,7 +229,21 @@ fn map_mod(item: &Value) -> Option<CatalogMod> {
         .unwrap_or_default()
         .to_owned();
     let owner = item.get("owner").unwrap_or(&Value::Null);
-    Some(CatalogMod {
+    let games = match item.get("games") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(games)) => Some(
+            games
+                .iter()
+                .map(|game| {
+                    game.as_str()
+                        .map(str::to_owned)
+                        .context("FH2Mods returned an invalid game tag")
+                })
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        Some(_) => bail!("FH2Mods returned invalid game tags for {name}"),
+    };
+    Ok(Some(CatalogMod {
         name,
         description: text(item, &["summary", "description"]),
         version: text(item, &["version", "latest_version", "tag_name"]),
@@ -253,11 +277,20 @@ fn map_mod(item: &Value) -> Option<CatalogMod> {
         },
         source_url,
         downloads: item.pointer("/downloads/total").and_then(Value::as_u64),
-        fast_furious_supported: item
-            .get("fastFuriousSupported")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-    })
+        fast_furious_supported: games.as_ref().map_or_else(
+            || {
+                item.get("fastFuriousSupported")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            },
+            |games| {
+                games
+                    .iter()
+                    .any(|game| game.eq_ignore_ascii_case("fh2-fast-furious"))
+            },
+        ),
+        games,
+    }))
 }
 
 fn client(allowed_hosts: &'static [&'static str]) -> Result<Client> {
@@ -385,7 +418,7 @@ pub fn fetch_catalog(url: &str) -> Result<Vec<CatalogMod>> {
         let payload = request_page(&client, &page_url(&parsed, page))?;
         let items = items_from_payload(&payload)?;
         for item in &items {
-            let Some(mod_info) = map_mod(item) else {
+            let Some(mod_info) = map_mod(item)? else {
                 continue;
             };
             if !mod_info.slug.is_empty() && !slugs.insert(mod_info.slug.to_lowercase()) {
@@ -672,11 +705,13 @@ mod tests {
         assert!(
             download_count(&serde_json::json!({"data": {"downloads": {"total": -1}}})).is_err()
         );
-        let catalog =
-            map_mod(&serde_json::json!({"title": "Example", "downloads": {"total": 42}})).unwrap();
+        let catalog = map_mod(&serde_json::json!({"title": "Example", "downloads": {"total": 42}}))
+            .unwrap()
+            .unwrap();
         assert_eq!(catalog.downloads, Some(42));
         assert_eq!(
             map_mod(&serde_json::json!({"title": "Example"}))
+                .unwrap()
                 .unwrap()
                 .downloads,
             None
@@ -728,7 +763,7 @@ mod tests {
             "category": "Cars",
             "requirements": [{"id": "azimuth", "name": "Azimuth", "minimumVersion": "1.2.0"}]
         });
-        let catalog = map_mod(&item).unwrap();
+        let catalog = map_mod(&item).unwrap().unwrap();
         assert_eq!(catalog.author, "Display Author");
         assert_eq!(catalog.repository, "owner/project");
         assert_eq!(catalog.category, "Cars");
@@ -746,11 +781,53 @@ mod tests {
                 "title": "Example",
                 "fastFuriousSupported": value
             }))
+            .unwrap()
             .unwrap();
             assert!(item.supports_game(Game::Fh2));
             assert_eq!(item.supports_game(Game::Fh2FastFurious), supported);
             assert!(!item.supports_game(Game::Fh3));
         }
+    }
+
+    #[test]
+    fn catalog_game_tags_override_legacy_compatibility() {
+        for (games, legacy, fh2, ff) in [
+            (serde_json::json!(["fh2"]), true, true, false),
+            (serde_json::json!(["fh2-fast-furious"]), false, false, true),
+            (
+                serde_json::json!(["fh2", "fh2-fast-furious"]),
+                false,
+                true,
+                true,
+            ),
+            (serde_json::json!([]), true, false, false),
+            (serde_json::json!(["future-game"]), true, false, false),
+        ] {
+            let item = map_mod(&serde_json::json!({
+                "title": "Example", "games": games, "fastFuriousSupported": legacy
+            }))
+            .unwrap()
+            .unwrap();
+            assert_eq!(item.supports_game(Game::Fh2), fh2);
+            assert_eq!(item.supports_game(Game::Fh2FastFurious), ff);
+            assert_eq!(item.fast_furious_supported, ff);
+            assert!(!item.supports_game(Game::Fh3));
+        }
+        for games in [serde_json::json!("invalid"), serde_json::json!(["fh2", 1])] {
+            assert!(map_mod(&serde_json::json!({"title": "Example", "games": games})).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the live FH2Mods service"]
+    fn live_catalog_excludes_fast_furious_only_mod_from_fh2() {
+        let catalog = fetch_catalog(DEFAULT_REGISTRY_URL).unwrap();
+        let item = catalog
+            .iter()
+            .find(|item| item.slug == "fast-furious-extra-options")
+            .expect("Fast & Furious Extra Options is missing from the catalog");
+        assert!(!item.supports_game(Game::Fh2));
+        assert!(item.supports_game(Game::Fh2FastFurious));
     }
 
     #[test]
