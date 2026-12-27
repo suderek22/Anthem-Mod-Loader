@@ -14,7 +14,11 @@ impl App {
         );
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let sidebar = egui::Rect::from_min_size(rect.min, egui::vec2(190.0, rect.height()));
-        ui.painter().rect_filled(sidebar, 14.0, palette.panel);
+        if self.active_theme == "frutiger_aero" {
+            super::paint_aero_panel(ui, sidebar);
+        } else {
+            ui.painter().rect_filled(sidebar, 14.0, palette.panel);
+        }
         ui.painter().rect_stroke(
             sidebar,
             14.0,
@@ -26,11 +30,11 @@ impl App {
             .iter()
             .enumerate()
         {
+            let button = egui::Button::new(self.t(topic))
+                .selected(self.settings_topic == index)
+                .corner_radius(9.0);
             if navigation
-                .add_sized(
-                    [navigation.available_width(), 37.0],
-                    egui::Button::new(self.t(topic)).selected(self.settings_topic == index),
-                )
+                .add_sized([navigation.available_width(), 37.0], button)
                 .clicked()
             {
                 self.settings_topic = index;

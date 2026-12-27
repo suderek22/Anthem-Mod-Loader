@@ -1,4 +1,4 @@
-use crate::core::atomic_write;
+use crate::core::{PACKAGE_DOWNLOAD_LIMIT, atomic_write};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Local, Utc};
 use percent_encoding::percent_decode_str;
@@ -9,14 +9,22 @@ use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 pub const RELEASE_CACHE_SECONDS: u64 = 60 * 60;
+const CATALOG_DOWNLOAD_HOSTS: &[&str] = &[
+    "fh2mods.com",
+    "www.fh2mods.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "drive.google.com",
+    "drive.usercontent.google.com",
+];
 const RESPONSE_LIMIT: u64 = 5 * 1024 * 1024;
-const ARCHIVE_LIMIT: u64 = 200 * 1024 * 1024;
 const EXTRA_OPTIONS_REPOSITORY: &str = "RokkuDayo/ForzaHorizon2_ExtraOptions";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -414,6 +422,24 @@ pub fn latest_release(
     )
 }
 
+fn copy_package(
+    source: impl Read,
+    output: &mut impl Write,
+    content_length: Option<u64>,
+    description: &str,
+) -> Result<()> {
+    ensure!(
+        !content_length.is_some_and(|length| length > PACKAGE_DOWNLOAD_LIMIT),
+        "{description} is larger than the 512 MiB per-package download limit."
+    );
+    let copied = std::io::copy(&mut source.take(PACKAGE_DOWNLOAD_LIMIT + 1), output)?;
+    ensure!(
+        copied <= PACKAGE_DOWNLOAD_LIMIT,
+        "{description} is larger than the 512 MiB per-package download limit."
+    );
+    Ok(())
+}
+
 pub fn download_release(update: &ReleaseUpdate, output: &mut File) -> Result<()> {
     let url = Url::parse(&update.download_url).context("Invalid GitHub release URL")?;
     ensure!(
@@ -426,7 +452,7 @@ pub fn download_release(update: &ReleaseUpdate, output: &mut File) -> Result<()>
             "objects.githubusercontent.com",
             "release-assets.githubusercontent.com",
         ],
-        Duration::from_secs(45),
+        Duration::from_secs(600),
     )?;
     let response = client
         .get(url)
@@ -434,19 +460,144 @@ pub fn download_release(update: &ReleaseUpdate, output: &mut File) -> Result<()>
         .send()
         .context("Could not download the release asset")?;
     let response = check_status(response)?;
-    if response
-        .content_length()
-        .is_some_and(|length| length > ARCHIVE_LIMIT)
-    {
-        bail!("The release archive is larger than the 200 MiB safety limit.");
-    }
-    let mut limited = response.take(ARCHIVE_LIMIT + 1);
-    let copied = std::io::copy(&mut limited, &mut *output)?;
-    ensure!(
-        copied <= ARCHIVE_LIMIT,
-        "The release archive is larger than the 200 MiB safety limit."
-    );
+    let length = response.content_length();
+    copy_package(response, &mut *output, length, "The release archive")?;
     output.sync_all()?;
+    Ok(())
+}
+
+fn drive_download_url(url: &Url) -> Result<Option<Url>> {
+    if url.host_str() != Some("drive.google.com") {
+        return Ok(None);
+    }
+    let id = if let Some(path) = url.path().strip_prefix("/file/d/") {
+        path.split('/').next().map(str::to_owned)
+    } else if matches!(url.path(), "/uc" | "/open") {
+        url.query_pairs()
+            .find(|(key, _)| key == "id")
+            .map(|(_, value)| value.into_owned())
+    } else {
+        None
+    }
+    .context("Unsupported Google Drive link; use a public file share link")?;
+    ensure!(
+        !id.is_empty()
+            && id.len() <= 256
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
+        "Invalid Google Drive file identifier."
+    );
+    let mut download = Url::parse_with_params(
+        "https://drive.usercontent.google.com/download",
+        &[("id", id.as_str()), ("export", "download")],
+    )?;
+    if let Some((_, key)) = url.query_pairs().find(|(name, _)| name == "resourcekey") {
+        download.query_pairs_mut().append_pair("resourcekey", &key);
+    }
+    Ok(Some(download))
+}
+
+fn drive_confirmation_url(html: &str, source: &Url) -> Result<Url> {
+    let document = Html::parse_document(html);
+    let text = document
+        .root_element()
+        .text()
+        .collect::<String>()
+        .to_ascii_lowercase();
+    ensure!(
+        !text.contains("infected") && !text.contains("malware") && !text.contains("abusive"),
+        "Google Drive has flagged this file as unsafe; download was refused."
+    );
+    let form_selector = Selector::parse("form#download-form").unwrap();
+    let input_selector = Selector::parse("input[type=hidden]").unwrap();
+    let form = document.select(&form_selector).next().context(
+        "Google Drive did not provide a public download. The file may be private, quota-limited, or require sign-in.",
+    )?;
+    ensure!(
+        form.value()
+            .attr("method")
+            .unwrap_or("get")
+            .eq_ignore_ascii_case("get"),
+        "Unsupported Google Drive download confirmation method."
+    );
+    let mut url = source.join(
+        form.value()
+            .attr("action")
+            .context("Missing Google Drive download action")?,
+    )?;
+    ensure!(
+        url.scheme() == "https"
+            && url.host_str() == Some("drive.usercontent.google.com")
+            && url.path() == "/download"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port_or_known_default() == Some(443),
+        "Unsupported Google Drive download confirmation destination."
+    );
+    let mut fields = Vec::new();
+    for input in form.select(&input_selector) {
+        let name = input
+            .value()
+            .attr("name")
+            .context("Missing Google Drive confirmation field name")?;
+        let value = input.value().attr("value").unwrap_or_default();
+        ensure!(
+            matches!(name, "id" | "export" | "confirm" | "uuid" | "resourcekey")
+                && value.len() <= 1024
+                && !fields.iter().any(|(key, _)| key == name),
+            "Unsupported Google Drive confirmation field."
+        );
+        fields.push((name.to_owned(), value.to_owned()));
+    }
+    let requested = source
+        .query_pairs()
+        .find(|(key, _)| key == "id")
+        .map(|(_, id)| id.into_owned())
+        .context("Missing requested Google Drive file identifier")?;
+    ensure!(
+        fields
+            .iter()
+            .any(|(key, value)| key == "id" && value == &requested)
+            && fields
+                .iter()
+                .any(|(key, value)| key == "confirm" && !value.is_empty()),
+        "Google Drive confirmation does not match the requested file."
+    );
+    url.set_query(None);
+    url.query_pairs_mut().extend_pairs(fields);
+    Ok(url)
+}
+
+fn wrap_drive_dll(output: &mut File, disposition: &str) -> Result<()> {
+    let name = Regex::new(r#"(?i)(?:^|;)\s*filename="([^"]+)""#)
+        .unwrap()
+        .captures(disposition)
+        .map(|capture| capture[1].to_owned())
+        .context("Google Drive DLL download has no supported filename")?;
+    ensure!(
+        Path::new(&name)
+            .file_name()
+            .is_some_and(|part| part == name.as_str())
+            && !name.contains(['/', '\\', ':'])
+            && !name.chars().any(char::is_control)
+            && name.to_ascii_lowercase().ends_with(".dll")
+            && output.metadata()?.len() <= 200 * 1024 * 1024,
+        "Invalid Google Drive DLL filename or DLL exceeds 200 MiB."
+    );
+    let mut snapshot = tempfile::tempfile()?;
+    output.seek(SeekFrom::Start(0))?;
+    std::io::copy(output, &mut snapshot)?;
+    snapshot.seek(SeekFrom::Start(0))?;
+    output.set_len(0)?;
+    output.seek(SeekFrom::Start(0))?;
+    let mut zip = zip::ZipWriter::new(&mut *output);
+    zip.start_file(
+        name,
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+    )?;
+    std::io::copy(&mut snapshot, &mut zip)?;
+    zip.finish()?;
     Ok(())
 }
 
@@ -454,52 +605,246 @@ pub fn download_catalog_asset(url: &str, output: &mut File) -> Result<()> {
     let url = Url::parse(url).context("Catalog package URL is invalid")?;
     ensure!(url.scheme() == "https", "Catalog packages must use HTTPS.");
     let host = url.host_str().context("Catalog package URL has no host")?;
-    let allowed = [
-        "fh2mods.com",
-        "www.fh2mods.com",
-        "github.com",
-        "objects.githubusercontent.com",
-        "release-assets.githubusercontent.com",
-    ];
     ensure!(
-        allowed.contains(&host),
+        CATALOG_DOWNLOAD_HOSTS.contains(&host),
         "Catalog package URL uses an unsupported host."
     );
-    let client = redirect_client(
-        &[
-            "fh2mods.com",
-            "www.fh2mods.com",
-            "github.com",
-            "objects.githubusercontent.com",
-            "release-assets.githubusercontent.com",
-        ],
-        Duration::from_secs(45),
-    )?;
-    let response = client
-        .get(url)
-        .header(USER_AGENT, crate::USER_AGENT)
-        .send()
-        .context("Could not download the catalog package")?;
-    let response = check_status(response)?;
-    if response
-        .content_length()
-        .is_some_and(|length| length > ARCHIVE_LIMIT)
-    {
-        bail!("The catalog package is larger than the 200 MiB safety limit.");
+    let client = redirect_client(CATALOG_DOWNLOAD_HOSTS, Duration::from_secs(600))?;
+    let mut url = drive_download_url(&url)?.unwrap_or(url);
+    for _ in 0..4 {
+        let mut response = client
+            .get(url.clone())
+            .header(USER_AGENT, crate::USER_AGENT)
+            .send()
+            .context("Could not download the catalog package")?;
+        let drive = matches!(
+            response.url().host_str(),
+            Some("drive.google.com" | "drive.usercontent.google.com")
+        );
+        if !drive {
+            let response = check_status(response)?;
+            let length = response.content_length();
+            copy_package(response, &mut *output, length, "The catalog package")?;
+            output.sync_all()?;
+            return Ok(());
+        }
+        ensure!(
+            response.status().is_success(),
+            "Google Drive download returned HTTP {}. The public file may be unavailable or quota-limited.",
+            response.status().as_u16()
+        );
+        if let Some(download) = drive_download_url(response.url())? {
+            url = download;
+            continue;
+        }
+        let disposition = response
+            .headers()
+            .get("Content-Disposition")
+            .and_then(|header| header.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let length = response.content_length();
+        let mut prefix = Vec::new();
+        (&mut response).take(4).read_to_end(&mut prefix)?;
+        let dll = prefix.starts_with(b"MZ");
+        if dll || prefix.starts_with(b"PK\x03\x04") {
+            copy_package(
+                prefix.as_slice().chain(response),
+                &mut *output,
+                length,
+                "The Google Drive package",
+            )?;
+            if dll {
+                wrap_drive_dll(output, &disposition)?;
+            }
+            output.sync_all()?;
+            return Ok(());
+        }
+        let source = response.url().clone();
+        let mut html = prefix;
+        response.take(RESPONSE_LIMIT + 1).read_to_end(&mut html)?;
+        ensure!(
+            html.len() as u64 <= RESPONSE_LIMIT,
+            "Google Drive confirmation page exceeds the response limit."
+        );
+        let html = std::str::from_utf8(&html)
+            .context("Google Drive did not return a ZIP, DLL, or download confirmation")?;
+        url = drive_confirmation_url(html, &source)?;
     }
-    let mut limited = response.take(ARCHIVE_LIMIT + 1);
-    let copied = std::io::copy(&mut limited, &mut *output)?;
-    ensure!(
-        copied <= ARCHIVE_LIMIT,
-        "The catalog package is larger than the 200 MiB safety limit."
-    );
-    output.sync_all()?;
-    Ok(())
+    bail!("Google Drive download confirmation did not complete; no package was installed.")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_links_only_resolve_supported_public_files() {
+        for link in [
+            "https://drive.google.com/file/d/public_id/view?usp=sharing",
+            "https://drive.google.com/open?id=public_id",
+            "https://drive.google.com/uc?id=public_id&export=download",
+        ] {
+            let download = drive_download_url(&Url::parse(link).unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(download.host_str(), Some("drive.usercontent.google.com"));
+            assert!(
+                download
+                    .query_pairs()
+                    .any(|(key, value)| key == "id" && value == "public_id")
+            );
+        }
+        assert!(
+            drive_download_url(&Url::parse("https://drive.google.com/drive/folders/id").unwrap())
+                .is_err()
+        );
+        assert!(
+            drive_download_url(&Url::parse("https://drive.google.com/open?id=../bad").unwrap())
+                .is_err()
+        );
+        assert!(
+            drive_download_url(&Url::parse("https://example.com/file/d/id/view").unwrap())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn drive_confirmation_is_bound_to_the_requested_file_and_host() {
+        let source =
+            Url::parse("https://drive.usercontent.google.com/download?id=public_id").unwrap();
+        let html = r#"<form id="download-form" action="https://drive.usercontent.google.com/download" method="get">
+            <input type="hidden" name="id" value="public_id">
+            <input type="hidden" name="export" value="download">
+            <input type="hidden" name="confirm" value="t">
+            <input type="hidden" name="uuid" value="token">
+        </form>"#;
+        let download = drive_confirmation_url(html, &source).unwrap();
+        assert!(
+            download
+                .query_pairs()
+                .any(|(key, value)| key == "uuid" && value == "token")
+        );
+        assert!(
+            drive_confirmation_url(
+                &html.replace(
+                    "https://drive.usercontent.google.com/download",
+                    "https://example.com/download"
+                ),
+                &source
+            )
+            .is_err()
+        );
+        assert!(
+            drive_confirmation_url(
+                &html.replace("value=\"public_id\"", "value=\"different\""),
+                &source
+            )
+            .is_err()
+        );
+        assert!(
+            drive_confirmation_url("<html>Sign in to access this file</html>", &source).is_err()
+        );
+        assert!(drive_confirmation_url(&format!("This file is infected{html}"), &source).is_err());
+    }
+
+    #[test]
+    fn drive_dll_uses_existing_zip_installation_and_rejects_unsafe_names() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"MZtest").unwrap();
+        assert!(wrap_drive_dll(&mut file, "attachment; filename=\"..\\outside.dll\"").is_err());
+        wrap_drive_dll(&mut file, "attachment; filename=\"mod.dll\"").unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut zip = zip::ZipArchive::new(file).unwrap();
+        let mut bytes = Vec::new();
+        zip.by_name("mod.dll")
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"MZtest");
+    }
+
+    #[test]
+    #[ignore = "downloads the public Drizzle DLL from Google Drive and installs it into a temporary folder"]
+    fn live_drive_drizzle_installs() {
+        let mut archive = tempfile::tempfile().unwrap();
+        download_catalog_asset(
+            "https://fh2mods.com/api/mods/drizzle/download",
+            &mut archive,
+        )
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("fh2-mods");
+        crate::core::install_mod_archive_file(
+            &mut archive,
+            root.path(),
+            &target,
+            Some("Drizzle.dll"),
+            false,
+            None,
+            false,
+            "fh2-mods",
+        )
+        .unwrap();
+        assert!(target.join("Drizzle.dll").is_file());
+    }
+
+    #[test]
+    fn package_download_limit_is_per_package_and_checks_streams_without_length() {
+        let large_mod = 275 * 1024 * 1024;
+        copy_package(
+            std::io::repeat(0).take(large_mod),
+            &mut std::io::sink(),
+            Some(large_mod),
+            "The catalog package",
+        )
+        .unwrap();
+        assert!(
+            copy_package(
+                std::io::empty(),
+                &mut std::io::sink(),
+                Some(PACKAGE_DOWNLOAD_LIMIT + 1),
+                "The catalog package",
+            )
+            .is_err()
+        );
+        assert!(
+            copy_package(
+                std::io::repeat(0).take(PACKAGE_DOWNLOAD_LIMIT + 1),
+                &mut std::io::sink(),
+                None,
+                "The catalog package",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "downloads and installs the large live Custom Main Menu package in a temporary directory"]
+    fn live_large_catalog_package_installs() {
+        let mut archive = tempfile::tempfile().unwrap();
+        download_catalog_asset(
+            "https://fh2mods.com/api/mods/custommainmenu/download",
+            &mut archive,
+        )
+        .unwrap();
+        assert!(archive.metadata().unwrap().len() > 200 * 1024 * 1024);
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("fh2-mods");
+        let result = crate::core::install_mod_archive_file(
+            &mut archive,
+            root.path(),
+            &target,
+            None,
+            false,
+            None,
+            false,
+            "fh2-mods",
+        )
+        .unwrap();
+        assert!(!result.installed.is_empty());
+    }
 
     #[test]
     fn versions_ignore_prefix_and_zero_padding() {

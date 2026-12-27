@@ -65,6 +65,8 @@ pub struct CatalogMod {
     pub author: String,
     #[serde(default)]
     pub source_url: String,
+    #[serde(default)]
+    pub downloads: Option<u64>,
 }
 
 fn default_kind() -> String {
@@ -237,6 +239,7 @@ fn map_mod(item: &Value) -> Option<CatalogMod> {
             }
         },
         source_url,
+        downloads: item.pointer("/downloads/total").and_then(Value::as_u64),
     })
 }
 
@@ -384,6 +387,49 @@ pub fn fetch_catalog(url: &str) -> Result<Vec<CatalogMod>> {
     bail!("FH2Mods catalog exceeded the {MAX_PAGES}-page safety limit.")
 }
 
+pub fn fetch_download_counts(
+    catalog: &[CatalogMod],
+    mut on_count: impl FnMut(&str, Option<u64>),
+) -> Result<()> {
+    let client = client(&["fh2mods.com", "www.fh2mods.com"])?;
+    for item in catalog.iter().filter(|item| item.kind == "mod") {
+        std::thread::sleep(Duration::from_millis(650));
+        let mut url = Url::parse("https://fh2mods.com/api/mods/v1/")?;
+        url.path_segments_mut()
+            .expect("HTTPS URL supports path segments")
+            .pop_if_empty()
+            .push(&item.slug);
+        let payload = request_page(&client, &url)
+            .with_context(|| format!("Could not read download count for {}", item.name))?;
+        let count = download_count(&payload)?;
+        on_count(&item.slug, count);
+    }
+    Ok(())
+}
+
+fn download_count(payload: &Value) -> Result<Option<u64>> {
+    let data = payload
+        .get("data")
+        .context("FH2Mods returned no mod details")?;
+    ensure!(data.is_object(), "FH2Mods returned invalid mod details.");
+    match data.get("downloads") {
+        None | Some(Value::Null) => Ok(None),
+        Some(downloads) => {
+            let total = downloads
+                .get("total")
+                .context("FH2Mods returned no download total")?;
+            if total.is_null() {
+                Ok(None)
+            } else {
+                total
+                    .as_u64()
+                    .map(Some)
+                    .context("FH2Mods returned an invalid download total")
+            }
+        }
+    }
+}
+
 fn find_requirement_section(document: &Html) -> Result<ElementRef<'_>> {
     let heading_selector = Selector::parse("h2").unwrap();
     let section_selector = Selector::parse("section").unwrap();
@@ -491,12 +537,9 @@ fn parse_website_requirements(html: &str) -> Result<Vec<ModRequirement>> {
         }
     }
     if result.is_empty() {
+        let text = section.text().collect::<String>().to_lowercase();
         ensure!(
-            section
-                .text()
-                .collect::<String>()
-                .to_lowercase()
-                .contains("no requirements"),
+            text.contains("no requirements") || text.contains("no additional requirements"),
             "Could not confirm whether the FH2Mods website lists any requirements."
         );
     }
@@ -596,6 +639,67 @@ pub fn download_cover(url: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_totals_preserve_zero_and_unavailable_counts() {
+        for (value, expected) in [
+            (serde_json::json!({"total": 12345}), Some(12345)),
+            (serde_json::json!({"total": 0}), Some(0)),
+            (Value::Null, None),
+        ] {
+            assert_eq!(
+                download_count(&serde_json::json!({"data": {"downloads": value}})).unwrap(),
+                expected
+            );
+        }
+        assert!(
+            download_count(&serde_json::json!({"data": {"downloads": {"total": -1}}})).is_err()
+        );
+        let catalog =
+            map_mod(&serde_json::json!({"title": "Example", "downloads": {"total": 42}})).unwrap();
+        assert_eq!(catalog.downloads, Some(42));
+        assert_eq!(
+            map_mod(&serde_json::json!({"title": "Example"}))
+                .unwrap()
+                .downloads,
+            None
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the live FH2Mods service"]
+    fn live_download_count_uses_website_total() {
+        let catalog = [CatalogMod {
+            name: "FH2 ANNA".into(),
+            slug: "fh2-anna".into(),
+            kind: "mod".into(),
+            ..Default::default()
+        }];
+        let mut counts = Vec::new();
+        fetch_download_counts(&catalog, |slug, total| {
+            counts.push((slug.to_owned(), total))
+        })
+        .unwrap();
+        assert_eq!(counts.len(), 1);
+        assert_eq!(counts[0].0, "fh2-anna");
+        assert!(counts[0].1.is_some_and(|total| total > 0));
+    }
+
+    #[test]
+    #[ignore = "requires the live FH2Mods service"]
+    fn live_requirements_include_mod_platform_and_accept_empty_platform_page() {
+        let requirements = fetch_website_requirements("tire-smoke-color").unwrap();
+        assert!(
+            requirements
+                .iter()
+                .any(|item| item.key == "fh2-mod-platform" && item.required)
+        );
+        assert!(
+            fetch_website_requirements("fh2-mod-platform")
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn catalog_maps_author_owner_and_github_repository() {
@@ -705,6 +809,13 @@ mod tests {
         assert!(
             parse_website_requirements(
                 "<section><h2>Requirements</h2><p>No requirements listed for this mod.</p></section>"
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            parse_website_requirements(
+                "<section><h2>Requirements</h2><p>No additional requirements</p></section>"
             )
             .unwrap()
             .is_empty()
