@@ -6,16 +6,87 @@ use eframe::egui;
 use egui::{Color32, RichText};
 use std::fs;
 
+fn installed_action_buttons(
+    ui: &mut egui::Ui,
+    loader_label: &str,
+    profiles_label: &str,
+    profiles_enabled: bool,
+) -> (egui::Response, egui::Response) {
+    let loader = ui.button(loader_label);
+    let profiles = ui.add_enabled(profiles_enabled, egui::Button::new(profiles_label));
+    (loader, profiles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profiles_button_is_visible_and_clickable_without_install_loader() {
+        let context = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let profile_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let clicks = std::cell::Cell::new((false, false));
+        let mut draw = |ctx: &egui::Context| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let (loader, profiles) =
+                        installed_action_buttons(ui, "Install loader", "Profiles", true);
+                    profile_rect.set(profiles.rect);
+                    clicks.set((loader.clicked(), profiles.clicked()));
+                });
+            });
+        };
+        let _ = context.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            &mut draw,
+        );
+        assert!(screen.contains_rect(profile_rect.get()));
+        let position = profile_rect.get().center();
+        for pressed in [true, false] {
+            let _ = context.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(position),
+                        egui::Event::PointerButton {
+                            pos: position,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                &mut draw,
+            );
+        }
+        assert_eq!(clicks.get(), (false, true));
+    }
+}
+
 impl App {
     pub(super) fn draw_installed(&mut self, ui: &mut egui::Ui) {
         let palette = self.palette();
         ui.horizontal(|ui| {
-            if ui.button(self.t("Install loader")).clicked() {
+            let (loader, profiles) = installed_action_buttons(
+                ui,
+                &self.t("Install loader"),
+                &self.t("Profiles"),
+                self.root.is_some() && !self.installing,
+            );
+            if loader.clicked() {
                 if self.root.is_some() {
                     self.dialog = Some(Dialog::ChooseLoader);
                 } else {
                     self.status = "Connect an Azimuth installation first.".into();
                 }
+            }
+            if profiles.clicked() {
+                self.open_profiles();
             }
             ui.label(if self.root.is_some() {
                 self.translator.format(
@@ -29,6 +100,7 @@ impl App {
                 if ui.button(self.t("Refresh")).clicked() {
                     self.refresh_all();
                 }
+
                 if ui.button(self.t("Check all updates")).clicked() {
                     self.check_all_updates(true, false);
                 }
@@ -163,7 +235,8 @@ impl App {
             ui.add(
                 egui::Image::new(texture)
                     .fit_to_exact_size(size)
-                    .maintain_aspect_ratio(true),
+                    .maintain_aspect_ratio(true)
+                    .corner_radius(9.0),
             );
         } else {
             ui.allocate_ui_with_layout(
@@ -518,7 +591,7 @@ impl App {
         if let Some(catalog_item) = match_catalog(&self.catalog, &item).cloned() {
             self.ensure_requirements(catalog_item.clone());
             ui.separator();
-            ui.strong("Requirements");
+            ui.strong(self.t("Requirements"));
             self.draw_requirement_rows(ui, &catalog_item.requirements);
             if let Some(error) = self.requirements_errors.get(&catalog_item.slug) {
                 ui.colored_label(palette.orange, error);
@@ -549,10 +622,14 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 let mut text = requirement.label.clone();
                 if !requirement.version.is_empty() {
-                    text.push_str(&format!(" (minimum {})", requirement.version));
+                    text.push_str(
+                        &self
+                            .translator
+                            .format(" (minimum {p0})", &[&requirement.version]),
+                    );
                 }
                 if !requirement.required {
-                    text.push_str(" [optional]");
+                    text.push_str(&self.t(" [optional]"));
                 }
                 if !requirement.key.is_empty() {
                     if ui.link(&text).clicked() {
@@ -571,7 +648,7 @@ impl App {
         let palette = self.palette();
         let Some(root) = &self.root else {
             return (
-                "Not checked: connect your Azimuth installation".into(),
+                self.t("Not checked: connect your Azimuth installation"),
                 palette.dim,
             );
         };
@@ -580,7 +657,11 @@ impl App {
             match core::file_version(&root.join("azimuth.exe")) {
                 Ok(value) => version = value,
                 Err(error) => {
-                    return (format!("Could not read version: {error:#}"), palette.orange);
+                    return (
+                        self.translator
+                            .format("Could not read version: {p0}", &[&format!("{error:#}")]),
+                        palette.orange,
+                    );
                 }
             }
         } else {
@@ -619,13 +700,13 @@ impl App {
                 .collect();
             if candidates.len() != 1 {
                 if candidates.is_empty() && !requirement.required {
-                    return ("Optional: not installed".into(), palette.dim);
+                    return (self.t("Optional: not installed"), palette.dim);
                 }
                 return (
                     if candidates.is_empty() {
-                        "Missing".into()
+                        self.t("Missing")
                     } else {
-                        "Cannot identify installed dependency".into()
+                        self.t("Cannot identify installed dependency")
                     },
                     palette.orange,
                 );
@@ -634,7 +715,7 @@ impl App {
             version.clone_from(&installed.version);
             if !installed.enabled {
                 return (
-                    "Disabled: enable this dependency before playing".into(),
+                    self.t("Disabled: enable this dependency before playing"),
                     palette.orange,
                 );
             }
@@ -650,20 +731,26 @@ impl App {
                 .all(|character| character.is_ascii_digit() || character == '.')
                 || version.is_empty()
             {
-                return ("Installed version unknown".into(), palette.orange);
+                return (self.t("Installed version unknown"), palette.orange);
             }
             if github::has_newer_version(minimum, &version) {
                 return (
-                    format!("Too old: installed {version}; minimum {minimum}"),
+                    self.translator.format(
+                        "Too old: installed {p0}; minimum {p1}",
+                        &[&version, minimum],
+                    ),
                     palette.orange,
                 );
             }
         }
         if version.is_empty() && requirement.key.eq_ignore_ascii_case("azimuth") {
-            return ("Installed version unknown".into(), palette.orange);
+            return (self.t("Installed version unknown"), palette.orange);
         }
         (
-            format!("OK: installed {}", nonempty(&version, "version unknown")),
+            self.translator.format(
+                "OK: installed {p0}",
+                &[nonempty(&version, &self.t("version unknown"))],
+            ),
             palette.green,
         )
     }

@@ -25,7 +25,16 @@ impl App {
                     self.status = format!("Could not open FH2Mods: {error}");
                 }
                 if ui
-                    .add_sized([width, 34.0], egui::Button::new(self.t("Refresh catalog")))
+                    .add_enabled_ui(
+                        !self.catalog_loading && !self.catalog_downloads_loading,
+                        |ui| {
+                            ui.add_sized(
+                                [width, 34.0],
+                                egui::Button::new(self.t("Refresh catalog")),
+                            )
+                        },
+                    )
+                    .inner
                     .clicked()
                 {
                     self.refresh_catalog();
@@ -43,11 +52,20 @@ impl App {
                     .format("Loaded {p0} FH2 mods.", &[&self.catalog.len().to_string()])
             },
         );
+        if self.catalog_downloads_loading {
+            ui.label(self.t("Loading download counts..."));
+        } else if let Some(error) = &self.catalog_downloads_error {
+            ui.colored_label(
+                palette.red,
+                format!("Could not load all download counts: {error}"),
+            );
+        }
         let search_hint = self.t("Search mods, author, category, or summary…");
         let sort_newest = self.t("Newest first");
         let sort_oldest = self.t("Oldest first");
         let sort_name_asc = self.t("Name A–Z");
         let sort_name_desc = self.t("Name Z–A");
+        let sort_popular = self.t("Most popular");
         ui.add_sized(
             [ui.available_width(), 34.0],
             egui::TextEdit::singleline(&mut self.shop_query).hint_text(search_hint),
@@ -60,12 +78,14 @@ impl App {
                 ShopSort::Oldest => sort_oldest.clone(),
                 ShopSort::NameAsc => sort_name_asc.clone(),
                 ShopSort::NameDesc => sort_name_desc.clone(),
+                ShopSort::MostPopular => sort_popular.clone(),
             })
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.shop_sort, ShopSort::Newest, sort_newest);
                 ui.selectable_value(&mut self.shop_sort, ShopSort::Oldest, sort_oldest);
                 ui.selectable_value(&mut self.shop_sort, ShopSort::NameAsc, sort_name_asc);
                 ui.selectable_value(&mut self.shop_sort, ShopSort::NameDesc, sort_name_desc);
+                ui.selectable_value(&mut self.shop_sort, ShopSort::MostPopular, sort_popular);
             });
         if self.shop_sort != prior_sort {
             self.sort_catalog();
@@ -241,14 +261,74 @@ impl App {
         );
         ui.heading(&item.name);
         let unknown = self.t("Unknown");
-        ui.label(self.translator.format(
+        let metadata = self.translator.format(
             "Created: {p0}  ·  Author: {p1}  ·  Latest version: {p2}",
             &[
                 item.published_at.get(..10).unwrap_or(&unknown),
                 nonempty(&item.author, &unknown),
                 nonempty(&item.version, &unknown),
             ],
-        ));
+        );
+        let downloads = item
+            .downloads
+            .map(|count| count.to_string())
+            .unwrap_or_else(|| unknown.clone());
+        ui.horizontal(|ui| {
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let metadata_width = ui
+                .painter()
+                .layout_no_wrap(metadata.clone(), font.clone(), palette.fg)
+                .size()
+                .x;
+            let count_width = ui
+                .painter()
+                .layout_no_wrap(downloads.clone(), font, palette.fg)
+                .size()
+                .x;
+            let available =
+                (ui.available_width() - count_width - 30.0 - 3.0 * ui.spacing().item_spacing.x)
+                    .max(0.0);
+            ui.add_sized(
+                [
+                    metadata_width.min(available),
+                    ui.text_style_height(&egui::TextStyle::Body),
+                ],
+                egui::Label::new(&metadata).truncate(),
+            )
+            .on_hover_text(&metadata);
+            ui.label("·");
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+            let stroke = egui::Stroke::new(1.5_f32, palette.fg);
+            let center = rect.center();
+            ui.painter().line_segment(
+                [
+                    center + egui::vec2(0.0, -5.0),
+                    center + egui::vec2(0.0, 2.0),
+                ],
+                stroke,
+            );
+            ui.painter().add(egui::Shape::line(
+                vec![
+                    center + egui::vec2(-3.0, -1.0),
+                    center + egui::vec2(0.0, 2.0),
+                    center + egui::vec2(3.0, -1.0),
+                ],
+                stroke,
+            ));
+            ui.painter().add(egui::Shape::line(
+                vec![
+                    center + egui::vec2(-5.0, 3.0),
+                    center + egui::vec2(-5.0, 5.0),
+                    center + egui::vec2(5.0, 5.0),
+                    center + egui::vec2(5.0, 3.0),
+                ],
+                stroke,
+            ));
+            let tooltip = self.translator.format("Downloads: {p0}", &[&downloads]);
+            response.on_hover_text(&tooltip);
+            ui.label(&downloads).on_hover_text(tooltip);
+        });
         if !item.description.is_empty() {
             ui.label(&item.description);
         }

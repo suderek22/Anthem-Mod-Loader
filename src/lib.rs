@@ -1,6 +1,8 @@
 pub mod core;
+pub mod dependencies;
 pub mod github;
 pub mod logs;
+pub mod profiles;
 pub mod protocol;
 pub mod registry;
 pub mod settings;

@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use zip::ZipArchive;
 
-const ARCHIVE_LIMIT: u64 = 200 * 1024 * 1024;
+pub(crate) const PACKAGE_DOWNLOAD_LIMIT: u64 = 512 * 1024 * 1024;
+const ARCHIVE_LIMIT: u64 = 1024 * 1024 * 1024;
+const DLL_LIMIT: u64 = 200 * 1024 * 1024;
 const ARCHIVE_ENTRY_LIMIT: usize = 4096;
 const PLATFORM_FILES: &[&str] = &[
     "platform-disabled.txt",
@@ -209,7 +211,7 @@ fn lock_directory(path: &Path) -> Result<std::os::windows::io::OwnedHandle> {
 }
 
 #[cfg(windows)]
-fn lock_installation_directory(
+pub(crate) fn lock_installation_directory(
     installation_root: &Path,
     target: &Path,
     create: bool,
@@ -288,7 +290,7 @@ fn lock_package_parent(
 }
 
 #[cfg(not(windows))]
-fn lock_installation_directory(
+pub(crate) fn lock_installation_directory(
     installation_root: &Path,
     target: &Path,
     create: bool,
@@ -544,17 +546,19 @@ pub fn set_mod_enabled(
 }
 
 fn set_mod_enabled_locked(mods_dir: &Path, dll_name: &str, enabled: bool) -> Result<()> {
-    ensure!(
-        Path::new(dll_name)
-            .file_name()
-            .is_some_and(|name| name == dll_name)
-            && dll_name.to_lowercase().ends_with(".dll"),
-        "A mod toggle must use a DLL filename."
-    );
-    ensure!(
-        mods_dir.join(dll_name).is_file(),
-        "The selected mod DLL no longer exists."
-    );
+    set_mod_states_locked(mods_dir, &[(dll_name.to_owned(), enabled)])
+}
+
+pub fn set_mod_states(
+    installation_root: &Path,
+    mods_dir: &Path,
+    states: &[(String, bool)],
+) -> Result<()> {
+    let _guard = lock_installation_directory(installation_root, mods_dir, false)?;
+    set_mod_states_locked(mods_dir, states)
+}
+
+fn set_mod_states_locked(mods_dir: &Path, states: &[(String, bool)]) -> Result<()> {
     let path = mods_dir.join("platform-disabled.txt");
     let lines = read_lines(&path)?;
     let comments: Vec<_> = lines
@@ -571,10 +575,17 @@ fn set_mod_enabled_locked(mods_dir: &Path, dll_name: &str, enabled: bool) -> Res
                 .or_insert_with(|| item.to_owned());
         }
     }
-    if enabled {
-        entries.remove(&file_key(dll_name));
-    } else {
-        entries.insert(file_key(dll_name), dll_name.to_lowercase());
+    for (dll, enabled) in states {
+        validate_local_dll_name(dll)?;
+        ensure!(
+            mods_dir.join(dll).is_file(),
+            "The mod DLL no longer exists: {dll}"
+        );
+        if *enabled {
+            entries.remove(&file_key(dll));
+        } else {
+            entries.insert(file_key(dll), dll.to_lowercase());
+        }
     }
     let mut updated = comments;
     updated.extend(entries.into_values());
@@ -789,7 +800,7 @@ fn package_payload(
         expanded_size = expanded_size.saturating_add(entry.size());
         ensure!(
             entry.size() <= ARCHIVE_LIMIT && expanded_size <= ARCHIVE_LIMIT,
-            "Archive expands beyond the 200 MiB safety limit."
+            "Archive expands beyond the 1 GiB per-package safety limit."
         );
         let original = entry.name().to_owned();
         let parts = archive_parts(&original)?;
@@ -1028,11 +1039,8 @@ pub fn install_local_dll_file(
     let target = safe_target(mods_dir, dll_name)?;
     input.seek(SeekFrom::Start(0))?;
     let mut staged = tempfile::NamedTempFile::new_in(mods_dir)?;
-    let copied = std::io::copy(&mut input.take(ARCHIVE_LIMIT + 1), &mut staged)?;
-    ensure!(
-        copied <= ARCHIVE_LIMIT,
-        "DLL exceeds the 200 MiB safety limit."
-    );
+    let copied = std::io::copy(&mut input.take(DLL_LIMIT + 1), &mut staged)?;
+    ensure!(copied <= DLL_LIMIT, "DLL exceeds the 200 MiB safety limit.");
     staged.as_file().sync_all()?;
     if overwrite {
         staged.persist(&target).map_err(|error| error.error)?;
@@ -1087,7 +1095,8 @@ fn copy_archive_entry(
             .context("Archive size overflow")?;
         ensure!(
             *total <= limit,
-            "Archive expands beyond the 200 MiB safety limit."
+            "Archive expands beyond the {} MiB per-package safety limit.",
+            limit / (1024 * 1024)
         );
         output.write_all(&buffer[..count])?;
     }

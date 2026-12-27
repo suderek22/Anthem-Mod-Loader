@@ -13,6 +13,8 @@ This is a standalone Windows app, not a replacement for Azimuth or an in-game mo
 - Browses the FH2Mods catalog with search, sorting, covers, and animated GIFs up to 25 MiB.
 - Marks already-installed shop mods with a green checkmark.
 - Shows dependency requirements and checks for missing, disabled, or outdated dependencies.
+- Saves per-game, per-installation mod profiles with INI settings and imports or exports them as JSON.
+- Offers to install verified required dependencies before installing an FH2Mods catalog mod.
 - Reads platform logs and shows relevant warnings/errors for the selected mod. The Platform Log tab can copy the entire selected log to the clipboard.
 - Launches FH2, FH2 F&F, or FH3 directly, or opens the Azimuth launcher.
 
@@ -74,15 +76,25 @@ Close the game before installing, updating, or uninstalling mods. When a new sho
 
 Downloads and archive destinations are validated. The manager does not edit saves or distribute game data. Back up anything important before changing your installation.
 
-Mod ZIP packages are limited to 4,096 entries and 200 MiB of expanded data. Mod folders must be inside the selected Azimuth installation; they and package resource folders cannot be junctions or symbolic links.
+Each mod ZIP is limited to 512 MiB downloaded and 1 GiB expanded, with at most 4,096 entries; these limits apply per package, not to an install-all batch. Local DLLs remain limited to 200 MiB. Mod folders must be inside the selected Azimuth installation; they and package resource folders cannot be junctions or symbolic links.
+
+Catalog downloads also support public Google Drive file links and large-file download confirmation pages without signing in. ZIPs use the same archive validation; standalone Drive DLLs (up to 200 MiB) use the same installation and conflict handling. Private files, download quotas, unsafe-file warnings, and unsupported confirmation pages are reported as errors.
+
+## Mod profiles
+
+Open **Profiles** on Installed Mods to save, update, apply, delete, import, or export profiles. Each profile is scoped to the connected installation and selected game, and contains installed DLL names, enabled states, and existing per-mod INI contents. Applying a profile disables installed mods not listed in it and restores saved INIs; root loaders cannot be disabled. Close the game first.
+
+Import and export use JSON and do not include mod DLLs. Missing mods are shown after import; for FH2, available catalog matches can be installed individually or with **Install all**. If a missing DLL is not recognized, use **Link catalog mod...**, search for its actual catalog entry, and select it. Search receives focus automatically and stays open while you click or type; selecting a mod or clicking outside closes the popup. This saves the association in the profile and includes it in exports; it does not install anything until you choose Install or Install all. Only link entries you know correspond to that DLL. Profile controls, confirmations, and status messages use the selected application language. Install all checks required dependencies and shows the install plan and unavailable mods for confirmation; conflicts require separate confirmation. If a package fails or a conflict is declined, independent packages continue, while mods requiring that package are skipped. The final summary shows installed, failed, and skipped counts and reasons. Apply the profile again after installing them. Exports include INI contents, which may contain personal settings; review them before sharing.
 
 ## Mods Shop and requirements
 
-The shop is for FH2 only and reads the official [FH2Mods](https://fh2mods.com/) catalog. Search or sort by name/creation date, select a mod, inspect its version, author, source, and requirements, then click **Download and install**.
+The shop is for FH2 only and reads the official [FH2Mods](https://fh2mods.com/) catalog. Search or sort by name/creation date or **Most popular** (highest website download total first), select a mod, inspect its version, author, downloads, source, and requirements, then click **Download and install**. Download counts load in the background from the public mod-detail API at a rate-limited pace; a full catalog can take around two minutes. Each known total is saved locally as it arrives and reused on the next startup while fresh totals load. Failed or unavailable refreshes preserve the last known total; mods without any known total show as **Unknown** and sort below known totals. Refresh is available again when loading completes; errors are shown without discarding the catalog or counts already received.
 
 Requirement checks also appear for matched installed mods. Click a dependency to select its shop entry or open its FH2Mods page. Missing, disabled, outdated, and unknown versions are shown separately; an unknown version is not treated as compatible.
 
 Because the API can omit dependencies, the app verifies the selected mod's public Requirements page in the background. Results are reused until catalog refresh. Loading/failure messages are shown instead of incorrectly claiming that an unverified mod has no requirements.
+
+When installing an FH2 catalog mod, the app checks required dependencies recursively and asks before installing or enabling them. Optional dependencies are not installed automatically. Unavailable or unverifiable requirements are reported; if the check fails, you may cancel or explicitly install without it. Existing file conflicts still require separate confirmation.
 
 ## Language and appearance
 
@@ -121,7 +133,7 @@ cargo test --target x86_64-pc-windows-msvc
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.5.4` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
+`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.6.0` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
 
 ## Contributing
 

@@ -43,6 +43,7 @@ pub struct Preferences {
     pub azimuth_paths: HashMap<String, String>,
     pub legacy_azimuth_dir: String,
     pub mod_overrides: HashMap<String, ModOverride>,
+    pub download_counts: HashMap<String, u64>,
 }
 
 impl Default for Preferences {
@@ -54,6 +55,7 @@ impl Default for Preferences {
             azimuth_paths: HashMap::new(),
             legacy_azimuth_dir: String::new(),
             mod_overrides: HashMap::new(),
+            download_counts: HashMap::new(),
         }
     }
 }
@@ -384,6 +386,39 @@ fn placeholders(source: &str) -> std::collections::BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profiles_requirements_and_popularity_have_translations_in_every_language() {
+        let extra: HashMap<String, Vec<String>> =
+            serde_json::from_slice(include_bytes!("../assets/translations_extra.json")).unwrap();
+        for (language, _) in LANGUAGES.iter().filter(|(code, _)| *code != "en") {
+            let translator = Translator::new(language).unwrap();
+            for key in extra.keys().filter(|key| {
+                key.to_lowercase().contains("profile")
+                    || matches!(
+                        key.as_str(),
+                        "Most popular"
+                            | "Link catalog mod..."
+                            | "Search catalog"
+                            | "Install all"
+                            | "No matching catalog mods."
+                    )
+            }) {
+                assert_ne!(translator.translate(key), *key, "{language}: {key}");
+            }
+            assert_ne!(
+                translator.translate("Requirements"),
+                "Requirements",
+                "{language}"
+            );
+            let status = translator.format(
+                "Linked {p0} to catalog mod {p1}. The profile association is saved.",
+                &["FnFNitro.dll", "fh2-nitrosystem"],
+            );
+            assert!(status.contains("FnFNitro.dll") && status.contains("fh2-nitrosystem"));
+            assert!(!status.contains("{p"));
+        }
+    }
 
     #[test]
     fn explicit_language_overrides_system_and_english_is_supported() {

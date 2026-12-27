@@ -1,5 +1,6 @@
 mod bug_report;
 mod installed;
+mod profiles;
 mod settings;
 mod shop;
 mod window_effect;
@@ -14,10 +15,11 @@ use crate::{APP_NAME, APP_VERSION};
 use anyhow::{Context, Result};
 use eframe::egui;
 use egui::{Color32, RichText, TextureHandle};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -199,6 +201,123 @@ enum ShopSort {
     Oldest,
     NameAsc,
     NameDesc,
+    MostPopular,
+}
+
+fn compare_popularity(left: &CatalogMod, right: &CatalogMod) -> std::cmp::Ordering {
+    right
+        .downloads
+        .cmp(&left.downloads)
+        .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+        .then_with(|| left.slug.cmp(&right.slug))
+}
+
+fn restore_cached_download_counts(catalog: &mut [CatalogMod], cache: &HashMap<String, u64>) {
+    for item in catalog {
+        item.downloads = item.downloads.or_else(|| cache.get(&item.slug).copied());
+    }
+}
+
+#[derive(Clone, Default)]
+struct ProfileInstallSummary {
+    installed: usize,
+    failed: Vec<(String, String)>,
+    skipped: Vec<(String, String)>,
+}
+
+struct ProfileBatch {
+    required: HashMap<String, Vec<String>>,
+    failed_slugs: HashMap<String, String>,
+    summary: ProfileInstallSummary,
+}
+
+impl ProfileBatch {
+    fn new(required: HashMap<String, Vec<String>>, unavailable: Vec<String>) -> Self {
+        Self {
+            required,
+            failed_slugs: HashMap::new(),
+            summary: ProfileInstallSummary {
+                skipped: unavailable
+                    .into_iter()
+                    .map(|name| (name, "Not available in the catalog".into()))
+                    .collect(),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn blocked_by(&self, item: &CatalogMod) -> Option<String> {
+        let mut pending = vec![item.slug.to_lowercase()];
+        let mut visited = HashSet::new();
+        while let Some(slug) = pending.pop() {
+            if !visited.insert(slug.clone()) {
+                continue;
+            }
+            if let Some(name) = self.failed_slugs.get(&slug) {
+                return Some(name.clone());
+            }
+            if let Some(required) = self.required.get(&slug) {
+                pending.extend(required.iter().cloned());
+            }
+        }
+        None
+    }
+
+    fn failed(&mut self, item: &CatalogMod, error: String, skipped: bool) {
+        self.failed_slugs
+            .insert(item.slug.to_lowercase(), item.name.clone());
+        let entry = (item.name.clone(), error);
+        if skipped {
+            self.summary.skipped.push(entry);
+        } else {
+            self.summary.failed.push(entry);
+        }
+    }
+
+    fn next(
+        &mut self,
+        queue: &mut VecDeque<CatalogMod>,
+        translator: &Translator,
+    ) -> Option<CatalogMod> {
+        while let Some(item) = queue.pop_front() {
+            if let Some(blocked) = self.blocked_by(&item) {
+                self.failed(
+                    &item,
+                    translator.format("Required dependency {p0} was not installed.", &[&blocked]),
+                    true,
+                );
+            } else {
+                return Some(item);
+            }
+        }
+        None
+    }
+}
+
+struct WorkerActivity {
+    count: Arc<AtomicUsize>,
+    context: egui::Context,
+}
+
+impl Drop for WorkerActivity {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::AcqRel);
+        self.context.request_repaint();
+    }
+}
+
+fn status_text(status: &str, busy: bool, time: f64) -> String {
+    if !busy {
+        return status.to_owned();
+    }
+    let status = status
+        .trim_end()
+        .trim_end_matches('…')
+        .trim_end_matches("...")
+        .trim_end();
+    let frames = [".  ", ".. ", "...", " ..", "  ."];
+    let frame = ((time * 4.0) as usize) % frames.len();
+    format!("{status} {}", frames[frame])
 }
 
 #[derive(Clone)]
@@ -212,6 +331,13 @@ enum Dialog {
     Uninstall(InstalledMod),
     UpdateAll(u64, Vec<(InstalledMod, ReleaseUpdate)>),
     AppUpdate(String),
+    ApplyProfile(crate::profiles::Profile),
+    DeleteProfile(crate::profiles::Profile),
+    UpdateProfile(crate::profiles::Profile),
+    ConfirmDependencies(u64, CatalogMod, crate::dependencies::DependencyPlan),
+    DependencyCheckFailed(u64, CatalogMod, String),
+    ConfirmProfileInstalls(u64, crate::dependencies::DependencyPlan, Vec<String>),
+    ProfileDependencyCheckFailed(String),
 }
 
 #[derive(Clone, Copy)]
@@ -280,6 +406,11 @@ struct PendingLocalInstall {
 enum UiEvent {
     BugReport(Result<bug_report::BugReport, String>),
     Catalog(Result<Vec<CatalogMod>, String>),
+    CatalogDownloadCount {
+        slug: String,
+        count: Option<u64>,
+    },
+    CatalogDownloadsFinished(Result<(), String>),
     Cover {
         url: String,
         data: Result<DecodedCover, String>,
@@ -302,7 +433,20 @@ enum UiEvent {
         ask_before_install: bool,
     },
     AppUpdate(Result<Option<ReleaseUpdate>, String>),
-    PackagePrepared(Result<PendingInstall, String>),
+    PackagePrepared {
+        mod_info: CatalogMod,
+        result: Result<PendingInstall, String>,
+    },
+    DependenciesResolved {
+        generation: u64,
+        primary: CatalogMod,
+        result: Result<crate::dependencies::DependencyPlan, String>,
+    },
+    ProfileDependenciesResolved {
+        generation: u64,
+        unavailable: Vec<String>,
+        result: Result<crate::dependencies::DependencyPlan, String>,
+    },
     PackageInstalled {
         mod_info: CatalogMod,
         result: Result<InstallResult, String>,
@@ -327,6 +471,12 @@ fn update_event_is_current(event: &UiEvent, generation: u64) -> bool {
         }
         | UiEvent::UpdateAll {
             generation: origin, ..
+        }
+        | UiEvent::DependenciesResolved {
+            generation: origin, ..
+        }
+        | UiEvent::ProfileDependenciesResolved {
+            generation: origin, ..
         } => *origin == generation,
         _ => true,
     }
@@ -348,6 +498,8 @@ pub struct App {
     catalog: Vec<CatalogMod>,
     selected_catalog: Option<String>,
     catalog_loading: bool,
+    catalog_downloads_loading: bool,
+    catalog_downloads_error: Option<String>,
     catalog_revision: usize,
     shop_query: String,
     shop_sort: ShopSort,
@@ -374,12 +526,20 @@ pub struct App {
     window_effect: Option<window_effect::Effect>,
     about_update_status: String,
     show_license: bool,
+    profiles_open: bool,
+    profile_name: String,
+    selected_profile: Option<String>,
+    profiles: Vec<crate::profiles::Profile>,
     bug_report: Option<bug_report::BugReport>,
     bug_report_pending: bool,
     edit_ini: Option<(PathBuf, String)>,
     dialog: Option<Dialog>,
     pending_slug: Option<String>,
     installing: bool,
+    install_queue: Option<VecDeque<CatalogMod>>,
+    profile_batch: Option<ProfileBatch>,
+    profile_summary: Option<ProfileInstallSummary>,
+    active_workers: Arc<AtomicUsize>,
     loader_choice: usize,
     tx: Sender<UiEvent>,
     rx: Receiver<UiEvent>,
@@ -496,6 +656,8 @@ impl App {
             catalog: Vec::new(),
             selected_catalog: None,
             catalog_loading: false,
+            catalog_downloads_loading: false,
+            catalog_downloads_error: None,
             catalog_revision: 0,
             shop_query: String::new(),
             shop_sort: ShopSort::Newest,
@@ -521,6 +683,10 @@ impl App {
             window_effect: None,
             about_update_status: String::new(),
             show_license: false,
+            profiles_open: false,
+            profile_name: String::new(),
+            selected_profile: None,
+            profiles: Vec::new(),
             bug_report: None,
             bug_report_pending: false,
             theme_choice,
@@ -528,6 +694,10 @@ impl App {
             dialog: None,
             pending_slug: initial_slug,
             installing: false,
+            install_queue: None,
+            profile_batch: None,
+            profile_summary: None,
+            active_workers: Arc::new(AtomicUsize::new(0)),
             loader_choice: 0,
             tx,
             rx,
@@ -559,11 +729,26 @@ impl App {
     where
         F: FnOnce(Sender<UiEvent>) + Send + 'static,
     {
+        self.spawn_worker(true, task)
+    }
+
+    fn spawn_worker<F>(&mut self, track_activity: bool, task: F) -> bool
+    where
+        F: FnOnce(Sender<UiEvent>) + Send + 'static,
+    {
         let sender = self.sender();
         let context = self.ctx();
+        let activity = track_activity.then(|| {
+            self.active_workers.fetch_add(1, Ordering::AcqRel);
+            WorkerActivity {
+                count: Arc::clone(&self.active_workers),
+                context: context.clone(),
+            }
+        });
         if let Err(error) = thread::Builder::new()
             .name("anthem-background-task".into())
             .spawn(move || {
+                let _activity = activity;
                 task(sender);
                 context.request_repaint();
             })
@@ -727,7 +912,7 @@ impl App {
     }
 
     fn refresh_catalog(&mut self) {
-        if self.catalog_loading {
+        if self.catalog_loading || self.catalog_downloads_loading {
             return;
         }
         self.catalog_loading = true;
@@ -858,6 +1043,7 @@ impl App {
             return;
         }
         self.invalidate_installation_updates();
+        self.profiles_open = false;
         self.game = game;
         self.prefs.game = game;
         self.path_input = self.prefs.installation(game);
@@ -892,6 +1078,7 @@ impl App {
             return;
         }
         self.invalidate_installation_updates();
+        self.profiles_open = false;
         match core::validate_azimuth(&self.path_input) {
             Ok(root) => {
                 self.path_input = root.display().to_string();
@@ -920,7 +1107,19 @@ impl App {
         self.installation_generation = self.installation_generation.wrapping_add(1);
         self.updates.clear();
         self.latest_mods.clear();
-        if matches!(self.dialog, Some(Dialog::UpdateAll(..))) {
+        if matches!(
+            self.dialog,
+            Some(
+                Dialog::UpdateAll(..)
+                    | Dialog::ApplyProfile(..)
+                    | Dialog::DeleteProfile(..)
+                    | Dialog::UpdateProfile(..)
+                    | Dialog::ConfirmDependencies(..)
+                    | Dialog::DependencyCheckFailed(..)
+                    | Dialog::ConfirmProfileInstalls(..)
+                    | Dialog::ProfileDependencyCheckFailed(..)
+            )
+        ) {
             self.dialog = None;
         }
     }
@@ -1015,6 +1214,148 @@ impl App {
         }
     }
 
+    fn check_install_dependencies(&mut self, primary: CatalogMod) {
+        if self.installing || self.install_queue.is_some() {
+            self.status = "An installation is already running.".into();
+            return;
+        }
+        if self.game != Game::Fh2 || self.root.is_none() {
+            self.status = "Connect an FH2 installation before installing catalog mods.".into();
+            return;
+        }
+        let catalog = self.catalog.clone();
+        let installed = self.mods.clone();
+        let azimuth_version = self.game_info.azimuth_version.clone();
+        let generation = self.installation_generation;
+        self.installing = true;
+        self.status = format!("Checking required dependencies for {}…", primary.name);
+        if !self.worker(move |sender| {
+            let result = crate::dependencies::resolve(
+                &primary,
+                &catalog,
+                &installed,
+                &azimuth_version,
+                registry::fetch_website_requirements,
+            )
+            .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(UiEvent::DependenciesResolved {
+                generation,
+                primary,
+                result,
+            });
+        }) {
+            self.installing = false;
+        }
+    }
+
+    fn check_profile_dependencies(&mut self, primary: Vec<CatalogMod>, unavailable: Vec<String>) {
+        if self.installing || self.install_queue.is_some() || self.dialog.is_some() {
+            self.status = "An installation is already running.".into();
+            return;
+        }
+        if self.game != Game::Fh2 || self.root.is_none() || primary.is_empty() {
+            self.status = self.t("No available profile mods can be installed.");
+            return;
+        }
+        let catalog = self.catalog.clone();
+        let installed = self.mods.clone();
+        let azimuth_version = self.game_info.azimuth_version.clone();
+        let generation = self.installation_generation;
+        self.installing = true;
+        self.status = self.t("Checking required dependencies for profile mods…");
+        if !self.worker(move |sender| {
+            let result = crate::dependencies::resolve_all(
+                &primary,
+                &catalog,
+                &installed,
+                &azimuth_version,
+                registry::fetch_website_requirements,
+            )
+            .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(UiEvent::ProfileDependenciesResolved {
+                generation,
+                unavailable,
+                result,
+            });
+        }) {
+            self.installing = false;
+        }
+    }
+
+    fn start_dependency_plan(
+        &mut self,
+        plan: crate::dependencies::DependencyPlan,
+        profile_unavailable: Option<Vec<String>>,
+    ) {
+        let enable_result = if plan.enable.is_empty() {
+            Ok(())
+        } else if let Some(root) = &self.root {
+            let states: Vec<_> = plan
+                .enable
+                .iter()
+                .map(|name| (name.clone(), true))
+                .collect();
+            core::set_mod_states(root, &root.join(self.game.mods_folder()), &states)
+        } else {
+            Err(anyhow::anyhow!("No installation connected"))
+        };
+        if let Err(error) = enable_result {
+            self.status = format!("Could not enable dependencies: {error:#}");
+        } else {
+            self.refresh_mods();
+            self.profile_batch = profile_unavailable
+                .map(|unavailable| ProfileBatch::new(plan.required, unavailable));
+            self.install_queue = Some(plan.install.into());
+            self.start_next_queued_install();
+        }
+    }
+
+    fn start_next_queued_install(&mut self) {
+        loop {
+            let next = match (&mut self.install_queue, &mut self.profile_batch) {
+                (Some(queue), Some(batch)) => batch.next(queue, &self.translator),
+                (Some(queue), None) => queue.pop_front(),
+                (None, _) => None,
+            };
+            let Some(item) = next else { break };
+            self.installing = false;
+            self.start_catalog_install(item.clone(), InstallSource::Shop);
+            if self.installing {
+                return;
+            }
+            if let Some(batch) = &mut self.profile_batch {
+                batch.failed(&item, self.status.clone(), false);
+            } else {
+                self.install_queue = None;
+                return;
+            }
+        }
+        self.install_queue = None;
+        self.installing = false;
+        if let Some(batch) = self.profile_batch.take() {
+            self.status = self.translator.format(
+                "Profile installation finished: {p0} installed, {p1} failed, {p2} skipped.",
+                &[
+                    &batch.summary.installed.to_string(),
+                    &batch.summary.failed.len().to_string(),
+                    &batch.summary.skipped.len().to_string(),
+                ],
+            );
+            self.profile_summary = Some(batch.summary);
+        }
+    }
+
+    fn package_failed(&mut self, item: &CatalogMod, error: String, skipped: bool) {
+        self.installing = false;
+        self.status = format!("Could not install {}: {error}", item.name);
+        if let Some(batch) = &mut self.profile_batch {
+            batch.failed(item, error, skipped);
+            self.start_next_queued_install();
+        } else {
+            self.install_queue = None;
+        }
+    }
+
     fn start_catalog_install(&mut self, mod_info: CatalogMod, source: InstallSource) {
         if self.installing {
             self.status = "An installation is already running.".into();
@@ -1050,7 +1391,7 @@ impl App {
         let mod_folder = self.game.mods_folder().to_owned();
         self.installing = true;
         self.status = format!("Downloading {} package…", mod_info.name);
-        self.worker(move |sender| {
+        if !self.worker(move |sender| {
             let result = (|| -> Result<PendingInstall> {
                 let mut archive =
                     tempfile::tempfile().context("Could not create temporary package file")?;
@@ -1086,14 +1427,17 @@ impl App {
                 })
             })()
             .map_err(|error| format!("{error:#}"));
-            let _ = sender.send(UiEvent::PackagePrepared(result));
-        });
+            let _ = sender.send(UiEvent::PackagePrepared { mod_info, result });
+        }) {
+            self.installing = false;
+        }
     }
 
     fn install_prepared(&mut self, pending: PendingInstall) {
         self.installing = true;
         self.status = format!("Installing {}…", pending.mod_info.name);
-        self.worker(move |sender| {
+        let mod_info = pending.mod_info.clone();
+        if !self.worker(move |sender| {
             let result = (|| -> Result<InstallResult> {
                 let mut archive = pending
                     .archive
@@ -1115,7 +1459,9 @@ impl App {
                 mod_info: pending.mod_info,
                 result,
             });
-        });
+        }) {
+            self.package_failed(&mod_info, self.status.clone(), false);
+        }
     }
 
     fn update_mods(&mut self, updates: Vec<(InstalledMod, ReleaseUpdate)>) {
@@ -1204,8 +1550,9 @@ impl App {
             return;
         }
         self.cover_pending.insert(url.clone());
+        let pending_url = url.clone();
         let context = self.ctx();
-        self.worker(move |sender| {
+        if !self.spawn_worker(false, move |sender| {
             let result = registry::download_cover(&url).and_then(|data| {
                 if image::guess_format(&data)? == image::ImageFormat::Gif {
                     stream_gif_cover(data, &url, &sender, &context)
@@ -1224,7 +1571,9 @@ impl App {
                     data: Err(format!("{error:#}")),
                 });
             }
-        });
+        }) {
+            self.cover_pending.remove(&pending_url);
+        }
     }
 
     fn touch_cover(&mut self, url: &str) {
@@ -1348,6 +1697,30 @@ impl App {
                         }
                     }
                 }
+                UiEvent::CatalogDownloadCount { slug, count } => {
+                    if let Some(count) = count
+                        && let Some(item) = self.catalog.iter_mut().find(|item| item.slug == slug)
+                    {
+                        item.downloads = Some(count);
+                        if self.prefs.download_counts.insert(slug, count) != Some(count)
+                            && let Err(error) = self.prefs.save()
+                        {
+                            let error = format!("Could not save download count cache: {error:#}");
+                            self.status = error.clone();
+                            self.catalog_downloads_error = Some(error);
+                        }
+                    }
+                    if self.shop_sort == ShopSort::MostPopular {
+                        self.sort_catalog();
+                    }
+                }
+                UiEvent::CatalogDownloadsFinished(result) => {
+                    self.catalog_downloads_loading = false;
+                    if let Err(error) = result {
+                        self.status = format!("Could not finish loading download counts: {error}");
+                        self.catalog_downloads_error = Some(error);
+                    }
+                }
                 UiEvent::Catalog(result) => {
                     self.catalog_loading = false;
                     match result {
@@ -1356,6 +1729,13 @@ impl App {
                                 .into_iter()
                                 .filter(|item| item.kind == "mod")
                                 .collect();
+                            self.prefs.download_counts.retain(|slug, _| {
+                                self.catalog.iter().any(|item| &item.slug == slug)
+                            });
+                            restore_cached_download_counts(
+                                &mut self.catalog,
+                                &self.prefs.download_counts,
+                            );
                             self.catalog_revision += 1;
                             self.requirements_pending.clear();
                             self.requirements_checked.clear();
@@ -1372,6 +1752,20 @@ impl App {
                                 "Loaded {p0} FH2 mods.",
                                 &[&self.catalog.len().to_string()],
                             );
+                            self.catalog_downloads_loading = true;
+                            self.catalog_downloads_error = None;
+                            let catalog = self.catalog.clone();
+                            self.worker(move |sender| {
+                                let result =
+                                    registry::fetch_download_counts(&catalog, |slug, count| {
+                                        let _ = sender.send(UiEvent::CatalogDownloadCount {
+                                            slug: slug.to_owned(),
+                                            count,
+                                        });
+                                    })
+                                    .map_err(|error| format!("{error:#}"));
+                                let _ = sender.send(UiEvent::CatalogDownloadsFinished(result));
+                            });
                             if let Some(root) = &self.root {
                                 let overrides = self.catalog.clone();
                                 for item in &self.mods {
@@ -1436,7 +1830,10 @@ impl App {
                             if let Some(item) =
                                 self.catalog.iter_mut().find(|item| item.slug == slug)
                             {
-                                item.requirements = requirements;
+                                item.requirements = crate::dependencies::combine_requirements(
+                                    &item.requirements,
+                                    requirements,
+                                );
                             }
                         }
                         Err(error) => {
@@ -1523,9 +1920,54 @@ impl App {
                         self.status = format!("App update check failed: {error}");
                     }
                 },
-                UiEvent::PackagePrepared(result) => match result {
+                UiEvent::DependenciesResolved {
+                    generation,
+                    primary,
+                    result,
+                } => {
+                    self.installing = false;
+                    match result {
+                        Ok(plan)
+                            if plan.install.is_empty()
+                                && plan.enable.is_empty()
+                                && plan.manual.is_empty() =>
+                        {
+                            self.start_catalog_install(primary, InstallSource::Shop);
+                        }
+                        Ok(plan) => {
+                            self.dialog =
+                                Some(Dialog::ConfirmDependencies(generation, primary, plan))
+                        }
+                        Err(error) => {
+                            self.dialog =
+                                Some(Dialog::DependencyCheckFailed(generation, primary, error))
+                        }
+                    }
+                }
+                UiEvent::ProfileDependenciesResolved {
+                    generation,
+                    unavailable,
+                    result,
+                } => {
+                    self.installing = false;
+                    match result {
+                        Ok(plan) => {
+                            self.dialog = Some(Dialog::ConfirmProfileInstalls(
+                                generation,
+                                plan,
+                                unavailable,
+                            ));
+                        }
+                        Err(error) => {
+                            self.status = self
+                                .translator
+                                .format("Profile dependency check failed: {p0}", &[&error]);
+                            self.dialog = Some(Dialog::ProfileDependencyCheckFailed(error));
+                        }
+                    }
+                }
+                UiEvent::PackagePrepared { mod_info, result } => match result {
                     Ok(pending) => {
-                        self.installing = false;
                         if pending.conflicts.is_empty() {
                             self.install_prepared(pending);
                         } else {
@@ -1533,16 +1975,19 @@ impl App {
                         }
                     }
                     Err(error) => {
-                        self.installing = false;
-                        self.status = format!("Could not prepare installation: {error}");
+                        self.package_failed(
+                            &mod_info,
+                            format!("Could not prepare package: {error}"),
+                            false,
+                        );
                     }
                 },
                 UiEvent::PackageInstalled { mod_info, result } => {
                     self.installing = false;
-                    match result {
+                    let result = match result {
                         Ok(installed) => {
                             let dll_name = installed.installed.first().cloned().unwrap_or_default();
-                            if let Some(root) = self.root.as_deref() {
+                            let metadata_result = if let Some(root) = self.root.as_deref() {
                                 self.prefs.mod_overrides.insert(
                                     mod_override_key(root, self.game, &dll_name),
                                     ModOverride {
@@ -1554,29 +1999,33 @@ impl App {
                                         slug: mod_info.slug.clone(),
                                     },
                                 );
-                                if let Err(error) = self.prefs.save() {
-                                    self.status = format!(
-                                        "Installed {}, but could not save metadata: {error:#}",
-                                        mod_info.name
-                                    );
-                                } else {
-                                    self.status = format!(
-                                        "Installed {}: {} package file(s). Restart the game to load it.",
-                                        mod_info.name,
-                                        installed.files.len()
-                                    );
-                                }
+                                self.prefs.save().map_err(|error| {
+                                    format!(
+                                        "Files installed, but could not save metadata: {error:#}"
+                                    )
+                                })
                             } else {
-                                self.status = format!(
-                                    "Installed {}, but its metadata could not be saved because no Azimuth folder is connected.",
-                                    mod_info.name
-                                );
-                            }
+                                Err("Files installed, but metadata could not be saved because no Azimuth folder is connected.".into())
+                            };
                             self.refresh_all();
+                            metadata_result.map(|()| installed.files.len())
                         }
-                        Err(error) => {
-                            self.status = format!("Could not install {}: {error}", mod_info.name)
+                        Err(error) => Err(error),
+                    };
+                    match result {
+                        Ok(file_count) => {
+                            self.status = format!(
+                                "Installed {}: {file_count} package file(s). Restart the game to load it.",
+                                mod_info.name
+                            );
+                            if let Some(batch) = &mut self.profile_batch {
+                                batch.summary.installed += 1;
+                            }
+                            if self.install_queue.is_some() {
+                                self.start_next_queued_install();
+                            }
                         }
+                        Err(error) => self.package_failed(&mod_info, error, false),
                     }
                 }
                 UiEvent::LocalPrepared(result) => match result {
@@ -1687,6 +2136,59 @@ impl App {
             ShopSort::NameDesc => self
                 .catalog
                 .sort_by_key(|item| std::cmp::Reverse(item.name.to_lowercase())),
+            ShopSort::MostPopular => self.catalog.sort_by(compare_popularity),
+        }
+    }
+
+    fn draw_profile_install_summary(&mut self, context: &egui::Context) {
+        let Some(summary) = self.profile_summary.as_ref() else {
+            return;
+        };
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new(self.t("Profile installation summary"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(context, |ui| {
+                ui.label(self.translator.format(
+                    "Successfully installed: {p0}",
+                    &[&summary.installed.to_string()],
+                ));
+                ui.label(self.translator.format(
+                    "Failed: {p0}   Skipped: {p1}",
+                    &[
+                        &summary.failed.len().to_string(),
+                        &summary.skipped.len().to_string(),
+                    ],
+                ));
+                egui::ScrollArea::vertical()
+                    .id_salt("profile-install-summary")
+                    .max_height(280.0)
+                    .show(ui, |ui| {
+                        for (name, reason) in &summary.failed {
+                            ui.colored_label(
+                                self.palette().red,
+                                self.translator
+                                    .format("Failed — {p0}: {p1}", &[name, &self.t(reason)]),
+                            );
+                        }
+                        for (name, reason) in &summary.skipped {
+                            ui.colored_label(
+                                self.palette().orange,
+                                self.translator
+                                    .format("Skipped — {p0}: {p1}", &[name, &self.t(reason)]),
+                            );
+                        }
+                    });
+                ui.label(self.t("Apply the profile again to restore its saved settings."));
+                if ui.button(self.t("Close")).clicked() {
+                    close = true;
+                }
+            });
+        if !open || close {
+            self.profile_summary = None;
         }
     }
 
@@ -1714,6 +2216,23 @@ impl App {
                 "{}: {version}",
                 self.t("Anthem Mod Loader update available")
             ),
+            Dialog::ApplyProfile(profile) => self
+                .translator
+                .format("Apply profile: {p0}", &[&profile.name]),
+            Dialog::DeleteProfile(profile) => self
+                .translator
+                .format("Delete profile: {p0}", &[&profile.name]),
+            Dialog::UpdateProfile(profile) => self
+                .translator
+                .format("Update profile: {p0}", &[&profile.name]),
+            Dialog::ConfirmDependencies(_, primary, _) => {
+                format!("Required dependencies: {}", primary.name)
+            }
+            Dialog::DependencyCheckFailed(_, primary, _) => {
+                format!("Requirements unavailable: {}", primary.name)
+            }
+            Dialog::ConfirmProfileInstalls(..) => self.t("Install missing profile mods"),
+            Dialog::ProfileDependencyCheckFailed(..) => self.t("Profile requirements unavailable"),
         };
         egui::Window::new(title)
             .collapsible(false)
@@ -1827,6 +2346,46 @@ impl App {
                             }
                         });
                     }
+                    Dialog::ConfirmDependencies(_, primary, plan) => {
+                        ui.label(format!("Install required dependencies before {}?", primary.name));
+                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                            for item in &plan.install { ui.label(format!("Install or update: {}", item.name)); }
+                            for dll in &plan.enable { ui.label(format!("Enable: {dll}")); }
+                            for warning in &plan.manual { ui.colored_label(self.palette().orange, format!("Manual action required: {warning}")); }
+                        });
+                        ui.label("Optional dependencies are not installed. Existing file conflicts require separate confirmation.");
+                        ui.horizontal(|ui| {
+                            if ui.button(self.t("Cancel")).clicked() { answer = Some(false); }
+                            if ui.button("Continue").clicked() { answer = Some(true); }
+                        });
+                    }
+                    Dialog::DependencyCheckFailed(_, _, error) => {
+                        ui.label("Required dependencies could not be verified.");
+                        ui.colored_label(self.palette().orange, error);
+                        ui.horizontal(|ui| {
+                            if ui.button(self.t("Cancel")).clicked() { answer = Some(false); }
+                            if ui.button("Install without dependency check").clicked() { answer = Some(true); }
+                        });
+                    }
+                    Dialog::ConfirmProfileInstalls(_, plan, unavailable) => {
+                        ui.label(self.t("Install the following profile mods and required dependencies?"));
+                        egui::ScrollArea::vertical().id_salt("profile-install-confirmation").max_height(240.0).show(ui, |ui| {
+                            for item in &plan.install { ui.label(self.translator.format("Install or update: {p0}", &[&item.name])); }
+                            for dll in &plan.enable { ui.label(self.translator.format("Enable: {p0}", &[dll])); }
+                            for warning in &plan.manual { ui.colored_label(self.palette().orange, self.translator.format("Manual action required: {p0}", &[warning])); }
+                            for dll in unavailable { ui.colored_label(self.palette().orange, self.translator.format("Not available in the catalog: {p0}", &[dll])); }
+                        });
+                        ui.label(self.t("Optional dependencies are not installed. File conflicts require separate confirmation. Apply the profile again after installing."));
+                        ui.horizontal(|ui| {
+                            if ui.button(self.t("Cancel")).clicked() { answer = Some(false); }
+                            if ui.button(self.t("Install all")).clicked() { answer = Some(true); }
+                        });
+                    }
+                    Dialog::ProfileDependencyCheckFailed(error) => {
+                        ui.label(self.t("No profile mods were installed because required dependencies could not be verified."));
+                        ui.colored_label(self.palette().orange, error);
+                        if ui.button(self.t("Close")).clicked() { answer = Some(false); }
+                    }
                     Dialog::AppUpdate(version) => {
                         ui.label(self.translator.format("You are running {p0}. Open the release download page?", &[APP_VERSION]));
                         ui.horizontal(|ui| {
@@ -1836,6 +2395,32 @@ impl App {
                             if ui.button(format!("{} {version}", self.t("Open"))).clicked() {
                                 answer = Some(true);
                             }
+                        });
+                    }
+                    Dialog::ApplyProfile(profile) => {
+                        let missing = crate::profiles::missing(profile, &self.mods);
+                        ui.label(self.t("Apply this profile? Unlisted mods will be disabled and saved INI contents will replace current settings."));
+                        if !missing.is_empty() {
+                            ui.colored_label(self.palette().orange, self.translator.format("{p0} profile mod(s) are not installed.", &[&missing.len().to_string()]));
+                        }
+                        ui.label(self.t("Close the game before applying a profile."));
+                        ui.horizontal(|ui| {
+                            if ui.button(self.t("Cancel")).clicked() { answer = Some(false); }
+                            if ui.button(self.t("Apply profile")).clicked() { answer = Some(true); }
+                        });
+                    }
+                    Dialog::DeleteProfile(_) => {
+                        ui.label(self.t("Delete this saved profile? Installed mods will not be changed."));
+                        ui.horizontal(|ui| {
+                            if ui.button(self.t("Cancel")).clicked() { answer = Some(false); }
+                            if ui.button(self.t("Delete")).clicked() { answer = Some(true); }
+                        });
+                    }
+                    Dialog::UpdateProfile(_) => {
+                        ui.label(self.t("Replace this profile's saved mod states and INI contents with the current configuration?"));
+                        ui.horizontal(|ui| {
+                            if ui.button(self.t("Cancel")).clicked() { answer = Some(false); }
+                            if ui.button(self.t("Update profile")).clicked() { answer = Some(true); }
                         });
                     }
                 }
@@ -1863,15 +2448,25 @@ impl App {
                 }
                 Dialog::ConfirmShop(item) | Dialog::ConfirmLink(item) => {
                     if accepted {
-                        self.start_catalog_install(item, InstallSource::Shop);
+                        self.check_install_dependencies(item);
                     }
                 }
                 Dialog::Overwrite(pending) => {
                     if accepted {
                         self.install_prepared(pending);
                     } else {
-                        self.status =
-                            "Installation cancelled; existing files were not changed.".into();
+                        if self.profile_batch.is_some() {
+                            self.package_failed(
+                                &pending.mod_info,
+                                self.t("File replacement was cancelled."),
+                                true,
+                            );
+                        } else {
+                            self.installing = false;
+                            self.install_queue = None;
+                            self.status =
+                                "Installation cancelled; existing files were not changed.".into();
+                        }
                     }
                 }
                 Dialog::LocalOverwrite(pending) => {
@@ -1900,6 +2495,45 @@ impl App {
                         );
                     }
                 }
+                Dialog::ApplyProfile(profile) => {
+                    if accepted {
+                        self.apply_profile(&profile);
+                    }
+                }
+                Dialog::DeleteProfile(profile) => {
+                    if accepted {
+                        self.delete_profile(&profile.name);
+                    }
+                }
+                Dialog::UpdateProfile(profile) => {
+                    if accepted {
+                        self.update_profile(&profile.name);
+                    }
+                }
+                Dialog::ConfirmDependencies(generation, primary, plan) => {
+                    if accepted && generation == self.installation_generation {
+                        let mut plan = plan;
+                        plan.install.push(primary);
+                        self.start_dependency_plan(plan, None);
+                    } else if accepted {
+                        self.status = "Installation changed; retry the dependency check.".into();
+                    }
+                }
+                Dialog::DependencyCheckFailed(generation, primary, _) => {
+                    if accepted && generation == self.installation_generation {
+                        self.start_catalog_install(primary, InstallSource::Shop);
+                    } else if accepted {
+                        self.status = "Installation changed; retry the dependency check.".into();
+                    }
+                }
+                Dialog::ConfirmProfileInstalls(generation, plan, unavailable) => {
+                    if accepted && generation == self.installation_generation {
+                        self.start_dependency_plan(plan, Some(unavailable));
+                    } else if accepted {
+                        self.status = "Installation changed; retry the dependency check.".into();
+                    }
+                }
+                Dialog::ProfileDependencyCheckFailed(_) => {}
             }
         }
     }
@@ -2236,6 +2870,17 @@ impl eframe::App for App {
             self.status =
                 "Wait for the current installation to finish before closing the app.".into();
         }
+        if self.active_theme == "frutiger_aero" {
+            paint_aero_background(
+                &context.layer_painter(egui::LayerId::background()),
+                context.screen_rect(),
+            );
+        } else if self.active_theme == "x360" {
+            paint_x360_background(
+                &context.layer_painter(egui::LayerId::background()),
+                context.screen_rect(),
+            );
+        }
         egui::TopBottomPanel::bottom("status-bar")
             .frame(
                 egui::Frame::new()
@@ -2249,26 +2894,54 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::symmetric(8, 4)),
             )
             .show(context, |ui| {
-                if self.active_theme == "x360" {
-                    paint_x360_background(ui);
-                } else if self.active_theme == "frutiger_aero" {
-                    paint_aero_background(ui);
+                let busy = self.active_workers.load(Ordering::Acquire) > 0
+                    || !self.cover_pending.is_empty();
+                if busy {
+                    context.request_repaint_after(Duration::from_millis(250));
                 }
+                let status = status_text(&self.status, busy, context.input(|input| input.time));
                 ui.horizontal(|ui| {
                     let width = (ui.available_width() - 125.0).max(0.0);
                     let (rect, _) =
                         ui.allocate_exact_size(egui::vec2(width, 18.0), egui::Sense::hover());
-                    ui.painter().with_clip_rect(rect).text(
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let color = if busy { palette.accent } else { palette.dim };
+                    let (message, dots) = if busy {
+                        (
+                            &status[..status.len() - 4],
+                            Some(&status[status.len() - 3..]),
+                        )
+                    } else {
+                        (status.as_str(), None)
+                    };
+                    let message_width = ui
+                        .painter()
+                        .layout_no_wrap(message.to_owned(), font.clone(), color)
+                        .size()
+                        .x;
+                    let indicator_x = (rect.left() + message_width + 5.0)
+                        .min((rect.right() - 24.0).max(rect.left()));
+                    let clip = if busy {
+                        egui::Rect::from_min_max(rect.min, egui::pos2(indicator_x, rect.bottom()))
+                    } else {
+                        rect
+                    };
+                    ui.painter().with_clip_rect(clip).text(
                         rect.left_center(),
                         egui::Align2::LEFT_CENTER,
-                        &self.status,
-                        egui::TextStyle::Body.resolve(ui.style()),
-                        if self.installing {
-                            palette.accent
-                        } else {
-                            palette.dim
-                        },
+                        message,
+                        font.clone(),
+                        color,
                     );
+                    if let Some(dots) = dots {
+                        ui.painter().with_clip_rect(rect).text(
+                            egui::pos2(indicator_x, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            dots,
+                            font,
+                            color,
+                        );
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(RichText::new(format!("v{APP_VERSION}")).color(palette.dim));
                     });
@@ -2287,11 +2960,6 @@ impl eframe::App for App {
                     .inner_margin(12.0),
             )
             .show(context, |ui| {
-                if self.active_theme == "x360" {
-                    paint_x360_background(ui);
-                } else if self.active_theme == "frutiger_aero" {
-                    paint_aero_background(ui);
-                }
                 self.draw_top(ui);
                 match self.tab {
                     Tab::Installed => self.draw_installed(ui),
@@ -2345,15 +3013,15 @@ impl eframe::App for App {
                     });
                 });
         }
+        self.draw_profiles(context);
         self.update_dialog();
+        self.draw_profile_install_summary(context);
     }
 }
 
-fn paint_x360_background(ui: &egui::Ui) {
-    let screen = ui.ctx().screen_rect();
-    let rect = ui.max_rect();
+fn paint_x360_background(painter: &egui::Painter, rect: egui::Rect) {
     let color_at = |y: f32| {
-        let t = ((y - screen.top()) / screen.height().max(1.0)).clamp(0.0, 1.0);
+        let t = ((y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
         let gray = (140.0 + 70.0 * t) as u8;
         Color32::from_rgb(gray, gray.saturating_add(2), gray.saturating_add(1))
     };
@@ -2364,14 +3032,12 @@ fn paint_x360_background(ui: &egui::Ui) {
     mesh.colored_vertex(rect.left_bottom(), color_at(rect.bottom()));
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
-    ui.painter().add(egui::Shape::mesh(mesh));
+    painter.add(egui::Shape::mesh(mesh));
 }
 
-fn paint_aero_background(ui: &egui::Ui) {
-    let screen = ui.ctx().screen_rect();
-    let rect = ui.max_rect();
+fn paint_aero_background(painter: &egui::Painter, rect: egui::Rect) {
     let color_at = |y: f32| {
-        let t = ((y - screen.top()) / screen.height().max(1.0)).clamp(0.0, 1.0);
+        let t = ((y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
         Color32::from_rgba_unmultiplied(
             (53.0 + 122.0 * t) as u8,
             (141.0 + 87.0 * t) as u8,
@@ -2386,15 +3052,15 @@ fn paint_aero_background(ui: &egui::Ui) {
     mesh.colored_vertex(rect.left_bottom(), color_at(rect.bottom()));
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
-    ui.painter().add(egui::Shape::mesh(mesh));
+    painter.add(egui::Shape::mesh(mesh));
 
     let shine = egui::Rect::from_min_max(
         rect.min,
-        egui::pos2(rect.right(), (screen.top() + 110.0).min(rect.bottom())),
+        egui::pos2(rect.right(), (rect.top() + 110.0).min(rect.bottom())),
     );
     if shine.is_positive() {
         paint_aero_gradient(
-            ui.painter(),
+            painter,
             shine,
             Color32::from_white_alpha(70),
             Color32::TRANSPARENT,
@@ -2429,12 +3095,7 @@ fn paint_aero_panel(ui: &egui::Ui, rect: egui::Rect) {
         ),
     );
     if shine.is_positive() {
-        paint_aero_gradient(
-            painter,
-            shine,
-            Color32::from_white_alpha(80),
-            Color32::TRANSPARENT,
-        );
+        painter.rect_filled(shine, 7.0, Color32::from_white_alpha(35));
     }
     painter.rect_stroke(
         rect,
@@ -2450,7 +3111,7 @@ fn prepare_local_install(
     game: Game,
     manifest_dir: PathBuf,
 ) -> Result<PendingLocalInstall> {
-    const LIMIT: u64 = 200 * 1024 * 1024;
+    const LIMIT: u64 = core::PACKAGE_DOWNLOAD_LIMIT;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -2476,7 +3137,7 @@ fn prepare_local_install(
     let copied = std::io::copy(&mut (&mut input).take(LIMIT + 1), &mut snapshot)?;
     anyhow::ensure!(
         copied <= LIMIT,
-        "The dropped file exceeds the 200 MiB limit."
+        "The dropped file exceeds the 512 MiB per-package limit."
     );
     snapshot.flush()?;
     let target_dir = root.join(game.mods_folder());
@@ -2698,7 +3359,10 @@ fn pane_ui(ui: &mut egui::Ui, rect: egui::Rect) -> egui::Ui {
             .max_rect(rect)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
-    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    child.set_clip_rect(
+        rect.expand(ui.visuals().clip_rect_margin)
+            .intersect(ui.clip_rect()),
+    );
     child
 }
 
@@ -3058,6 +3722,199 @@ fn match_catalog<'a>(catalog: &'a [CatalogMod], item: &InstalledMod) -> Option<&
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn cached_download_counts_survive_restart_and_preserve_fresh_totals() {
+        let preferences = Preferences {
+            download_counts: HashMap::from([
+                ("cached".into(), 937),
+                ("fresh".into(), 1000),
+                ("zero".into(), 0),
+            ]),
+            ..Default::default()
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let saved = serde_json::to_vec(&preferences).unwrap();
+        crate::core::atomic_write(&path, &saved).unwrap();
+        let restored: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut catalog = [
+            ("cached", None),
+            ("fresh", Some(1200)),
+            ("zero", None),
+            ("unknown", None),
+        ]
+        .map(|(slug, downloads)| CatalogMod {
+            slug: slug.into(),
+            downloads,
+            ..Default::default()
+        });
+        restore_cached_download_counts(&mut catalog, &restored.download_counts);
+        assert_eq!(
+            catalog.map(|item| item.downloads),
+            [Some(937), Some(1200), Some(0), None]
+        );
+        let legacy: Preferences = serde_json::from_str(r#"{"theme":"x360"}"#).unwrap();
+        assert!(legacy.download_counts.is_empty());
+    }
+
+    #[test]
+    fn most_popular_orders_download_totals_before_unknown_counts() {
+        let mut catalog = [
+            ("Unknown", None),
+            ("Zero", Some(0)),
+            ("Beta", Some(100)),
+            ("Popular", Some(12000)),
+            ("Alpha", Some(100)),
+        ]
+        .map(|(name, downloads)| CatalogMod {
+            name: name.into(),
+            downloads,
+            ..Default::default()
+        });
+        catalog.sort_by(compare_popularity);
+        assert_eq!(
+            catalog.map(|item| item.name),
+            ["Popular", "Alpha", "Beta", "Zero", "Unknown"]
+        );
+    }
+
+    #[test]
+    fn pane_edges_do_not_clip_hovered_button_outlines() {
+        for theme in [
+            "fh2mods",
+            "default",
+            "rusty",
+            "steam2003",
+            "xone",
+            "x360",
+            "acrylic",
+            "frutiger_aero",
+        ] {
+            let context = egui::Context::default();
+            configure_theme(&context, theme);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+            let button_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+            let hovered = std::cell::Cell::new(false);
+            let mut draw = |ctx: &egui::Context| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect =
+                        egui::Rect::from_min_size(egui::pos2(50.0, 50.0), egui::vec2(190.0, 100.0));
+                    let mut pane = pane_ui(ui, rect);
+                    let response = pane.add_sized([190.0, 37.0], egui::Button::new("General"));
+                    button_rect.set(response.rect);
+                    hovered.set(response.hovered());
+                });
+            };
+            let _ = context.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                &mut draw,
+            );
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerMoved(button_rect.get().center())],
+                    ..Default::default()
+                },
+                &mut draw,
+            );
+            assert!(hovered.get(), "{theme}");
+            let outline = output.shapes.iter().find(|shape| {
+                matches!(&shape.shape, egui::Shape::Rect(rect) if rect.stroke.color == colors::Palette::for_theme(theme).accent)
+            }).expect("hover outline");
+            assert!(
+                outline
+                    .clip_rect
+                    .contains_rect(outline.shape.visual_bounding_rect()),
+                "{theme}: hover outline was clipped"
+            );
+        }
+    }
+
+    #[test]
+    fn gradient_backgrounds_cover_viewport_instead_of_separate_panel_blocks() {
+        for paint in [paint_aero_background, paint_x360_background] {
+            let context = egui::Context::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    paint(&ctx.layer_painter(egui::LayerId::background()), screen);
+                },
+            );
+            let background = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Mesh(mesh) if mesh.vertices.len() == 4 => {
+                        Some((shape.clip_rect, mesh))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(background.0.contains_rect(screen));
+            assert_eq!(background.1.vertices[0].pos, screen.left_top());
+            assert_eq!(background.1.vertices[3].pos, screen.left_bottom());
+        }
+    }
+
+    #[test]
+    fn profile_batch_continues_after_failure_and_skips_dependent_mods() {
+        let item = |slug: &str| CatalogMod {
+            slug: slug.into(),
+            name: slug.into(),
+            ..Default::default()
+        };
+        let mut batch = ProfileBatch::new(
+            HashMap::from([
+                ("child".into(), vec!["installed-bridge".into()]),
+                ("installed-bridge".into(), vec!["drizzle".into()]),
+            ]),
+            vec!["unavailable.dll".into()],
+        );
+        let mut queue: VecDeque<_> = ["drizzle", "child", "independent"]
+            .into_iter()
+            .map(item)
+            .collect();
+        let translator = Translator::new("en").unwrap();
+        let drizzle = batch.next(&mut queue, &translator).unwrap();
+        batch.failed(&drizzle, "Download failed".into(), false);
+        assert_eq!(
+            batch.next(&mut queue, &translator).unwrap().slug,
+            "independent"
+        );
+        batch.summary.installed += 1;
+        assert!(batch.next(&mut queue, &translator).is_none());
+        assert_eq!(batch.summary.installed, 1);
+        assert_eq!(
+            batch.summary.failed,
+            [("drizzle".into(), "Download failed".into())]
+        );
+        assert_eq!(batch.summary.skipped.len(), 2);
+        assert!(batch.summary.skipped[1].1.contains("drizzle"));
+    }
+
+    #[test]
+    fn status_animation_only_changes_while_workers_are_active() {
+        assert_eq!(status_text("Installing…", false, 1.0), "Installing…");
+        assert_eq!(status_text("Installing…", true, 0.0), "Installing .  ");
+        assert_eq!(status_text("Installing...", true, 0.25), "Installing .. ");
+        assert_eq!(status_text("Installing…", true, 0.5), "Installing ...");
+        assert_eq!(status_text("Installing…", true, 0.75), "Installing  ..");
+        assert_eq!(status_text("Installing…", true, 1.0), "Installing   .");
+        let count = Arc::new(AtomicUsize::new(1));
+        drop(WorkerActivity {
+            count: count.clone(),
+            context: egui::Context::default(),
+        });
+        assert_eq!(count.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn long_ini_can_scroll_without_hiding_save_controls() {
