@@ -2,6 +2,7 @@ pub mod core;
 pub mod dependencies;
 pub mod github;
 pub mod logs;
+mod plugin_install;
 mod plugin_updates;
 pub mod plugins;
 pub mod profiles;

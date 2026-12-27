@@ -76,6 +76,10 @@ this settings page loads disabled plugins for their settings only; their
 native code still runs with the launcher's permissions. Their other
 contributions remain disabled.
 
+Drop a plugin folder or ZIP onto the Plugins page to install it. The launcher
+validates the package separately and offers to restart; existing plugins are
+not overwritten. A plugin becomes active after restarting the launcher.
+
 Plugins may add tabs, actions, requirement panels, themes, fonts, languages,
 and compatible Azimuth games. Plugin games keep separate paths, mod state,
 and profiles; they do not automatically gain access to the FH2Mods shop or

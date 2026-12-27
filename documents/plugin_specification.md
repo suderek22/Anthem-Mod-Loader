@@ -10,6 +10,14 @@ executes native code with the launcher's permissions. Their other contributions
 remain disabled. Enable/disable changes require a restart. Plugin resources may
 be kept alongside the DLL.
 
+On the Plugins page, drop a plugin folder or ZIP to install it. The package
+must contain `plugin.dll` at its root, optionally inside one enclosing folder,
+and may contain resource files. The launcher validates the plugin in a separate
+process before installing it and offers to restart; otherwise the plugin is
+initialized on the next launch. Existing plugin IDs or destination folders are
+never overwritten. Archives and folders cannot contain links, unsafe paths,
+more than 4096 entries, or more than 512 MiB of files.
+
 ## ABI
 
 `plugins\sdk\anthem_plugin.h` defines the versioned C ABI. Export

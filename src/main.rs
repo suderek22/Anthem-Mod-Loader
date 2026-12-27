@@ -2,8 +2,10 @@
 
 fn main() {
     if let Err(error) = anthem_mod_loader::ui::run() {
-        if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--validate-plugin"))
-        {
+        if matches!(
+            std::env::args().nth(1).as_deref(),
+            Some("--validate-plugin" | "--inspect-plugin")
+        ) {
             eprintln!("{error:#}");
         } else {
             report_error(&format!("{error:#}"));

@@ -759,6 +759,15 @@ mod tests {
             "Restart the launcher to apply plugin changes.",
             "Checking for plugin updates…",
             "Open release",
+            "Drop a plugin folder or ZIP here to install.",
+            "Drop one plugin folder or ZIP at a time.",
+            "Drop the folder or ZIP over the Plugins page.",
+            "Open plugin settings first to verify the identity of disabled plugins.",
+            "Installing plugin…",
+            "Installed {p0}. Restart to initialize it.",
+            "Restart to initialize this plugin.",
+            "Restart launcher",
+            "{p0} was installed. Restart now to initialize it?",
         ] {
             let translations = &extra[key];
             assert_eq!(translations.len(), LANGUAGES.len() - 1, "{key}");

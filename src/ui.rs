@@ -388,6 +388,7 @@ enum Dialog {
     LocalOverwrite(PendingLocalInstall),
     Uninstall(InstalledMod),
     RemovePlugin(String, Option<crate::plugins::Metadata>),
+    RestartAfterPluginInstall(String),
     UpdateAll(u64, Vec<(InstalledMod, ReleaseUpdate)>),
     AppUpdate(String),
     ApplyProfile(crate::profiles::Profile),
@@ -534,6 +535,7 @@ enum UiEvent {
         id: String,
         result: Result<(), String>,
     },
+    PluginInstalled(Result<crate::plugins::Metadata, String>),
     PackagePrepared {
         mod_info: CatalogMod,
         result: Result<PendingInstall, String>,
@@ -622,6 +624,25 @@ fn navigation_tab(
     response
 }
 
+fn paint_installed_badge(ui: &egui::Ui, center: egui::Pos2, green: egui::Color32) {
+    ui.painter().circle_filled(center, 11.0, green);
+    let brightness =
+        u32::from(green.r()) * 299 + u32::from(green.g()) * 587 + u32::from(green.b()) * 114;
+    let check_color = if brightness >= 150_000 {
+        egui::Color32::BLACK
+    } else {
+        egui::Color32::WHITE
+    };
+    ui.painter().add(egui::Shape::line(
+        vec![
+            center + egui::vec2(-5.0, 0.0),
+            center + egui::vec2(-1.5, 4.0),
+            center + egui::vec2(5.5, -4.0),
+        ],
+        egui::Stroke::new(2.0_f32, check_color),
+    ));
+}
+
 pub struct App {
     prefs: Preferences,
     translator: Translator,
@@ -631,6 +652,8 @@ pub struct App {
     missing_plugin_game: Option<String>,
     plugins: crate::plugins::Discovery,
     disabled_plugin_settings: HashMap<std::path::PathBuf, Result<crate::plugins::Plugin, String>>,
+    newly_installed_plugins: Vec<crate::plugins::Metadata>,
+    pending_plugin_restart: Option<String>,
     plugin_updates: HashMap<String, ReleaseUpdate>,
     plugin_update_pending: HashSet<String>,
     plugin_update_errors: HashMap<String, String>,
@@ -706,9 +729,60 @@ pub struct App {
     last_context: Option<egui::Context>,
 }
 
+#[cfg(windows)]
+fn wait_for_previous_process(pid: u32) -> Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            return Ok(());
+        }
+        return Err(error).context("Could not wait for the previous launcher");
+    }
+    let result = unsafe { WaitForSingleObject(handle, INFINITE) };
+    let wait_error = (result != WAIT_OBJECT_0).then(std::io::Error::last_os_error);
+    unsafe { CloseHandle(handle) };
+    if let Some(error) = wait_error {
+        return Err(error).context("Could not wait for the previous launcher");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn wait_for_previous_process(_pid: u32) -> Result<()> {
+    anyhow::bail!("Restart is only supported on Windows")
+}
+
 pub fn run() -> Result<()> {
     let mut arguments = std::env::args_os().skip(1);
-    if arguments.next().as_deref() == Some(std::ffi::OsStr::new("--validate-plugin")) {
+    let first = arguments.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("--inspect-plugin")) {
+        let directory = arguments.next().context("Missing plugin directory")?;
+        let output = arguments.next().context("Missing plugin metadata output")?;
+        anyhow::ensure!(
+            arguments.next().is_none(),
+            "Unexpected plugin inspection argument"
+        );
+        let plugin = crate::plugins::load(Path::new(&directory))?;
+        fs::write(output, serde_json::to_vec(&plugin.metadata)?)?;
+        return Ok(());
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--restart-after")) {
+        let pid = arguments
+            .next()
+            .context("Missing previous process ID")?
+            .to_str()
+            .context("Invalid previous process ID")?
+            .parse::<u32>()
+            .context("Invalid previous process ID")?;
+        anyhow::ensure!(arguments.next().is_none(), "Unexpected restart argument");
+        wait_for_previous_process(pid)?;
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--validate-plugin")) {
         let directory = arguments.next().context("Missing plugin directory")?;
         let id = arguments.next().context("Missing plugin ID")?;
         let repository = arguments.next().context("Missing plugin repository")?;
@@ -928,6 +1002,8 @@ impl App {
             plugin_update_installing: HashSet::new(),
             plugin_updates_staged: staged,
             disabled_plugin_settings: HashMap::new(),
+            newly_installed_plugins: Vec::new(),
+            pending_plugin_restart: None,
             selected_plugin_tab: None,
             selected_plugin_settings: None,
             plugin_query: String::new(),
@@ -2340,6 +2416,9 @@ impl App {
                         self.about_update_status = self
                             .translator
                             .format("Version {p0} is available.", &[&update.version]);
+                        if let Some(Dialog::RestartAfterPluginInstall(name)) = &self.dialog {
+                            self.pending_plugin_restart = Some(name.clone());
+                        }
                         self.dialog = Some(Dialog::AppUpdate(update.version));
                     }
                     Ok(None) => {
@@ -2414,6 +2493,20 @@ impl App {
                             self.status = format!("Could not discard plugin update: {error}");
                             self.plugin_update_errors.insert(id, error);
                         }
+                    }
+                }
+                UiEvent::PluginInstalled(result) => {
+                    self.installing = false;
+                    match result {
+                        Ok(metadata) => {
+                            self.status = self.translator.format(
+                                "Installed {p0}. Restart to initialize it.",
+                                &[&metadata.name],
+                            );
+                            self.pending_plugin_restart = Some(metadata.name.clone());
+                            self.newly_installed_plugins.push(metadata);
+                        }
+                        Err(error) => self.status = format!("Could not install plugin: {error}"),
                     }
                 }
                 UiEvent::DependenciesResolved {
@@ -2689,6 +2782,11 @@ impl App {
     }
 
     fn update_dialog(&mut self) {
+        if self.dialog.is_none()
+            && let Some(name) = self.pending_plugin_restart.take()
+        {
+            self.dialog = Some(Dialog::RestartAfterPluginInstall(name));
+        }
         let Some(dialog) = self.dialog.clone() else {
             return;
         };
@@ -2712,6 +2810,7 @@ impl App {
                 self.t("Remove plugin"),
                 metadata.as_ref().map_or(folder.as_str(), |item| &item.name)
             ),
+            Dialog::RestartAfterPluginInstall(_) => self.t("Restart launcher"),
             Dialog::UpdateAll(..) => self.t("Update all mods"),
             Dialog::AppUpdate(version) => format!(
                 "{}: {version}",
@@ -2848,6 +2947,20 @@ impl App {
                                 answer = Some(false);
                             }
                             if ui.button(self.t("Remove")).clicked() {
+                                answer = Some(true);
+                            }
+                        });
+                    }
+                    Dialog::RestartAfterPluginInstall(name) => {
+                        ui.label(self.translator.format(
+                            "{p0} was installed. Restart now to initialize it?",
+                            &[name],
+                        ));
+                        ui.horizontal(|ui| {
+                            if ui.button(self.t("No")).clicked() {
+                                answer = Some(false);
+                            }
+                            if ui.button(self.t("Yes")).clicked() {
                                 answer = Some(true);
                             }
                         });
@@ -3010,6 +3123,27 @@ impl App {
                 Dialog::RemovePlugin(folder, metadata) => {
                     if accepted {
                         self.schedule_plugin_removal(&folder, metadata.as_ref());
+                    }
+                }
+                Dialog::RestartAfterPluginInstall(name) => {
+                    if accepted {
+                        if self.installing || !self.plugin_update_installing.is_empty() {
+                            self.status = self.t("Wait for the current operation to finish.");
+                            self.dialog = Some(Dialog::RestartAfterPluginInstall(name));
+                            return;
+                        }
+                        let restart = std::env::current_exe().and_then(|executable| {
+                            std::process::Command::new(executable)
+                                .arg("--restart-after")
+                                .arg(std::process::id().to_string())
+                                .spawn()
+                        });
+                        match restart {
+                            Ok(_) => self.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                            Err(error) => {
+                                self.status = format!("Could not restart launcher: {error}")
+                            }
+                        }
                     }
                 }
                 Dialog::UpdateAll(generation, items) => {
@@ -4517,6 +4651,24 @@ fn match_catalog<'a>(catalog: &'a [CatalogMod], item: &InstalledMod) -> Option<&
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn restart_waits_for_previous_process_to_exit() {
+        let mut child = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Milliseconds 800",
+            ])
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        wait_for_previous_process(child.id()).unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(300));
+        assert!(child.wait().unwrap().success());
+    }
 
     #[test]
     fn zebra_stripes_only_unselected_data_rows() {

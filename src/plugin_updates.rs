@@ -9,8 +9,8 @@ use std::path::{Component, Path, PathBuf};
 use zip::ZipArchive;
 
 const MANAGED_FILE: &str = ".anthem-plugin-files.json";
-const ENTRY_LIMIT: usize = 4096;
-const EXPANDED_LIMIT: u64 = 512 * 1024 * 1024;
+pub(crate) const ENTRY_LIMIT: usize = 4096;
+pub(crate) const EXPANDED_LIMIT: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Pending {
@@ -48,7 +48,7 @@ pub(crate) fn regular_metadata(path: &Path) -> Result<fs::Metadata> {
     Ok(metadata)
 }
 
-fn safe_name(value: &str) -> Result<String> {
+pub(crate) fn safe_name(value: &str) -> Result<String> {
     let value = value.replace('\\', "/");
     ensure!(
         !value.is_empty()

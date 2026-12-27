@@ -298,24 +298,11 @@ fn draw_tile(
         );
     }
     if installed {
-        let center = image_rect.left_top() + egui::vec2(16.0, 16.0);
-        ui.painter().circle_filled(center, 11.0, palette.green);
-        let brightness = u32::from(palette.green.r()) * 299
-            + u32::from(palette.green.g()) * 587
-            + u32::from(palette.green.b()) * 114;
-        let check_color = if brightness >= 150_000 {
-            Color32::BLACK
-        } else {
-            Color32::WHITE
-        };
-        ui.painter().add(egui::Shape::line(
-            vec![
-                center + egui::vec2(-5.0, 0.0),
-                center + egui::vec2(-1.5, 4.0),
-                center + egui::vec2(5.5, -4.0),
-            ],
-            egui::Stroke::new(2.0_f32, check_color),
-        ));
+        super::paint_installed_badge(
+            ui,
+            image_rect.left_top() + egui::vec2(16.0, 16.0),
+            palette.green,
+        );
     }
     let download_id = ui.make_persistent_id(("shop-tile-download", &item.slug));
     let show_download =
