@@ -230,12 +230,28 @@ pub enum Widget {
         label: String,
         value: String,
     },
+    Select {
+        id: String,
+        label: String,
+        value: String,
+        options: Vec<WidgetOption>,
+    },
+    ButtonRow {
+        buttons: Vec<WidgetOption>,
+    },
     Separator,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WidgetOption {
+    pub id: String,
+    pub label: String,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct View {
     pub widgets: Vec<Widget>,
+    pub repaint_after_ms: Option<u64>,
 }
 
 impl Plugin {

@@ -6,6 +6,11 @@ authors = ["suderek22"]
 description = "Portable companion for Azimuth and the Forza mod platforms"
 build = "build.rs"
 
+[workspace]
+members = ['plugins\calculator', 'plugins\changelog', 'plugins\sdk-rust']
+default-members = ["."]
+resolver = "3"
+
 [dependencies]
 ab_glyph = "0.2"
 anyhow = "1"

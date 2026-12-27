@@ -59,6 +59,24 @@ Persist your own settings under `plugin-data\<plugin-id>` rather than in the
 managed package directory. The Hello Plugin demonstrates loading and
 atomically saving a checkbox.
 
+## Building the included Rust plugins
+
+The changelog and calculator plugins use the small Rust ABI helper in
+`plugins\sdk-rust`. From an x64 Visual Studio developer command prompt with
+Rust installed, run:
+
+```bat
+cargo build --release --target x86_64-pc-windows-msvc -p anthem-changelog-plugin -p anthem-calculator-plugin
+```
+
+Copy `target\x86_64-pc-windows-msvc\release\anthem_changelog_plugin.dll` to
+`%APPDATA%\AnthemModLoader\plugins\FH2Mods Changelog\plugin.dll`, and copy
+`anthem_calculator_plugin.dll` from the same release directory to
+`%APPDATA%\AnthemModLoader\plugins\Calculator\plugin.dll`. Restart the
+launcher. These plugins require a launcher build supporting the `select` and
+`button_row` widgets. Their repository fields are empty until releases are
+published, so the launcher's GitHub update and report buttons are unavailable.
+
 To contribute an Azimuth game, add for example:
 
 ```json

@@ -41,6 +41,14 @@ types are `heading` and `label` (`text`); `button` (`id`, `label`); `checkbox`
 "panel":...,"id":...,"value":...,"context":...}`. Return an object,
 optionally containing a `status` string. The plugin owns its widget state.
 
+The host also supports `select` (`id`, `label`, `value`, and `options`, each
+with string `id` and `label`) and `button_row` (`buttons`, each with `id` and
+`label`). A select event carries the chosen option ID as its value. A render
+response may request another frame with `repaint_after_ms` (100–60000 ms).
+These additions require a launcher build that supports them; older v1 builds
+will report an unknown widget. Background work must keep its DLL loaded until
+its threads have stopped, including when a plugin is unloaded.
+
 Action surfaces are `installed_toolbar`, `installed_game`, `installed_detail`,
 `installed_context`, `installed_requirements`, `shop_context`, and
 `shop_requirements`. A button click invokes `{"method":"action","surface":...,

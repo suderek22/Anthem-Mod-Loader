@@ -33,6 +33,12 @@ fn draw_plugin_panel(
         "context": context,
     }))?;
     let view: View = serde_json::from_value(response).context("Invalid plugin panel")?;
+    if let Some(milliseconds) = view.repaint_after_ms {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(
+                milliseconds.clamp(100, 60_000),
+            ));
+    }
     let mut event = None;
     ui.push_id((&plugin.metadata.id, surface, panel), |ui| {
         for widget in view.widgets {
@@ -76,6 +82,46 @@ fn draw_plugin_panel(
                             .changed()
                         {
                             event = Some((id, serde_json::json!(value)));
+                        }
+                    });
+                }
+                Widget::Select {
+                    id,
+                    label,
+                    mut value,
+                    options,
+                } => {
+                    let selected = options
+                        .iter()
+                        .find(|option| option.id == value)
+                        .map_or(value.as_str(), |option| option.label.as_str())
+                        .to_owned();
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        egui::ComboBox::from_id_salt(&id)
+                            .selected_text(selected)
+                            .show_ui(ui, |ui| {
+                                for option in options {
+                                    if ui
+                                        .selectable_value(&mut value, option.id, option.label)
+                                        .changed()
+                                    {
+                                        event = Some((id.clone(), serde_json::json!(value)));
+                                    }
+                                }
+                            });
+                    });
+                }
+                Widget::ButtonRow { buttons } => {
+                    ui.horizontal_wrapped(|ui| {
+                        for button in buttons {
+                            if ui
+                                .push_id(&button.id, |ui| ui.button(button.label))
+                                .inner
+                                .clicked()
+                            {
+                                event = Some((button.id, serde_json::Value::Null));
+                            }
                         }
                     });
                 }

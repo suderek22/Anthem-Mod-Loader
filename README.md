@@ -86,6 +86,15 @@ plugin folders are retained in
 `%APPDATA%\AnthemModLoader\plugin-update-backups`; these backups can contain
 personal settings. The FH2Mods plugin catalog is not available yet.
 
+Two additional plugins can be built from this repository: **FH2Mods
+Changelog** displays release notes below shop requirements (three releases by
+default; configurable from one to five in Settings > Plugins), and
+**Calculator** adds a four-function calculator tab. The changelog plugin
+requests public FH2Mods data, caches results for the current session, and
+respects the service's rate limit. These plugins do not yet have published
+update repositories. See the creation guide for build and installation steps.
+They require a launcher build supporting the `select` and `button_row` widgets.
+
 The [plugin specification](https://github.com/suderek22/Anthem-Mod-Loader/blob/main/documents/plugin_specification.md) and
 [creation guide](https://github.com/suderek22/Anthem-Mod-Loader/blob/main/documents/plugin_creation.md) describe the versioned C
 interface and the Hello Plugin example.

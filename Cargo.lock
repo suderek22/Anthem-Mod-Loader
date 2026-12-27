@@ -76,6 +76,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "anthem-calculator-plugin"
+version = "1.0.0"
+dependencies = [
+ "anthem-plugin-sdk",
+ "serde_json",
+]
+
+[[package]]
+name = "anthem-changelog-plugin"
+version = "1.0.0"
+dependencies = [
+ "anthem-plugin-sdk",
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "anthem-mod-loader"
 version = "0.7.0"
 dependencies = [
@@ -103,6 +124,13 @@ dependencies = [
  "winreg",
  "winres",
  "zip",
+]
+
+[[package]]
+name = "anthem-plugin-sdk"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

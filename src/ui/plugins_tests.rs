@@ -41,6 +41,154 @@ fn automatic_update_checks_are_opt_in_and_deduplicated() {
     );
 }
 
+fn plugin_test_input(events: Vec<egui::Event>) -> egui::RawInput {
+    egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(700.0, 600.0),
+        )),
+        events,
+        ..Default::default()
+    }
+}
+
+fn click_plugin_text(context: &egui::Context, draw: &mut impl FnMut(&egui::Context), label: &str) {
+    let output = context.run(plugin_test_input(vec![]), &mut *draw);
+    let position = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == label => {
+                Some(text.pos + text.galley.size() / 2.0)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("plugin text {label:?} not found"));
+    for pressed in [true, false] {
+        let _ = context.run(
+            plugin_test_input(vec![
+                egui::Event::PointerMoved(position),
+                egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            &mut *draw,
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a separately built calculator plugin DLL"]
+fn calculator_buttons_are_rendered_and_invoked() {
+    let directory = std::env::var_os("ANTHEM_TEST_CALCULATOR_DIR").unwrap();
+    let plugin = crate::plugins::load(std::path::Path::new(&directory)).unwrap();
+    let context = egui::Context::default();
+    let mut draw = |ctx: &egui::Context| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            draw_plugin_panel(ui, &plugin, "tab", "calculator", &serde_json::Value::Null).unwrap();
+        });
+    };
+    for label in ["7", "+", "2", "="] {
+        click_plugin_text(&context, &mut draw, label);
+    }
+    let view = plugin
+        .invoke(&serde_json::json!({
+            "method": "render", "surface": "tab", "panel": "calculator"
+        }))
+        .unwrap();
+    assert!(
+        view["widgets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|widget| widget["type"] == "heading" && widget["text"] == "9")
+    );
+}
+
+#[test]
+#[ignore = "requires a separately built changelog plugin DLL and isolated APPDATA"]
+fn changelog_selector_persists_the_selected_count() {
+    let directory = std::env::var_os("ANTHEM_TEST_CHANGELOG_DIR").unwrap();
+    let plugin = crate::plugins::load(std::path::Path::new(&directory)).unwrap();
+    assert!(
+        plugin
+            .contributions
+            .panels
+            .iter()
+            .any(|panel| panel.surface == "shop_requirements" && panel.id == "changelog")
+    );
+    let context = egui::Context::default();
+    let mut draw = |ctx: &egui::Context| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            draw_plugin_panel(
+                ui,
+                &plugin,
+                "settings",
+                "settings",
+                &serde_json::Value::Null,
+            )
+            .unwrap();
+        });
+    };
+    click_plugin_text(&context, &mut draw, "3");
+    click_plugin_text(&context, &mut draw, "5");
+    let path = std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap())
+        .join("AnthemModLoader")
+        .join("plugin-data")
+        .join("changelog")
+        .join("settings.txt");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "5");
+}
+
+#[test]
+#[ignore = "requires a built changelog plugin, isolated APPDATA and live FH2Mods access"]
+fn changelog_plugin_loads_live_release_notes() {
+    let directory = std::env::var_os("ANTHEM_TEST_CHANGELOG_DIR").unwrap();
+    let plugin = crate::plugins::load(std::path::Path::new(&directory)).unwrap();
+    let request = serde_json::json!({
+        "method": "render", "surface": "shop_requirements", "panel": "changelog",
+        "context": {"mod": {"slug": "extra-options"}}
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    loop {
+        let response = plugin.invoke(&request).unwrap();
+        if response.get("repaint_after_ms").is_none() {
+            let widgets = response["widgets"].as_array().unwrap();
+            assert_eq!(
+                widgets
+                    .iter()
+                    .filter(|widget| widget["type"] == "heading")
+                    .count(),
+                3,
+                "{response}"
+            );
+            plugin
+                .invoke(&serde_json::json!({
+                    "method": "event", "surface": "settings", "panel": "settings",
+                    "id": "count", "value": "1"
+                }))
+                .unwrap();
+            let updated = plugin.invoke(&request).unwrap();
+            assert!(updated.get("repaint_after_ms").is_none());
+            assert_eq!(
+                updated["widgets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|widget| widget["type"] == "heading")
+                    .count(),
+                1
+            );
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "changelog timed out");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
 #[test]
 #[ignore = "requires a separately built Hello Plugin DLL"]
 fn plugin_game_restores_and_manages_only_its_own_mods() {
