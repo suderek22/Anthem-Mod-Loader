@@ -431,6 +431,14 @@ fn compatible_catalog(catalog: &[CatalogMod], game: Game) -> Vec<CatalogMod> {
         .collect()
 }
 
+fn catalog_requirements(game: &Game, slug: &str) -> Result<Vec<ModRequirement>> {
+    anyhow::ensure!(
+        *game != Game::Fh3,
+        "FH3 requirements are not provided by the catalog. Check the GitHub project and install required dependencies manually."
+    );
+    registry::fetch_website_requirements(slug)
+}
+
 fn install_loader_dll(
     game: Game,
     mod_info: &CatalogMod,
@@ -460,6 +468,7 @@ fn install_loader_dll(
 #[derive(Clone)]
 struct PendingInstall {
     archive: Arc<Mutex<fs::File>>,
+    kind: LocalPackageKind,
     mod_info: CatalogMod,
     root: PathBuf,
     target_dir: PathBuf,
@@ -474,6 +483,40 @@ struct PendingInstall {
 enum LocalPackageKind {
     Dll(String),
     Zip,
+}
+
+fn mod_latest_release(
+    game: &Game,
+    item: &InstalledMod,
+    force: bool,
+) -> Result<Option<ReleaseUpdate>> {
+    if *game == Game::Fh3 && !item.root_loader {
+        github::latest_fh3_release(&item.repository, Some(&item.version), force)
+    } else {
+        github::latest_release(&item.repository, Some(&item.version), force)
+    }
+}
+
+fn fh3_release_kind(
+    update: &ReleaseUpdate,
+    required_dll: Option<&str>,
+) -> Result<LocalPackageKind> {
+    let name = &update.asset_name;
+    if name.to_ascii_lowercase().ends_with(".dll") {
+        core::validate_downloaded_mod_dll_name(name)?;
+        anyhow::ensure!(
+            required_dll.is_none_or(|required| required.eq_ignore_ascii_case(name)),
+            "The release DLL {name} does not match the installed mod DLL {}.",
+            required_dll.unwrap_or_default()
+        );
+        Ok(LocalPackageKind::Dll(name.clone()))
+    } else {
+        anyhow::ensure!(
+            name.to_ascii_lowercase().ends_with(".zip"),
+            "The release asset is not a ZIP or DLL package."
+        );
+        Ok(LocalPackageKind::Zip)
+    }
 }
 
 #[derive(Clone)]
@@ -491,6 +534,7 @@ struct PendingLocalInstall {
 enum UiEvent {
     BugReport(Result<bug_report::BugReport, String>),
     Catalog(Result<Vec<CatalogMod>, String>),
+    Fh3Catalog(Result<(Vec<CatalogMod>, Vec<String>), String>),
     CatalogDownloadCount {
         slug: String,
         count: Option<u64>,
@@ -770,6 +814,9 @@ pub struct App {
     catalog: Vec<CatalogMod>,
     selected_catalog: Option<String>,
     catalog_loading: bool,
+    fh3_catalog_loading: bool,
+    fh3_catalog_loaded: bool,
+    fh3_catalog_error: Option<String>,
     catalog_downloads_loading: bool,
     catalog_downloads_error: Option<String>,
     catalog_revision: usize,
@@ -1115,6 +1162,9 @@ impl App {
             catalog: Vec::new(),
             selected_catalog: None,
             catalog_loading: false,
+            fh3_catalog_loading: false,
+            fh3_catalog_loaded: false,
+            fh3_catalog_error: None,
             catalog_downloads_loading: false,
             catalog_downloads_error: None,
             catalog_revision: 0,
@@ -1172,6 +1222,9 @@ impl App {
         };
         app.refresh_all();
         app.refresh_catalog();
+        if app.game == Game::Fh3 {
+            app.refresh_fh3_catalog(false);
+        }
         app.check_app_update();
         app.check_automatic_plugin_updates();
         if app.root.is_some() {
@@ -1293,13 +1346,14 @@ impl App {
                             .catalog
                             .iter()
                             .filter(|candidate| {
-                                (!item.repository.is_empty()
-                                    && github::same_repository(
-                                        &candidate.repository,
-                                        &item.repository,
-                                    ))
-                                    || (item.repository.is_empty()
-                                        && candidate.name.eq_ignore_ascii_case(&item.name))
+                                candidate.supports_game(self.game.clone())
+                                    && ((!item.repository.is_empty()
+                                        && github::same_repository(
+                                            &candidate.repository,
+                                            &item.repository,
+                                        ))
+                                        || (item.repository.is_empty()
+                                            && candidate.name.eq_ignore_ascii_case(&item.name)))
                             })
                             .collect();
                         if matches.len() == 1 && !matches[0].author.is_empty() {
@@ -1416,6 +1470,21 @@ impl App {
         });
     }
 
+    fn refresh_fh3_catalog(&mut self, force: bool) {
+        if self.fh3_catalog_loading {
+            return;
+        }
+        self.fh3_catalog_loading = true;
+        self.fh3_catalog_error = None;
+        if !self.worker(move |sender| {
+            let result = registry::fetch_fh3_catalog(force).map_err(|error| format!("{error:#}"));
+            let _ = sender.send(UiEvent::Fh3Catalog(result));
+        }) {
+            self.fh3_catalog_loading = false;
+            self.fh3_catalog_error = Some("Could not start FH3 catalog loader.".into());
+        }
+    }
+
     fn check_app_update(&mut self) {
         self.about_update_status = self.t("Checking for updates…");
         self.worker(|sender| {
@@ -1428,6 +1497,7 @@ impl App {
 
     fn check_all_updates(&mut self, force: bool, ask_before_install: bool) {
         let generation = self.installation_generation;
+        let game = self.game.clone();
         let targets: Vec<_> = self
             .mods
             .iter()
@@ -1447,7 +1517,7 @@ impl App {
             let mut latest = Vec::new();
             let mut failures = Vec::new();
             for item in targets {
-                match github::latest_release(&item.repository, Some(&item.version), force) {
+                match mod_latest_release(&game, &item, force) {
                     Ok(Some(update)) => available.push((item, update)),
                     Ok(None) => latest.push(item.dll_name.to_lowercase()),
                     Err(error) => failures.push(format!("{}: {error:#}", item.name)),
@@ -1470,12 +1540,13 @@ impl App {
         }
         let dll_name = item.dll_name.clone();
         let generation = self.installation_generation;
+        let game = self.game.clone();
         self.status = self
             .translator
             .format("Checking GitHub releases for {p0}…", &[&item.name]);
         self.worker(move |sender| {
-            let result = github::latest_release(&item.repository, Some(&item.version), force)
-                .map_err(|error| format!("{error:#}"));
+            let result =
+                mod_latest_release(&game, &item, force).map_err(|error| format!("{error:#}"));
             let _ = sender.send(UiEvent::UpdateCheck {
                 generation,
                 dll_name,
@@ -1511,7 +1582,7 @@ impl App {
         if self.catalog_loading {
             return;
         }
-        if self.catalog.is_empty() {
+        if !self.catalog.iter().any(|item| !item.fh3_catalog) {
             self.refresh_catalog();
             return;
         }
@@ -1538,6 +1609,9 @@ impl App {
         self.invalidate_installation_updates();
         self.profiles_open = false;
         self.game = game.clone();
+        if game == Game::Fh3 && !self.fh3_catalog_loaded {
+            self.refresh_fh3_catalog(false);
+        }
         self.missing_plugin_game = None;
         self.prefs.game = game.clone();
         self.path_input = self.prefs.installation(game.clone());
@@ -1739,6 +1813,7 @@ impl App {
         let installed = self.mods.clone();
         let azimuth_version = self.game_info.azimuth_version.clone();
         let generation = self.installation_generation;
+        let game = self.game.clone();
         self.installing = true;
         self.status = format!("Checking required dependencies for {}…", primary.name);
         if !self.worker(move |sender| {
@@ -1747,7 +1822,7 @@ impl App {
                 &catalog,
                 &installed,
                 &azimuth_version,
-                registry::fetch_website_requirements,
+                |slug| catalog_requirements(&game, slug),
             )
             .map_err(|error| format!("{error:#}"));
             let _ = sender.send(UiEvent::DependenciesResolved {
@@ -1774,10 +1849,24 @@ impl App {
             self.status = self.t("No available profile mods can be installed.");
             return;
         }
+        if self.game == Game::Fh3 {
+            let plan = crate::dependencies::DependencyPlan {
+                install: primary,
+                manual: vec!["FH3 requirements are not provided by the catalog. Check the GitHub projects and install required dependencies manually.".into()],
+                ..Default::default()
+            };
+            self.dialog = Some(Dialog::ConfirmProfileInstalls(
+                self.installation_generation,
+                plan,
+                unavailable,
+            ));
+            return;
+        }
         let catalog = compatible_catalog(&self.catalog, self.game.clone());
         let installed = self.mods.clone();
         let azimuth_version = self.game_info.azimuth_version.clone();
         let generation = self.installation_generation;
+        let game = self.game.clone();
         self.installing = true;
         self.status = self.t("Checking required dependencies for profile mods…");
         if !self.worker(move |sender| {
@@ -1786,7 +1875,7 @@ impl App {
                 &catalog,
                 &installed,
                 &azimuth_version,
-                registry::fetch_website_requirements,
+                |slug| catalog_requirements(&game, slug),
             )
             .map_err(|error| format!("{error:#}"));
             let _ = sender.send(UiEvent::ProfileDependenciesResolved {
@@ -1913,6 +2002,8 @@ impl App {
         self.status = format!("Downloading {} package…", mod_info.name);
         if !self.worker(move |sender| {
             let result = (|| -> Result<PendingInstall> {
+                let mut installed_mod = mod_info.clone();
+                let mut kind = LocalPackageKind::Zip;
                 let mut archive =
                     tempfile::tempfile().context("Could not create temporary package file")?;
                 if let Some((_, repository)) = loader {
@@ -1923,27 +2014,43 @@ impl App {
                 } else if !mod_info.download_url.is_empty() {
                     github::download_catalog_asset(&mod_info.download_url, &mut archive)?
                 } else if !mod_info.repository.is_empty() {
-                    let update = github::latest_release(&mod_info.repository, None, false)?
-                        .context(
-                            "No downloadable ZIP release is available for this catalog entry",
-                        )?;
-                    github::download_release(&update, &mut archive)?
+                    let update = if game == Game::Fh3 && !root_loader {
+                        github::latest_fh3_release(&mod_info.repository, None, false)?
+                    } else {
+                        github::latest_release(&mod_info.repository, None, false)?
+                    }
+                    .context("No downloadable release is available for this catalog entry")?;
+                    if game == Game::Fh3 {
+                        installed_mod.version = update.version.clone();
+                        kind = fh3_release_kind(&update, required_dll.as_deref())?;
+                        github::download_fh3_release(&update, &mut archive)?;
+                    } else {
+                        github::download_release(&update, &mut archive)?;
+                    }
                 } else {
                     anyhow::bail!("This catalog entry has no usable package or GitHub repository.")
                 }
                 core::validate_installation_directory(&root, &target_dir)?;
-                let mod_folder =
-                    core::archive_source_folder(&mut archive, game, allow_fh2_fallback)?.to_owned();
-                let conflicts = core::archive_conflicts_file(
-                    &mut archive,
-                    &target_dir,
-                    required_dll.as_deref(),
-                    root_loader,
-                    &mod_folder,
-                )?;
+                let mod_folder = match &kind {
+                    LocalPackageKind::Zip => {
+                        core::archive_source_folder(&mut archive, game, allow_fh2_fallback)?
+                    }
+                    LocalPackageKind::Dll(_) => game.mods_folder().to_owned(),
+                };
+                let conflicts = match &kind {
+                    LocalPackageKind::Dll(name) => core::local_dll_conflicts(&target_dir, name)?,
+                    LocalPackageKind::Zip => core::archive_conflicts_file(
+                        &mut archive,
+                        &target_dir,
+                        required_dll.as_deref(),
+                        root_loader,
+                        &mod_folder,
+                    )?,
+                };
                 Ok(PendingInstall {
                     archive: Arc::new(Mutex::new(archive)),
-                    mod_info: mod_info.clone(),
+                    kind,
+                    mod_info: installed_mod,
                     root,
                     target_dir,
                     required_dll,
@@ -1970,16 +2077,25 @@ impl App {
                     .archive
                     .lock()
                     .map_err(|_| anyhow::anyhow!("Package lock was poisoned"))?;
-                core::install_mod_archive_file(
-                    &mut archive,
-                    &pending.root,
-                    &pending.target_dir,
-                    pending.required_dll.as_deref(),
-                    true,
-                    Some(&pending.manifest_dir),
-                    pending.root_loader,
-                    &pending.mod_folder,
-                )
+                match &pending.kind {
+                    LocalPackageKind::Dll(name) => core::install_local_dll_file(
+                        &mut archive,
+                        &pending.root,
+                        &pending.target_dir,
+                        name,
+                        true,
+                    ),
+                    LocalPackageKind::Zip => core::install_mod_archive_file(
+                        &mut archive,
+                        &pending.root,
+                        &pending.target_dir,
+                        pending.required_dll.as_deref(),
+                        true,
+                        Some(&pending.manifest_dir),
+                        pending.root_loader,
+                        &pending.mod_folder,
+                    ),
+                }
             })()
             .map_err(|error| format!("{error:#}"));
             let _ = sender.send(UiEvent::PackageInstalled {
@@ -2005,7 +2121,7 @@ impl App {
             .into_iter()
             .map(|(item, update)| {
                 let allow_fh2_fallback = !item.root_loader
-                    && match_catalog(&self.catalog, &item)
+                    && match_catalog(&self.catalog, &item, self.game.clone())
                         .is_some_and(|catalog| catalog.fast_furious_supported);
                 (item, update, allow_fh2_fallback)
             })
@@ -2041,7 +2157,14 @@ impl App {
                     } else {
                         &item.dll_name
                     };
-                    github::download_release(&update, &mut archive)?;
+                    let kind = if game == Game::Fh3 && !item.root_loader {
+                        let kind = fh3_release_kind(&update, Some(required))?;
+                        github::download_fh3_release(&update, &mut archive)?;
+                        kind
+                    } else {
+                        github::download_release(&update, &mut archive)?;
+                        LocalPackageKind::Zip
+                    };
                     let target = if item.root_loader {
                         &root
                     } else {
@@ -2054,21 +2177,34 @@ impl App {
                     } else {
                         &manifest
                     };
-                    let mod_folder = core::archive_source_folder(
-                        &mut archive,
-                        game.clone(),
-                        allow_fh2_fallback,
-                    )?;
-                    core::install_mod_archive_file(
-                        &mut archive,
-                        &root,
-                        target,
-                        Some(required),
-                        true,
-                        Some(manifest_dir),
-                        item.root_loader,
-                        &mod_folder,
-                    )?;
+                    match kind {
+                        LocalPackageKind::Dll(_) => {
+                            core::install_local_dll_file(
+                                &mut archive,
+                                &root,
+                                target,
+                                required,
+                                true,
+                            )?;
+                        }
+                        LocalPackageKind::Zip => {
+                            let mod_folder = core::archive_source_folder(
+                                &mut archive,
+                                game.clone(),
+                                allow_fh2_fallback,
+                            )?;
+                            core::install_mod_archive_file(
+                                &mut archive,
+                                &root,
+                                target,
+                                Some(required),
+                                true,
+                                Some(manifest_dir),
+                                item.root_loader,
+                                &mod_folder,
+                            )?;
+                        }
+                    }
                     Ok(())
                 })();
                 match result {
@@ -2238,7 +2374,8 @@ impl App {
     }
 
     fn ensure_requirements(&mut self, item: CatalogMod) {
-        if item.slug.is_empty()
+        if item.supports_game(Game::Fh3)
+            || item.slug.is_empty()
             || self.requirements_pending.contains(&item.slug)
             || self.requirements_checked.contains(&item.slug)
         {
@@ -2303,10 +2440,9 @@ impl App {
                     self.catalog_loading = false;
                     match result {
                         Ok(catalog) => {
-                            self.catalog = catalog
-                                .into_iter()
-                                .filter(|item| item.kind == "mod")
-                                .collect();
+                            self.catalog.retain(|item| item.fh3_catalog);
+                            self.catalog
+                                .extend(catalog.into_iter().filter(|item| item.kind == "mod"));
                             self.prefs.download_counts.retain(|slug, _| {
                                 self.catalog.iter().any(|item| &item.slug == slug)
                             });
@@ -2335,11 +2471,21 @@ impl App {
                             }
                             self.status = self.translator.format(
                                 "Loaded {p0} FH2 mods.",
-                                &[&self.catalog.len().to_string()],
+                                &[&self
+                                    .catalog
+                                    .iter()
+                                    .filter(|item| !item.fh3_catalog)
+                                    .count()
+                                    .to_string()],
                             );
                             self.catalog_downloads_loading = true;
                             self.catalog_downloads_error = None;
-                            let catalog = self.catalog.clone();
+                            let catalog: Vec<_> = self
+                                .catalog
+                                .iter()
+                                .filter(|item| !item.fh3_catalog)
+                                .cloned()
+                                .collect();
                             self.worker(move |sender| {
                                 let result =
                                     registry::fetch_download_counts(&catalog, |slug, count| {
@@ -2354,7 +2500,9 @@ impl App {
                             if let Some(root) = &self.root {
                                 let overrides = self.catalog.clone();
                                 for item in &self.mods {
-                                    if let Some(info) = match_catalog(&overrides, item) {
+                                    if let Some(info) =
+                                        match_catalog(&overrides, item, self.game.clone())
+                                    {
                                         if !info.author.is_empty() {
                                             self.prefs
                                                 .mod_overrides
@@ -2378,9 +2526,40 @@ impl App {
                             self.open_pending_link();
                         }
                         Err(error) => {
-                            self.catalog.clear();
+                            self.catalog.retain(|item| item.fh3_catalog);
                             self.status = format!("Could not load FH2Mods catalog: {error}");
                         }
+                    }
+                }
+                UiEvent::Fh3Catalog(result) => {
+                    self.fh3_catalog_loading = false;
+                    match result {
+                        Ok((catalog, warnings)) => {
+                            self.catalog.retain(|item| !item.fh3_catalog);
+                            self.catalog.extend(catalog);
+                            self.fh3_catalog_loaded = true;
+                            self.fh3_catalog_error =
+                                (!warnings.is_empty()).then(|| warnings.join("\n"));
+                            self.catalog_revision += 1;
+                            self.requirements_pending.clear();
+                            self.sort_catalog();
+                            if self.game == Game::Fh3
+                                && self.selected_catalog.as_ref().is_none_or(|slug| {
+                                    !self.catalog.iter().any(|item| {
+                                        &item.slug == slug && item.supports_game(Game::Fh3)
+                                    })
+                                })
+                            {
+                                self.selected_catalog = self
+                                    .catalog
+                                    .iter()
+                                    .find(|item| item.supports_game(Game::Fh3))
+                                    .map(|item| item.slug.clone());
+                                self.shop_tile_details = false;
+                            }
+                            self.refresh_mods();
+                        }
+                        Err(error) => self.fh3_catalog_error = Some(error),
                     }
                 }
                 UiEvent::Cover { url, data } => {
@@ -4740,15 +4919,20 @@ fn should_apply_saved_name(current: &str, dll_name: &str, saved: &str) -> bool {
                 .to_string_lossy()
 }
 
-fn match_catalog<'a>(catalog: &'a [CatalogMod], item: &InstalledMod) -> Option<&'a CatalogMod> {
+fn match_catalog<'a>(
+    catalog: &'a [CatalogMod],
+    item: &InstalledMod,
+    game: Game,
+) -> Option<&'a CatalogMod> {
     let matches: Vec<_> = catalog
         .iter()
         .filter(|candidate| {
-            (!item.repository.is_empty()
-                && github::same_repository(&candidate.repository, &item.repository))
-                || (candidate.dll_name.eq_ignore_ascii_case(&item.dll_name)
-                    && !candidate.dll_name.is_empty())
-                || candidate.name.eq_ignore_ascii_case(&item.name)
+            candidate.supports_game(game.clone())
+                && ((!item.repository.is_empty()
+                    && github::same_repository(&candidate.repository, &item.repository))
+                    || (candidate.dll_name.eq_ignore_ascii_case(&item.dll_name)
+                        && !candidate.dll_name.is_empty())
+                    || candidate.name.eq_ignore_ascii_case(&item.name))
         })
         .collect();
     if matches.len() == 1 {
@@ -4761,6 +4945,36 @@ fn match_catalog<'a>(catalog: &'a [CatalogMod], item: &InstalledMod) -> Option<&
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn installed_catalog_matching_is_scoped_to_selected_game() {
+        let catalog = [
+            CatalogMod {
+                name: "Shared".into(),
+                slug: "fh2-entry".into(),
+                ..Default::default()
+            },
+            CatalogMod {
+                name: "Shared".into(),
+                slug: "fh3-record-entry".into(),
+                games: Some(vec!["fh3".into()]),
+                ..Default::default()
+            },
+        ];
+        let installed = InstalledMod {
+            name: "Shared".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            match_catalog(&catalog, &installed, Game::Fh2).unwrap().slug,
+            "fh2-entry"
+        );
+        assert_eq!(
+            match_catalog(&catalog, &installed, Game::Fh3).unwrap().slug,
+            "fh3-record-entry"
+        );
+        assert!(catalog_requirements(&Game::Fh3, "fh3-record-entry").is_err());
+    }
 
     #[test]
     fn translated_top_bar_buttons_and_settings_fit_and_are_clickable() {
@@ -5217,6 +5431,88 @@ mod layout_tests {
             assert_eq!(background.1.vertices[0].pos, screen.left_top());
             assert_eq!(background.1.vertices[3].pos, screen.left_bottom());
         }
+    }
+
+    #[test]
+    fn fh3_standalone_release_requires_the_expected_safe_mod_dll() {
+        let update = |name: &str| ReleaseUpdate {
+            asset_name: name.into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            fh3_release_kind(&update("DriftParts.dll"), Some("driftparts.DLL")).unwrap(),
+            LocalPackageKind::Dll(_)
+        ));
+        assert!(fh3_release_kind(&update("DriftParts.dll"), Some("other.dll")).is_err());
+        assert!(fh3_release_kind(&update("../DriftParts.dll"), None).is_err());
+        assert!(fh3_release_kind(&update("DINPUT8.dll"), None).is_err());
+        assert!(fh3_release_kind(&update("readme.txt"), None).is_err());
+        assert!(matches!(
+            fh3_release_kind(&update("Mod.ZIP"), None).unwrap(),
+            LocalPackageKind::Zip
+        ));
+    }
+
+    #[test]
+    #[ignore = "downloads two FH3 release assets and installs them in temporary folders"]
+    fn live_fh3_zip_and_standalone_dll_install_and_update() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("fh3-mods");
+        let manifest = root.path().join("manifests");
+        fs::write(root.path().join("azimuth.exe"), b"test").unwrap();
+
+        let zip = github::latest_fh3_release("Laur1sXd/FH3Achievements", None, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(zip.asset_name, "FH3-Achievements-1.0.2.zip");
+        let mut archive = tempfile::tempfile().unwrap();
+        github::download_fh3_release(&zip, &mut archive).unwrap();
+        let result = core::install_mod_archive_file(
+            &mut archive,
+            root.path(),
+            &target,
+            None,
+            false,
+            Some(&manifest),
+            false,
+            "fh3-mods",
+        )
+        .unwrap();
+        assert_eq!(result.installed.len(), 1);
+        assert!(target.join(&result.installed[0]).is_file());
+
+        let dll = github::latest_fh3_release("Levilente/FH3_DriftParts", None, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dll.asset_name, "DriftParts.dll");
+        let LocalPackageKind::Dll(name) = fh3_release_kind(&dll, None).unwrap() else {
+            panic!("Expected a standalone DLL");
+        };
+        let mut file = tempfile::tempfile().unwrap();
+        github::download_fh3_release(&dll, &mut file).unwrap();
+        assert!(
+            core::local_dll_conflicts(&target, &name)
+                .unwrap()
+                .is_empty()
+        );
+        core::install_local_dll_file(&mut file, root.path(), &target, &name, false).unwrap();
+        fs::write(target.join("DriftParts.ini"), b"user settings").unwrap();
+        assert_eq!(
+            core::local_dll_conflicts(&target, &name).unwrap(),
+            [name.clone()]
+        );
+        assert!(
+            core::install_local_dll_file(&mut file, root.path(), &target, &name, false).is_err()
+        );
+        assert!(matches!(
+            fh3_release_kind(&dll, Some(&name)).unwrap(),
+            LocalPackageKind::Dll(_)
+        ));
+        core::install_local_dll_file(&mut file, root.path(), &target, &name, true).unwrap();
+        assert_eq!(
+            fs::read(target.join("DriftParts.ini")).unwrap(),
+            b"user settings"
+        );
     }
 
     #[test]

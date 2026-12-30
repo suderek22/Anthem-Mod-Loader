@@ -1049,7 +1049,7 @@ impl App {
                     let game = self.game.clone();
                     let report_item = item.clone();
                     let fh2mods_slug = (game == Game::Fh2)
-                        .then(|| match_catalog(&self.catalog, &item))
+                        .then(|| match_catalog(&self.catalog, &item, self.game.clone()))
                         .flatten()
                         .filter(|candidate| candidate.kind == "mod" && !candidate.slug.is_empty())
                         .map(|candidate| candidate.slug.clone());
@@ -1079,7 +1079,8 @@ impl App {
         }
         let used_height = ui.cursor().top() - ui.max_rect().top();
         ui.add_space((viewport_height - used_height - 90.0).max(0.0));
-        if let Some(catalog_item) = match_catalog(&self.catalog, &item).cloned() {
+        if let Some(catalog_item) = match_catalog(&self.catalog, &item, self.game.clone()).cloned()
+        {
             self.ensure_requirements(catalog_item.clone());
             ui.separator();
             ui.strong(self.t("Requirements"));

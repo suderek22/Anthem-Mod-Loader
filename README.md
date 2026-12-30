@@ -1,6 +1,6 @@
 # Anthem Mod Loader
 
-I built Anthem Mod Loader as a portable companion for Azimuth and the Forza mod platforms. It puts installed mods, updates, INI settings, logs, and the FH2Mods shop in one place, so you do not have to manage every DLL by hand.
+I built Anthem Mod Loader as a portable companion for Azimuth and the Forza mod platforms. It puts installed mods, updates, INI settings, logs, and mod shops in one place, so you do not have to manage every DLL by hand.
 
 This is a standalone Windows app, not a replacement for Azimuth or an in-game mod. It does not include Azimuth, game files, or downloaded mods.
 
@@ -51,7 +51,7 @@ There is no installer, and you do not need to copy this app into `fh2-mods`. The
 | --- | --- | --- | --- |
 | Forza Horizon 2 | `fh2-mods` | Yes | Yes |
 | Forza Horizon 2 F&F | `fh2ff-mods` | Yes | Yes |
-| Forza Horizon 3 | `fh3-mods` | No | Yes |
+| Forza Horizon 3 | `fh3-mods` | Yes | Yes |
 
 Each game keeps its own selected installation and cached mod state. **Play** starts Azimuth with `--game=fh2`, `--game=fh2-ff`, or `--game=fh3` and `--skip-launcher`. Add the game in Azimuth first. **Open Azimuth** opens the launcher without those arguments.
 
@@ -138,7 +138,9 @@ Import and export use JSON and do not include mod DLLs. Missing mods are shown a
 
 ## Mods Shop and requirements
 
-The shop reads the official [FH2Mods](https://fh2mods.com/) catalog for FH2 and Fast & Furious, showing mods marked for the selected game. Older entries without game tags default to FH2 compatibility and use the legacy Fast & Furious support flag. Fast & Furious files are installed to `fh2ff-mods`. If a supported mod package has only an `fh2-mods` folder, its files and resources are installed into `fh2ff-mods` instead; a dedicated `fh2ff-mods` folder takes precedence. Dependencies not marked as supported require manual review. Root loaders remain beside `azimuth.exe`. The shop is not available for FH3. Search or sort by name/creation date or **Most popular** (highest website download total first), select a mod, inspect its version, author, downloads, source, and requirements, then click **Download and install**. Download counts load in the background from the public mod-detail API at a rate-limited pace; a full catalog can take around two minutes. Each known total is saved locally as it arrives and reused on the next startup while fresh totals load. Failed or unavailable refreshes preserve the last known total; mods without any known total show as **Unknown** and sort below known totals. Refresh is available again when loading completes; errors are shown without discarding the catalog or counts already received.
+The shop reads the official [FH2Mods](https://fh2mods.com/) catalog for FH2 and Fast & Furious, showing mods marked for the selected game. Older entries without game tags default to FH2 compatibility and use the legacy Fast & Furious support flag. Fast & Furious files are installed to `fh2ff-mods`. If a supported mod package has only an `fh2-mods` folder, its files and resources are installed into `fh2ff-mods` instead; a dedicated `fh2ff-mods` folder takes precedence. Dependencies not marked as supported require manual review. Root loaders remain beside `azimuth.exe`. Search or sort by name/creation date or **Most popular**, select a mod, inspect its details, then click **Download and install**. FH2Mods download counts load in the background and are cached locally.
+
+The FH3 shop reads names, GitHub links, and covers from [thelapboard.com](https://thelapboard.com/api/collections/fh3_mods/records). Repository descriptions, owners, and versions come from public GitHub pages without using account credentials and are cached for one hour. FH3 download counts are unavailable and displayed as zero. The FH3 catalog does not provide dependency information, so check the mod's GitHub project and install required dependencies manually before confirming installation. FH3 releases are installed into `fh3-mods` from a binary ZIP or standalone DLL; source ZIPs are excluded. If a release has multiple possible binary packages, install the correct one manually. Errors retrieving catalog or GitHub information are shown in the shop.
 
 Choose **List** or **Tiles** in the shop or Appearance settings. Tiles show covers, names and authors; a green check marks installed mods. Select a tile for its full details, or hover over it and use the download icon to start the normal confirmation and dependency checks.
 
@@ -191,7 +193,7 @@ cargo test --target x86_64-pc-windows-msvc
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.7.1` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
+`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.7.2` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
 
 ## Contributing
 

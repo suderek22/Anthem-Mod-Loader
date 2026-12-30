@@ -65,6 +65,119 @@ struct ReleaseMetadata {
 struct CachedRelease {
     fetched_at: u64,
     release: ReleaseMetadata,
+    #[serde(default)]
+    includes_dll_assets: bool,
+}
+
+impl CachedRelease {
+    fn usable(&self, now: u64, require_dll_assets: bool) -> bool {
+        now.saturating_sub(self.fetched_at) < RELEASE_CACHE_SECONDS
+            && (!require_dll_assets || self.includes_dll_assets)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RepositoryDetails {
+    pub repository: String,
+    pub description: String,
+    pub author: String,
+    pub version: String,
+    pub published_at: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedRepositoryDetails {
+    fetched_at: u64,
+    details: RepositoryDetails,
+}
+
+pub fn repository_details(repository: &str, force_refresh: bool) -> Result<RepositoryDetails> {
+    validate_repository(repository)?;
+    let digest = Sha256::digest(repository.to_lowercase().as_bytes());
+    let cache = cache_dir()?.join(format!("release-details-web-{digest:x}.json"));
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    if cache.is_file() && !force_refresh {
+        let cached: CachedRepositoryDetails = serde_json::from_slice(&fs::read(&cache)?)
+            .with_context(|| format!("Invalid GitHub details cache at {}", cache.display()))?;
+        if now.saturating_sub(cached.fetched_at) < RELEASE_CACHE_SECONDS {
+            return Ok(cached.details);
+        }
+    }
+    let client = public_client()?;
+    let response = client
+        .get(format!("https://github.com/{repository}"))
+        .header(USER_AGENT, crate::USER_AGENT)
+        .header(ACCEPT, "text/html")
+        .send()
+        .context("Could not read the public GitHub repository")?;
+    let final_url = response.url().clone();
+    let canonical = final_url.path().trim_matches('/');
+    validate_repository(canonical)?;
+    let body = read_bounded(response, RESPONSE_LIMIT, "GitHub repository response")?;
+    let mut details = parse_repository_page(&String::from_utf8_lossy(&body), canonical)?;
+    let response = client
+        .head(format!("https://github.com/{canonical}/releases/latest"))
+        .header(USER_AGENT, crate::USER_AGENT)
+        .header(ACCEPT, "text/html")
+        .send()
+        .context("Could not read the public GitHub release")?;
+    if response.status().as_u16() != 404 {
+        let final_url = check_status(response)?.url().clone();
+        let (release_repository, tag) = tag_from_release_url(&final_url)?;
+        ensure!(
+            release_repository.eq_ignore_ascii_case(canonical),
+            "The latest release belongs to a different repository."
+        );
+        ensure!(!tag.is_empty(), "GitHub returned an empty release tag.");
+        details.version = tag.trim_start_matches(['v', 'V']).to_owned();
+    }
+    write_cache(
+        &cache,
+        &serde_json::to_vec(&CachedRepositoryDetails {
+            fetched_at: now,
+            details: details.clone(),
+        })?,
+    )?;
+    Ok(details)
+}
+
+fn parse_repository_page(body: &str, repository: &str) -> Result<RepositoryDetails> {
+    let document = Html::parse_document(body);
+    let selector = Selector::parse(r#"script[data-target="react-app.embeddedData"]"#).unwrap();
+    for script in document.select(&selector) {
+        let value: serde_json::Value = serde_json::from_str(&script.inner_html())
+            .context("GitHub returned invalid repository metadata")?;
+        let Some(repo) = value.pointer("/payload/codeViewLayoutRoute/repo") else {
+            continue;
+        };
+        let author = repo["ownerLogin"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .context("GitHub repository has no owner")?;
+        let name = repo["name"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .context("GitHub repository has no name")?;
+        ensure!(
+            format!("{author}/{name}").eq_ignore_ascii_case(repository),
+            "GitHub returned metadata for a different repository."
+        );
+        return Ok(RepositoryDetails {
+            repository: format!("{author}/{name}"),
+            description: value
+                .pointer("/payload/sidebarAbout/description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            author: author.to_owned(),
+            version: String::new(),
+            published_at: repo["createdAt"]
+                .as_str()
+                .context("GitHub repository has no creation date")?
+                .to_owned(),
+        });
+    }
+    bail!("GitHub returned no public repository metadata.")
 }
 
 pub fn version_key(value: &str) -> Vec<u64> {
@@ -268,7 +381,11 @@ pub(crate) fn validate_repository(repository: &str) -> Result<()> {
     Ok(())
 }
 
-fn release_metadata(repository: &str, force_refresh: bool) -> Result<ReleaseMetadata> {
+fn release_metadata(
+    repository: &str,
+    force_refresh: bool,
+    require_dll_assets: bool,
+) -> Result<ReleaseMetadata> {
     validate_repository(repository)?;
     let cache = cache_path(repository)?;
     if cache.is_file() && !force_refresh {
@@ -278,7 +395,7 @@ fn release_metadata(repository: &str, force_refresh: bool) -> Result<ReleaseMeta
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        if now.saturating_sub(saved.fetched_at) < RELEASE_CACHE_SECONDS {
+        if saved.usable(now, require_dll_assets) {
             return Ok(saved.release);
         }
     }
@@ -342,7 +459,8 @@ fn release_metadata(repository: &str, force_refresh: bool) -> Result<ReleaseMeta
                 .next()
                 .unwrap_or_default()
                 .to_owned();
-            if name.to_lowercase().ends_with(".zip") {
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".zip") || lower.ends_with(".dll") {
                 assets.push(Asset {
                     name,
                     browser_download_url: url.to_string(),
@@ -360,6 +478,7 @@ fn release_metadata(repository: &str, force_refresh: bool) -> Result<ReleaseMeta
             .unwrap_or_default()
             .as_secs(),
         release: release.clone(),
+        includes_dll_assets: true,
     };
     write_cache(&cache, &serde_json::to_vec(&cached)?)?;
     Ok(release)
@@ -388,7 +507,7 @@ pub fn latest_release(
     force_refresh: bool,
 ) -> Result<Option<ReleaseUpdate>> {
     let repository = canonical_repository(repository);
-    let release = release_metadata(repository, force_refresh)?;
+    let release = release_metadata(repository, force_refresh, false)?;
     ensure!(
         !release.tag_name.trim().is_empty(),
         "The latest release has no version tag."
@@ -434,6 +553,64 @@ pub fn latest_release(
         "Release {} has no downloadable ZIP asset.",
         release.tag_name
     )
+}
+
+fn fh3_release_asset(release: &ReleaseMetadata) -> Result<&Asset> {
+    let source =
+        Regex::new(r"(?i)(?:^|[._ -])(?:src|source|sources|sourcecode)(?:[._ -]|$)").unwrap();
+    let mut zips = Vec::new();
+    let mut dlls = Vec::new();
+    for asset in &release.assets {
+        let name = asset.name.to_ascii_lowercase();
+        if name.ends_with(".zip") {
+            let stem = name.trim_end_matches(".zip");
+            let source_suffix = (stem.ends_with("source") && !stem.ends_with("resource"))
+                || stem.ends_with("sourcecode");
+            if !source.is_match(&name) && !source_suffix {
+                zips.push(asset);
+            }
+        } else if name.ends_with(".dll") {
+            dlls.push(asset);
+        }
+    }
+    let candidates = if zips.is_empty() { &dlls } else { &zips };
+    match candidates.as_slice() {
+        [asset] => Ok(asset),
+        [] => bail!(
+            "Release {} has no downloadable binary ZIP or DLL asset.",
+            release.tag_name
+        ),
+        _ => bail!(
+            "Release {} has multiple possible {} assets; install the correct package manually.",
+            release.tag_name,
+            if zips.is_empty() { "DLL" } else { "ZIP" }
+        ),
+    }
+}
+
+pub fn latest_fh3_release(
+    repository: &str,
+    installed_version: Option<&str>,
+    force_refresh: bool,
+) -> Result<Option<ReleaseUpdate>> {
+    let release = release_metadata(repository, force_refresh, true)?;
+    ensure!(
+        !release.tag_name.trim().is_empty(),
+        "The latest release has no version tag."
+    );
+    let version = release.tag_name.trim_start_matches(['v', 'V']);
+    if installed_version.is_some_and(|installed| !has_newer_version(version, installed)) {
+        return Ok(None);
+    }
+    let asset = fh3_release_asset(&release)?;
+    validate_release_repository(&asset.browser_download_url, repository)?;
+    Ok(Some(ReleaseUpdate {
+        repository: repository.to_owned(),
+        tag: release.tag_name.clone(),
+        version: version.to_owned(),
+        download_url: asset.browser_download_url.clone(),
+        asset_name: asset.name.clone(),
+    }))
 }
 
 fn copy_package(
@@ -496,6 +673,39 @@ pub fn download_release(update: &ReleaseUpdate, output: &mut File) -> Result<()>
     let length = response.content_length();
     copy_package(response, &mut *output, length, "The release archive")?;
     output.sync_all()?;
+    Ok(())
+}
+
+pub fn download_fh3_release(update: &ReleaseUpdate, output: &mut File) -> Result<()> {
+    validate_release_repository(&update.download_url, &update.repository)?;
+    let url = Url::parse(&update.download_url)?;
+    let filename = percent_decode_str(
+        url.path_segments()
+            .context("Asset URL has no path")?
+            .next_back()
+            .context("Asset URL has no filename")?,
+    )
+    .decode_utf8()?;
+    ensure!(
+        filename == update.asset_name,
+        "Release asset filename does not match its URL."
+    );
+    download_release(update, output)?;
+    if update.asset_name.to_ascii_lowercase().ends_with(".dll") {
+        ensure!(
+            output.metadata()?.len() <= 200 * 1024 * 1024,
+            "DLL exceeds the 200 MiB safety limit."
+        );
+        output.seek(SeekFrom::Start(0))?;
+        let mut signature = [0; 2];
+        output
+            .read_exact(&mut signature)
+            .context("Downloaded DLL is empty or incomplete")?;
+        ensure!(
+            &signature == b"MZ",
+            "The release asset is not a Windows DLL."
+        );
+    }
     Ok(())
 }
 
@@ -710,6 +920,84 @@ pub fn download_catalog_asset(url: &str, output: &mut File) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fh3_release_selects_binary_assets_and_rejects_ambiguous_releases() {
+        let release = |names: &[&str]| ReleaseMetadata {
+            tag_name: "v1.0".into(),
+            assets: names
+                .iter()
+                .map(|name| Asset {
+                    name: (*name).into(),
+                    browser_download_url: format!(
+                        "https://github.com/owner/repo/releases/download/v1.0/{name}"
+                    ),
+                })
+                .collect(),
+        };
+        for names in [
+            vec!["Mod-1.0-Source.zip", "Mod-1.0.zip"],
+            vec!["Mod-1.0.zip", "Mod-1.0-SOURCE.ZIP"],
+            vec!["Mod-Source-1.0.zip", "Mod-1.0.zip"],
+        ] {
+            assert_eq!(
+                fh3_release_asset(&release(&names)).unwrap().name,
+                "Mod-1.0.zip"
+            );
+        }
+        assert_eq!(
+            fh3_release_asset(&release(&["Resource.zip", "source.zip"]))
+                .unwrap()
+                .name,
+            "Resource.zip"
+        );
+        assert_eq!(
+            fh3_release_asset(&release(&["Mod.dll", "source.zip"]))
+                .unwrap()
+                .name,
+            "Mod.dll"
+        );
+        assert_eq!(
+            fh3_release_asset(&release(&["Mod.dll", "Mod.zip"]))
+                .unwrap()
+                .name,
+            "Mod.zip"
+        );
+        for names in [
+            vec!["Mod-Source.zip"],
+            vec!["one.zip", "two.zip"],
+            vec!["one.dll", "two.dll"],
+            vec![],
+        ] {
+            assert!(fh3_release_asset(&release(&names)).is_err(), "{names:?}");
+        }
+    }
+
+    #[test]
+    fn fh3_refreshes_legacy_zip_only_cache() {
+        let legacy = r#"{"fetched_at":100,"release":{"tag_name":"v1","assets":[]}}"#;
+        let mut cached: CachedRelease = serde_json::from_str(legacy).unwrap();
+        assert!(cached.usable(101, false));
+        assert!(!cached.usable(101, true));
+        cached.includes_dll_assets = true;
+        assert!(cached.usable(101, true));
+        assert!(!cached.usable(100 + RELEASE_CACHE_SECONDS, true));
+    }
+
+    #[test]
+    fn public_repository_page_parses_metadata_without_account_authentication() {
+        let body = r#"<script data-target="react-app.embeddedData" type="application/json">
+        {"payload":{"codeViewLayoutRoute":{"repo":{"ownerLogin":"Example","name":"Mod",
+        "createdAt":"2025-01-02T00:00:00Z"}},"sidebarAbout":{"description":"A public mod"}}}
+        </script>"#;
+        let details = parse_repository_page(body, "example/mod").unwrap();
+        assert_eq!(details.repository, "Example/Mod");
+        assert_eq!(details.author, "Example");
+        assert_eq!(details.description, "A public mod");
+        assert_eq!(details.published_at, "2025-01-02T00:00:00Z");
+        assert!(parse_repository_page(body, "attacker/mod").is_err());
+        assert!(parse_repository_page("<html></html>", "example/mod").is_err());
+    }
 
     #[test]
     fn extra_options_legacy_repository_resolves_without_weakening_asset_validation() {
