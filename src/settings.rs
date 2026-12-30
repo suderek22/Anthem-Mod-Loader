@@ -601,6 +601,25 @@ mod tests {
     }
 
     #[test]
+    fn fh3_shop_strings_are_translated() {
+        for (language, _) in LANGUAGES.iter().skip(1) {
+            let translator = Translator::new(language).unwrap();
+            for key in [
+                "Catalog from thelapboard.com",
+                "The Mods Shop is not available for this game.",
+                "Downloads currently unavailable: {p0}",
+                "Loading FH3 catalog…",
+                "FH3 catalog has not been loaded.",
+                "Loaded {p0} FH3 mods.",
+                "FH3 catalog or GitHub metadata: {p0}",
+                "Requirements are not provided by the catalog. Check the GitHub project before installing.",
+            ] {
+                assert_ne!(translator.translate(key), key, "{language}: {key}");
+            }
+        }
+    }
+
+    #[test]
     fn new_shop_settings_and_report_strings_have_all_translations() {
         let extra: HashMap<String, Vec<String>> =
             serde_json::from_slice(include_bytes!("../assets/translations_extra.json")).unwrap();

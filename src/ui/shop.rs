@@ -218,16 +218,23 @@ fn draw_shop_header(
     current: ShopView,
     translator: &Translator,
     can_refresh: bool,
+    fh3: bool,
 ) -> ShopHeaderActions {
     let mut actions = ShopHeaderActions::default();
     ui.horizontal(|ui| {
-        ui.label(translator.translate("Catalog from fh2mods.com"));
+        ui.label(if fh3 {
+            translator.translate("Catalog from thelapboard.com")
+        } else {
+            translator.translate("Catalog from fh2mods.com")
+        });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().interact_size.y = 34.0;
             actions.view = shop_view_selector(ui, current, translator);
-            actions.open = ui
-                .add(egui::Button::new(translator.translate("Open FH2Mods")))
-                .clicked();
+            if !fh3 {
+                actions.open = ui
+                    .add(egui::Button::new(translator.translate("Open FH2Mods")))
+                    .clicked();
+            }
             actions.refresh = ui
                 .add_enabled(
                     can_refresh,
@@ -416,14 +423,19 @@ impl App {
     pub(super) fn draw_shop(&mut self, ui: &mut egui::Ui) {
         let palette = self.palette();
         if !self.game.supports_shop() {
-            ui.label(self.t("The FH2Mods shop is not available for Forza Horizon 3."));
+            ui.label(self.t("The Mods Shop is not available for this game."));
             return;
         }
         let actions = draw_shop_header(
             ui,
             self.prefs.shop_view,
             &self.translator,
-            !self.catalog_loading && !self.catalog_downloads_loading,
+            if self.game == Game::Fh3 {
+                !self.fh3_catalog_loading
+            } else {
+                !self.catalog_loading && !self.catalog_downloads_loading
+            },
+            self.game == Game::Fh3,
         );
         if let Some(view) = actions.view {
             self.set_shop_view(view);
@@ -436,11 +448,27 @@ impl App {
                 .format("Could not open FH2Mods: {p0}", &[&error.to_string()]);
         }
         if actions.refresh {
-            self.refresh_catalog();
+            if self.game == Game::Fh3 {
+                self.refresh_fh3_catalog(true);
+            } else {
+                self.refresh_catalog();
+            }
         }
         ui.colored_label(
             palette.green,
-            if self.catalog_loading {
+            if self.game == Game::Fh3 && self.fh3_catalog_loading {
+                self.t("Loading FH3 catalog…")
+            } else if self.game == Game::Fh3 && !self.fh3_catalog_loaded {
+                self.t("FH3 catalog has not been loaded.")
+            } else if self.game == Game::Fh3 {
+                let count = self
+                    .catalog
+                    .iter()
+                    .filter(|item| item.supports_game(Game::Fh3))
+                    .count();
+                self.translator
+                    .format("Loaded {p0} FH3 mods.", &[&count.to_string()])
+            } else if self.catalog_loading {
                 self.t("Loading FH2Mods catalog…")
             } else if self.catalog.is_empty() {
                 self.t("Registry catalog has not been loaded.")
@@ -454,7 +482,15 @@ impl App {
                     .format("Loaded {p0} FH2 mods.", &[&count.to_string()])
             },
         );
-        if self.catalog_downloads_loading {
+        if self.game == Game::Fh3 {
+            if let Some(error) = &self.fh3_catalog_error {
+                ui.colored_label(
+                    palette.orange,
+                    self.translator
+                        .format("FH3 catalog or GitHub metadata: {p0}", &[error]),
+                );
+            }
+        } else if self.catalog_downloads_loading {
             ui.label(self.t("Loading download counts..."));
         } else if let Some(error) = &self.catalog_downloads_error {
             ui.colored_label(
@@ -556,7 +592,7 @@ impl App {
         let installed_slugs: std::collections::HashSet<String> = self
             .mods
             .iter()
-            .filter_map(|installed| match_catalog(&self.catalog, installed))
+            .filter_map(|installed| match_catalog(&self.catalog, installed, self.game.clone()))
             .map(|item| item.slug.clone())
             .collect();
         let width = (ui.available_width() - 18.0).max(1.0);
@@ -662,7 +698,7 @@ impl App {
         let installed_slugs: std::collections::HashSet<_> = self
             .mods
             .iter()
-            .filter_map(|installed| match_catalog(&self.catalog, installed))
+            .filter_map(|installed| match_catalog(&self.catalog, installed, self.game.clone()))
             .map(|item| item.slug.as_str())
             .collect();
         let visible = visible_catalog(
@@ -866,7 +902,14 @@ impl App {
                 ],
                 stroke,
             ));
-            let tooltip = self.translator.format("Downloads: {p0}", &[&downloads]);
+            let tooltip = self.translator.format(
+                if item.fh3_catalog {
+                    "Downloads currently unavailable: {p0}"
+                } else {
+                    "Downloads: {p0}"
+                },
+                &[&downloads],
+            );
             response.on_hover_text(&tooltip);
             ui.label(&downloads).on_hover_text(tooltip);
         });
@@ -895,27 +938,29 @@ impl App {
             ui.label(self.t("Source: not listed"));
         }
         {
-            let page_url = if item.canonical_url.is_empty() {
-                format!("https://fh2mods.com/mods/{}", item.slug)
-            } else {
-                item.canonical_url.clone()
-            };
-            if ui
-                .add_sized(
-                    [ui.available_width(), 34.0],
-                    egui::Button::new(self.t("View on FH2Mods")),
-                )
-                .clicked()
-            {
-                if Url::parse(&page_url).is_ok_and(|url| {
-                    url.scheme() == "https" && url.host_str() == Some("fh2mods.com")
-                }) {
-                    if let Err(error) = open::that(page_url) {
-                        self.status = format!("Could not open FH2Mods page: {error}");
-                    }
+            if self.game != Game::Fh3 {
+                let page_url = if item.canonical_url.is_empty() {
+                    format!("https://fh2mods.com/mods/{}", item.slug)
                 } else {
-                    self.status =
-                        "The catalog page URL is not a trusted FH2Mods HTTPS link.".into();
+                    item.canonical_url.clone()
+                };
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 34.0],
+                        egui::Button::new(self.t("View on FH2Mods")),
+                    )
+                    .clicked()
+                {
+                    if Url::parse(&page_url).is_ok_and(|url| {
+                        url.scheme() == "https" && url.host_str() == Some("fh2mods.com")
+                    }) {
+                        if let Err(error) = open::that(page_url) {
+                            self.status = format!("Could not open FH2Mods page: {error}");
+                        }
+                    } else {
+                        self.status =
+                            "The catalog page URL is not a trusted FH2Mods HTTPS link.".into();
+                    }
                 }
             }
             let can_install = can_install(
@@ -940,7 +985,9 @@ impl App {
         self.ensure_requirements(item.clone());
         ui.separator();
         ui.strong(self.t("Requirements"));
-        if item.requirements.is_empty() && self.requirements_pending.contains(&item.slug) {
+        if self.game == Game::Fh3 {
+            ui.label(self.t("Requirements are not provided by the catalog. Check the GitHub project before installing."));
+        } else if item.requirements.is_empty() && self.requirements_pending.contains(&item.slug) {
             ui.label(self.t("Checking the FH2Mods website…"));
         } else if item.requirements.is_empty()
             && let Some(error) = self.requirements_errors.get(&item.slug)
@@ -1281,7 +1328,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        draw_shop_header(ui, ShopView::List, &translator, true);
+                        draw_shop_header(ui, ShopView::List, &translator, true, false);
                     });
                 },
             );
@@ -1656,6 +1703,31 @@ mod tests {
         assert!(!can_install(&item, Game::Fh2, true, true));
         assert!(!can_install(&item, Game::Fh2FastFurious, true, false));
         assert!(!can_install(&CatalogMod::default(), Game::Fh2, true, false));
+    }
+
+    #[test]
+    fn fh3_shop_only_shows_and_installs_its_own_mods() {
+        let translator = Translator::new("en").unwrap();
+        let catalog = [
+            CatalogMod {
+                name: "FH2 mod".into(),
+                repository: "owner/fh2".into(),
+                ..Default::default()
+            },
+            CatalogMod {
+                name: "FH3 mod".into(),
+                repository: "owner/fh3".into(),
+                games: Some(vec!["fh3".into()]),
+                fh3_catalog: true,
+                ..Default::default()
+            },
+        ];
+        let visible = visible_catalog(&catalog, Game::Fh3, "", None, &translator);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].name, "FH3 mod");
+        assert!(can_install(visible[0], Game::Fh3, true, false));
+        assert!(!can_install(visible[0], Game::Fh2, true, false));
+        assert!(!can_install(&catalog[0], Game::Fh3, true, false));
     }
 
     #[test]

@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "anthem-mod-loader"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "ab_glyph",
  "anyhow",

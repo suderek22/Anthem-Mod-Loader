@@ -120,7 +120,7 @@ impl Game {
     }
 
     pub fn supports_shop(&self) -> bool {
-        matches!(self, Self::Fh2 | Self::Fh2FastFurious)
+        matches!(self, Self::Fh2 | Self::Fh2FastFurious | Self::Fh3)
     }
 }
 
@@ -1088,6 +1088,15 @@ fn validate_local_dll_name(dll_name: &str) -> Result<()> {
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("dll")),
         "A mod must use a DLL filename."
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_downloaded_mod_dll_name(dll_name: &str) -> Result<()> {
+    validate_local_dll_name(dll_name)?;
+    ensure!(
+        !PROXY_DLLS.contains(&dll_name.to_ascii_lowercase().as_str()),
+        "A mod package cannot install a reserved platform DLL: {dll_name}"
     );
     Ok(())
 }
@@ -2314,6 +2323,44 @@ mod tests {
         assert_eq!(fs::read(mods.join("sample.ini")).unwrap(), b"settings");
         assert_eq!(fs::read(mods.join("resource.bank")).unwrap(), b"resource");
         assert!(install_local_dll(&source, temp.path(), &mods, "../evil.dll", true).is_err());
+    }
+
+    #[test]
+    fn standalone_dll_update_preserves_previously_tracked_resources() {
+        let temp = tempfile::tempdir().unwrap();
+        let mods = temp.path().join("fh3-mods");
+        let manifests = temp.path().join("manifests");
+        let archive = temp.path().join("old.zip");
+        make_archive(
+            &archive,
+            &[
+                ("fh3-mods/sample.dll", b"old"),
+                ("fh3-mods/sample.ini", b"settings"),
+                ("fh3-mods/resources/data.bin", b"resource"),
+            ],
+        );
+        install_mod_archive(
+            &archive,
+            temp.path(),
+            &mods,
+            None,
+            false,
+            Some(&manifests),
+            false,
+            "fh3-mods",
+        )
+        .unwrap();
+        let previous = read_manifest(&manifests, "sample.dll").unwrap();
+        let source = temp.path().join("sample.dll");
+        fs::write(&source, b"new").unwrap();
+        install_local_dll(&source, temp.path(), &mods, "sample.dll", true).unwrap();
+        assert_eq!(fs::read(mods.join("sample.dll")).unwrap(), b"new");
+        assert_eq!(fs::read(mods.join("sample.ini")).unwrap(), b"settings");
+        assert_eq!(
+            fs::read(mods.join("resources/data.bin")).unwrap(),
+            b"resource"
+        );
+        assert_eq!(read_manifest(&manifests, "sample.dll").unwrap(), previous);
     }
 
     #[test]

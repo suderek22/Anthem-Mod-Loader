@@ -608,7 +608,8 @@ impl App {
                     .map(|value| value.slug.as_str())
                     .filter(|slug| !slug.is_empty());
                 let slug = saved.or_else(|| {
-                    match_catalog(&self.catalog, item).map(|catalog| catalog.slug.as_str())
+                    match_catalog(&self.catalog, item, self.game.clone())
+                        .map(|catalog| catalog.slug.as_str())
                 })?;
                 Some((item.dll_name.to_lowercase(), slug.to_owned()))
             })

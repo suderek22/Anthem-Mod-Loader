@@ -11,6 +11,7 @@ use std::time::Duration;
 use url::Url;
 
 pub const DEFAULT_REGISTRY_URL: &str = "https://fh2mods.com/api/mods/v1?kind=all";
+pub const FH3_REGISTRY_URL: &str = "https://thelapboard.com/api/collections/fh3_mods/records";
 const PAGE_LIMIT: usize = 100;
 const MAX_PAGES: usize = 100;
 const PAGE_SIZE_LIMIT: u64 = 16 * 1024 * 1024;
@@ -72,6 +73,8 @@ pub struct CatalogMod {
     pub fast_furious_supported: bool,
     #[serde(default)]
     pub games: Option<Vec<String>>,
+    #[serde(default)]
+    pub fh3_catalog: bool,
 }
 
 impl CatalogMod {
@@ -80,7 +83,8 @@ impl CatalogMod {
             let id = match game {
                 Game::Fh2 => "fh2",
                 Game::Fh2FastFurious => "fh2-fast-furious",
-                Game::Fh3 | Game::Plugin(_) => return false,
+                Game::Fh3 => "fh3",
+                Game::Plugin(_) => return false,
             };
             return games.iter().any(|entry| entry.eq_ignore_ascii_case(id));
         }
@@ -290,6 +294,7 @@ fn map_mod(item: &Value) -> Result<Option<CatalogMod>> {
             },
         ),
         games,
+        fh3_catalog: false,
     }))
 }
 
@@ -435,6 +440,152 @@ pub fn fetch_catalog(url: &str) -> Result<Vec<CatalogMod>> {
         }
     }
     bail!("FH2Mods catalog exceeded the {MAX_PAGES}-page safety limit.")
+}
+
+fn map_fh3_mod(item: &Value) -> Result<CatalogMod> {
+    let name = text(item, &["name"]);
+    let id = text(item, &["id"]);
+    let collection = text(item, &["collectionId"]);
+    let source_url = text(item, &["github_url"]);
+    ensure!(
+        !name.is_empty() && !id.is_empty() && !collection.is_empty(),
+        "FH3 catalog record is missing its name or identity."
+    );
+    ensure!(
+        id.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && collection
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+        "FH3 catalog record has an invalid identity."
+    );
+    let source = Url::parse(&source_url).context("FH3 catalog contains an invalid GitHub URL")?;
+    let segments = source
+        .path_segments()
+        .context("FH3 repository has no path")?
+        .collect::<Vec<_>>();
+    ensure!(
+        source.scheme() == "https"
+            && source.host_str() == Some("github.com")
+            && source.username().is_empty()
+            && source.password().is_none()
+            && source.query().is_none()
+            && source.fragment().is_none()
+            && segments.len() == 2,
+        "FH3 catalog contains an unsupported GitHub repository URL."
+    );
+    let repository = repository_from_source(&source_url);
+    crate::github::validate_repository(&repository)?;
+    let cover = text(item, &["cover"]);
+    ensure!(
+        cover.is_empty()
+            || (cover != "."
+                && cover != ".."
+                && cover
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))),
+        "FH3 catalog record has an invalid cover filename."
+    );
+    let cover_url = if cover.is_empty() {
+        String::new()
+    } else {
+        let mut url = Url::parse("https://thelapboard.com/api/files/")?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("Invalid FH3 cover base URL"))?
+            .pop_if_empty()
+            .push(&collection)
+            .push(&id)
+            .push(&cover);
+        url.to_string()
+    };
+    Ok(CatalogMod {
+        name,
+        author: repository.split('/').next().unwrap_or_default().to_owned(),
+        repository,
+        slug: format!("fh3-record-{id}"),
+        kind: default_kind(),
+        cover_url,
+        source_url,
+        downloads: Some(0),
+        games: Some(vec!["fh3".into()]),
+        fh3_catalog: true,
+        ..Default::default()
+    })
+}
+
+pub fn fetch_fh3_catalog(force_refresh: bool) -> Result<(Vec<CatalogMod>, Vec<String>)> {
+    let client = client(&["thelapboard.com"])?;
+    let mut catalog = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    let mut warnings = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let mut url = Url::parse(FH3_REGISTRY_URL)?;
+        url.query_pairs_mut()
+            .append_pair("perPage", &PAGE_LIMIT.to_string())
+            .append_pair("page", &page.to_string());
+        let response = client
+            .get(url)
+            .header(USER_AGENT, crate::USER_AGENT)
+            .header(ACCEPT, "application/json")
+            .send()
+            .context("Could not read the FH3 catalog")?;
+        ensure!(
+            response.status().is_success(),
+            "FH3 catalog returned HTTP {}.",
+            response.status().as_u16()
+        );
+        ensure!(
+            !response
+                .content_length()
+                .is_some_and(|size| size > PAGE_SIZE_LIMIT),
+            "FH3 catalog response exceeds the 16 MiB limit."
+        );
+        let mut bytes = Vec::new();
+        response
+            .take(PAGE_SIZE_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .context("Could not read FH3 catalog response")?;
+        ensure!(
+            bytes.len() as u64 <= PAGE_SIZE_LIMIT,
+            "FH3 catalog response exceeds the 16 MiB limit."
+        );
+        let payload: Value =
+            serde_json::from_slice(&bytes).context("FH3 catalog returned invalid JSON")?;
+        let total_pages = payload["totalPages"]
+            .as_u64()
+            .context("FH3 catalog has invalid pagination")?;
+        ensure!(
+            total_pages <= MAX_PAGES as u64,
+            "FH3 catalog exceeds the page limit."
+        );
+        let items = payload["items"]
+            .as_array()
+            .context("FH3 catalog has no items list")?;
+        for item in items {
+            ensure!(item.is_object(), "FH3 catalog contains an invalid record.");
+            let mut item = map_fh3_mod(item)?;
+            ensure!(
+                ids.insert(item.slug.clone()),
+                "FH3 catalog contains a duplicate record."
+            );
+            match crate::github::repository_details(&item.repository, force_refresh) {
+                Ok(details) => {
+                    item.description = details.description;
+                    item.author = details.author;
+                    item.version = details.version;
+                    item.published_at = details.published_at;
+                    item.repository = details.repository;
+                    item.source_url = format!("https://github.com/{}", item.repository);
+                }
+                Err(error) => warnings.push(format!("{}: {error:#}", item.name)),
+            }
+            catalog.push(item);
+        }
+        if page as u64 >= total_pages {
+            return Ok((catalog, warnings));
+        }
+    }
+    bail!("FH3 catalog exceeded the {MAX_PAGES}-page safety limit.")
 }
 
 pub fn fetch_download_counts(
@@ -657,6 +808,7 @@ pub fn download_cover(url: &str) -> Result<Vec<u8>> {
         "private-user-images.githubusercontent.com",
         "gitee.com",
         "img.itch.zone",
+        "thelapboard.com",
     ];
     let url = Url::parse(url).context("Cover URL is invalid")?;
     ensure!(
@@ -689,6 +841,115 @@ pub fn download_cover(url: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fh3_records_are_scoped_to_fh3_and_validate_links_and_cover_paths() {
+        let record = serde_json::json!({
+            "name": "Example", "id": "abc123", "collectionId": "pbc123",
+            "github_url": "https://github.com/owner/example", "cover": "cover_name.png"
+        });
+        let item = map_fh3_mod(&record).unwrap();
+        assert_eq!(item.repository, "owner/example");
+        assert_eq!(item.author, "owner");
+        assert_eq!(item.downloads, Some(0));
+        assert_eq!(item.slug, "fh3-record-abc123");
+        crate::profiles::Profile {
+            format: 1,
+            name: "FH3".into(),
+            game: Game::Fh3,
+            mods: vec![crate::profiles::ProfileMod {
+                dll: "example.dll".into(),
+                enabled: true,
+                root_loader: false,
+                slug: item.slug.clone(),
+                ini: None,
+            }],
+        }
+        .validate()
+        .unwrap();
+        assert_eq!(
+            item.cover_url,
+            "https://thelapboard.com/api/files/pbc123/abc123/cover_name.png"
+        );
+        assert!(item.supports_game(Game::Fh3));
+        assert!(!item.supports_game(Game::Fh2));
+        assert!(!item.supports_game(Game::Fh2FastFurious));
+        for (field, value) in [
+            ("github_url", "https://github.com/owner/example/releases"),
+            (
+                "github_url",
+                "https://github.com.attacker.test/owner/example",
+            ),
+            ("id", "../other"),
+            ("cover", "../secret"),
+        ] {
+            let mut invalid = record.clone();
+            invalid[field] = value.into();
+            assert!(map_fh3_mod(&invalid).is_err(), "{field}: {value}");
+        }
+        let mut no_cover = record;
+        no_cover["cover"] = "".into();
+        assert!(map_fh3_mod(&no_cover).unwrap().cover_url.is_empty());
+    }
+
+    #[test]
+    #[ignore = "accesses the live FH3 catalog, GitHub, and a public release"]
+    fn live_fh3_catalog_and_installation() {
+        let (catalog, warnings) = fetch_fh3_catalog(false).unwrap();
+        eprintln!("Loaded {} FH3 catalog entries.", catalog.len());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(catalog.iter().all(|item| item.downloads == Some(0)));
+        assert!(catalog.iter().all(|item| !item.author.is_empty()));
+        assert!(catalog.iter().all(|item| !item.version.is_empty()));
+        let renamed = catalog
+            .iter()
+            .find(|item| item.name == "Car Meets")
+            .unwrap();
+        assert_eq!(renamed.repository, "Laur1sXd/FH3CarMeets");
+        let renamed_release = crate::github::latest_release(&renamed.repository, None, false)
+            .unwrap()
+            .unwrap();
+        crate::github::validate_release_repository(
+            &renamed_release.download_url,
+            &renamed.repository,
+        )
+        .unwrap();
+        let item = catalog
+            .iter()
+            .find(|item| item.repository == "suderek22/FH3_WhysThisDealer")
+            .unwrap();
+        assert!(
+            !item.description.is_empty() && !item.author.is_empty() && !item.version.is_empty()
+        );
+        assert!(!download_cover(&item.cover_url).unwrap().is_empty());
+        let update = crate::github::latest_release(&item.repository, None, false)
+            .unwrap()
+            .unwrap();
+        crate::github::validate_release_repository(&update.download_url, &item.repository).unwrap();
+        let mut archive = tempfile::tempfile().unwrap();
+        crate::github::download_release(&update, &mut archive).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("azimuth.exe"), b"test").unwrap();
+        let target = root.path().join("fh3-mods");
+        let source = crate::core::archive_source_folder(&mut archive, Game::Fh3, false)
+            .unwrap()
+            .to_owned();
+        let result = crate::core::install_mod_archive_file(
+            &mut archive,
+            root.path(),
+            &target,
+            None,
+            false,
+            None,
+            false,
+            &source,
+        )
+        .unwrap();
+        assert!(!result.installed.is_empty());
+        for dll in result.installed {
+            assert!(target.join(dll).is_file());
+        }
+    }
 
     #[test]
     fn download_totals_preserve_zero_and_unavailable_counts() {
