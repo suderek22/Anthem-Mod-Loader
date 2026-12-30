@@ -127,9 +127,10 @@ fn resolve_internal(
                                 .dll_name
                                 .eq_ignore_ascii_case(&dependency.dll_name))
                             || (!dependency.repository.is_empty()
-                                && installed
-                                    .repository
-                                    .eq_ignore_ascii_case(&dependency.repository))
+                                && github::same_repository(
+                                    &installed.repository,
+                                    &dependency.repository,
+                                ))
                     })
                     .cloned()
                     .collect();

@@ -1179,7 +1179,7 @@ impl App {
             let repository = target
                 .map(|item| item.repository.as_str())
                 .unwrap_or_else(|| match requirement.key.to_lowercase().as_str() {
-                    "extra-options" => "RokkuDayo/ForzaHorizon2_ExtraOptions",
+                    "extra-options" => github::EXTRA_OPTIONS_REPOSITORY,
                     "fh2-mod-platform" => "Trinculo54/fh2-mod-platform",
                     "fh3-mod-platform" => "Levilente/FH3_ModPlatform",
                     _ => "",
@@ -1188,7 +1188,8 @@ impl App {
                 .mods
                 .iter()
                 .filter(|item| {
-                    (!repository.is_empty() && item.repository.eq_ignore_ascii_case(repository))
+                    (!repository.is_empty()
+                        && github::same_repository(&item.repository, repository))
                         || (target.is_some_and(|target| {
                             !target.dll_name.is_empty()
                                 && item.dll_name.eq_ignore_ascii_case(&target.dll_name)
