@@ -438,7 +438,7 @@ fn install_loader_dll(
 ) -> Result<Option<(&'static str, &'static str)>> {
     let loader = loader_definitions(game.clone())
         .into_iter()
-        .find(|(_, _, repo)| repo.eq_ignore_ascii_case(&mod_info.repository));
+        .find(|(_, _, repo)| github::same_repository(repo, &mod_info.repository));
     match source {
         InstallSource::Shop => {
             anyhow::ensure!(
@@ -595,6 +595,31 @@ fn navigation_color(selected: bool, palette: colors::Palette, theme: &str) -> Co
     } else {
         palette.dim
     }
+}
+
+fn installation_path_row(
+    ui: &mut egui::Ui,
+    path: &mut String,
+    hint: &str,
+    azimuth: &str,
+    browse: &str,
+    connect: &str,
+) -> (egui::Response, egui::Response, egui::Response) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(azimuth).strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let connect = ui.button(connect);
+            let browse = ui.button(browse);
+            let path = ui.add(
+                egui::TextEdit::singleline(path)
+                    .hint_text(hint)
+                    .desired_width(ui.available_width().max(0.0)),
+            );
+            (path, browse, connect)
+        })
+        .inner
+    })
+    .inner
 }
 
 fn navigation_tab(
@@ -1252,10 +1277,10 @@ impl App {
                             item.repository.clone_from(&saved.repository);
                         }
                         if !saved.version.is_empty()
-                            && !(item
-                                .repository
-                                .eq_ignore_ascii_case("RokkuDayo/ForzaHorizon2_ExtraOptions")
-                                && !item.version.is_empty())
+                            && !(github::same_repository(
+                                &item.repository,
+                                github::EXTRA_OPTIONS_REPOSITORY,
+                            ) && !item.version.is_empty())
                         {
                             item.version.clone_from(&saved.version);
                         }
@@ -1269,7 +1294,10 @@ impl App {
                             .iter()
                             .filter(|candidate| {
                                 (!item.repository.is_empty()
-                                    && candidate.repository.eq_ignore_ascii_case(&item.repository))
+                                    && github::same_repository(
+                                        &candidate.repository,
+                                        &item.repository,
+                                    ))
                                     || (item.repository.is_empty()
                                         && candidate.name.eq_ignore_ascii_case(&item.name))
                             })
@@ -2005,7 +2033,7 @@ impl App {
                         let (dll, _, repository) = definitions
                             .iter()
                             .find(|(_, _, repository)| {
-                                repository.eq_ignore_ascii_case(&item.repository)
+                                github::same_repository(repository, &item.repository)
                             })
                             .context("The installed loader is not recognized for this game")?;
                         github::validate_release_repository(&update.download_url, repository)?;
@@ -2939,7 +2967,7 @@ impl App {
                         });
                     }
                     Dialog::ConfirmLoader(item) | Dialog::ConfirmShop(item) | Dialog::ConfirmLink(item) => {
-                        let destination = if loader_definitions(self.game.clone()).iter().any(|(_, _, repo)| repo.eq_ignore_ascii_case(&item.repository)) {
+                        let destination = if loader_definitions(self.game.clone()).iter().any(|(_, _, repo)| github::same_repository(repo, &item.repository)) {
                                 self.root.as_ref().map(|root| root.display().to_string()).unwrap_or_default()
                             } else {
                                 self.root
@@ -3350,27 +3378,29 @@ impl App {
             "Select the folder containing azimuth.exe and {p0}",
             &[self.game.mods_folder()],
         );
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(self.t("Azimuth")).strong());
-            let path_width = (ui.available_width() - 172.0).max(100.0);
-            let path = ui.add(
-                egui::TextEdit::singleline(&mut self.path_input)
-                    .hint_text(path_hint)
-                    .desired_width(path_width),
-            );
-            if path.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                self.connect_installation();
-            }
-            if ui.button(self.t("Browse…")).clicked()
-                && let Some(path) = rfd::FileDialog::new().pick_folder()
-            {
-                self.path_input = path.display().to_string();
-                self.connect_installation();
-            }
-            if ui.button(self.t("Connect")).clicked() {
-                self.connect_installation();
-            }
-        });
+        let azimuth = self.t("Azimuth");
+        let browse_label = self.t("Browse…");
+        let connect_label = self.t("Connect");
+        let (path, browse, connect) = installation_path_row(
+            ui,
+            &mut self.path_input,
+            &path_hint,
+            &azimuth,
+            &browse_label,
+            &connect_label,
+        );
+        if path.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+            self.connect_installation();
+        }
+        if browse.clicked()
+            && let Some(path) = rfd::FileDialog::new().pick_folder()
+        {
+            self.path_input = path.display().to_string();
+            self.connect_installation();
+        }
+        if connect.clicked() {
+            self.connect_installation();
+        }
         let settings_label = self.t("Settings");
         let theme = self.active_theme.clone();
         let settings = navigation_bar(
@@ -4715,7 +4745,7 @@ fn match_catalog<'a>(catalog: &'a [CatalogMod], item: &InstalledMod) -> Option<&
         .iter()
         .filter(|candidate| {
             (!item.repository.is_empty()
-                && candidate.repository.eq_ignore_ascii_case(&item.repository))
+                && github::same_repository(&candidate.repository, &item.repository))
                 || (candidate.dll_name.eq_ignore_ascii_case(&item.dll_name)
                     && !candidate.dll_name.is_empty())
                 || candidate.name.eq_ignore_ascii_case(&item.name)
@@ -4731,6 +4761,126 @@ fn match_catalog<'a>(catalog: &'a [CatalogMod], item: &InstalledMod) -> Option<&
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn translated_top_bar_buttons_and_settings_fit_and_are_clickable() {
+        for (code, _) in crate::settings::LANGUAGES {
+            for width in [920.0, 1150.0] {
+                let context = egui::Context::default();
+                configure_theme(&context, "fh2mods");
+                configure_fonts(&context).unwrap();
+                let translator = Translator::new(code).unwrap();
+                let path_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+                let browse_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+                let connect_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+                let gear_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+                let clicked = std::cell::Cell::new(false);
+                let mut path = String::new();
+                let mut draw = |ctx: &egui::Context| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let bounds = ui.max_rect();
+                        let (path, browse, connect) = installation_path_row(
+                            ui,
+                            &mut path,
+                            "",
+                            &translator.translate("Azimuth"),
+                            &translator.translate("Browse…"),
+                            &translator.translate("Connect"),
+                        );
+                        path_rect.set(path.rect);
+                        browse_rect.set(browse.rect);
+                        connect_rect.set(connect.rect);
+                        assert!(
+                            bounds.contains_rect(path.rect),
+                            "{code}: path {:?}",
+                            path.rect
+                        );
+                        assert!(
+                            bounds.contains_rect(browse.rect),
+                            "{code}: browse {:?}",
+                            browse.rect
+                        );
+                        assert!(
+                            bounds.contains_rect(connect.rect),
+                            "{code}: connect {:?}",
+                            connect.rect
+                        );
+                        let gear = navigation_bar(
+                            ui,
+                            false,
+                            &translator.translate("Settings"),
+                            colors::Palette::for_theme("fh2mods"),
+                            "fh2mods",
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    for label in [
+                                        "Installed Mods",
+                                        "Mods Shop",
+                                        "Plugins",
+                                        "Platform Log",
+                                        "How to?",
+                                    ] {
+                                        navigation_tab(
+                                            ui,
+                                            &translator.translate(label),
+                                            false,
+                                            true,
+                                            colors::Palette::for_theme("fh2mods"),
+                                            "fh2mods",
+                                        );
+                                    }
+                                });
+                            },
+                        );
+                        assert!(
+                            bounds.contains_rect(gear.rect),
+                            "{code}: gear {:?}",
+                            gear.rect
+                        );
+                        gear_rect.set(gear.rect);
+                        clicked.set(
+                            clicked.get()
+                                || browse.clicked()
+                                || connect.clicked()
+                                || gear.clicked(),
+                        );
+                    });
+                };
+                let input = |events| egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let _ = context.run(input(vec![]), &mut draw);
+                assert!(path_rect.get().right() <= browse_rect.get().left());
+                assert!(browse_rect.get().right() <= connect_rect.get().left());
+                for position in [
+                    browse_rect.get().center(),
+                    connect_rect.get().center(),
+                    gear_rect.get().center(),
+                ] {
+                    clicked.set(false);
+                    let _ =
+                        context.run(input(vec![egui::Event::PointerMoved(position)]), &mut draw);
+                    for pressed in [true, false] {
+                        let _ = context.run(
+                            input(vec![egui::Event::PointerButton {
+                                pos: position,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            }]),
+                            &mut draw,
+                        );
+                    }
+                    assert!(clicked.get(), "{code}: button at {position:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn settings_gear_stays_at_right_and_works_when_tabs_overflow() {
@@ -5226,6 +5376,15 @@ mod layout_tests {
         assert_eq!(
             install_loader_dll(Game::Fh2, &spoofed_shop_loader, InstallSource::Shop).unwrap(),
             Some(("DWrite.dll", "Trinculo54/fh2-mod-platform"))
+        );
+        let legacy_extra = CatalogMod {
+            repository: "RokkuDayo/ForzaHorizon2_ExtraOptions".into(),
+            dll_name: "winmm.dll".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            install_loader_dll(Game::Fh2, &legacy_extra, InstallSource::Loader).unwrap(),
+            Some(("winmm.dll", github::EXTRA_OPTIONS_REPOSITORY))
         );
     }
 

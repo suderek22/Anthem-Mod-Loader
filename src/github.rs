@@ -25,7 +25,20 @@ const CATALOG_DOWNLOAD_HOSTS: &[&str] = &[
     "drive.usercontent.google.com",
 ];
 const RESPONSE_LIMIT: u64 = 5 * 1024 * 1024;
-const EXTRA_OPTIONS_REPOSITORY: &str = "RokkuDayo/ForzaHorizon2_ExtraOptions";
+pub const EXTRA_OPTIONS_REPOSITORY: &str = "RokkuDayo/ForzaXboxOne_ExtraOptions";
+const LEGACY_EXTRA_OPTIONS_REPOSITORY: &str = "RokkuDayo/ForzaHorizon2_ExtraOptions";
+
+pub fn canonical_repository(repository: &str) -> &str {
+    if repository.eq_ignore_ascii_case(LEGACY_EXTRA_OPTIONS_REPOSITORY) {
+        EXTRA_OPTIONS_REPOSITORY
+    } else {
+        repository
+    }
+}
+
+pub fn same_repository(left: &str, right: &str) -> bool {
+    canonical_repository(left).eq_ignore_ascii_case(canonical_repository(right))
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ReleaseUpdate {
@@ -374,6 +387,7 @@ pub fn latest_release(
     installed_version: Option<&str>,
     force_refresh: bool,
 ) -> Result<Option<ReleaseUpdate>> {
+    let repository = canonical_repository(repository);
     let release = release_metadata(repository, force_refresh)?;
     ensure!(
         !release.tag_name.trim().is_empty(),
@@ -696,6 +710,48 @@ pub fn download_catalog_asset(url: &str, output: &mut File) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_options_legacy_repository_resolves_without_weakening_asset_validation() {
+        let legacy = "rokkudayo/ForzaHorizon2_ExtraOptions";
+        assert!(same_repository(legacy, EXTRA_OPTIONS_REPOSITORY));
+        assert_eq!(canonical_repository(legacy), EXTRA_OPTIONS_REPOSITORY);
+        assert!(!same_repository(
+            "attacker/ForzaXboxOne_ExtraOptions",
+            EXTRA_OPTIONS_REPOSITORY
+        ));
+        let asset = "https://github.com/RokkuDayo/ForzaXboxOne_ExtraOptions/releases/download/Azimuth_v1.0.4/Forza_XB1_Extra_Options_0.6.1-Azimuth.zip";
+        assert!(validate_release_repository(asset, EXTRA_OPTIONS_REPOSITORY).is_ok());
+        assert!(validate_release_repository(asset, "attacker/ForzaXboxOne_ExtraOptions").is_err());
+    }
+
+    #[test]
+    #[ignore = "downloads the official Extra Options release into an isolated temporary installation"]
+    fn live_extra_options_installs_winmm_beside_azimuth() {
+        let update = latest_release("RokkuDayo/ForzaHorizon2_ExtraOptions", None, true)
+            .unwrap()
+            .unwrap();
+        validate_release_repository(&update.download_url, EXTRA_OPTIONS_REPOSITORY).unwrap();
+        let mut archive = tempfile::tempfile().unwrap();
+        download_release(&update, &mut archive).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("azimuth.exe"), b"test").unwrap();
+        let source =
+            crate::core::archive_source_folder(&mut archive, crate::core::Game::Fh2, false)
+                .unwrap();
+        crate::core::install_mod_archive_file(
+            &mut archive,
+            root.path(),
+            root.path(),
+            Some("winmm.dll"),
+            false,
+            None,
+            true,
+            &source,
+        )
+        .unwrap();
+        assert!(root.path().join("winmm.dll").is_file());
+    }
 
     #[test]
     fn loader_release_asset_must_belong_to_official_repository() {

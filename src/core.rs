@@ -508,7 +508,7 @@ pub fn list_installed_mods(root: &Path, game: Game) -> Result<Vec<InstalledMod>>
         (
             "winmm.dll",
             "Extra Options",
-            "RokkuDayo/ForzaHorizon2_ExtraOptions",
+            crate::github::EXTRA_OPTIONS_REPOSITORY,
         ),
     ] {
         if matches!(game, Game::Plugin(_)) {
@@ -1421,7 +1421,7 @@ pub fn loader_definitions(game: Game) -> Vec<(&'static str, &'static str, &'stat
         (
             "winmm.dll",
             "Extra Options",
-            "RokkuDayo/ForzaHorizon2_ExtraOptions",
+            crate::github::EXTRA_OPTIONS_REPOSITORY,
         ),
     ]
 }
