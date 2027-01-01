@@ -1,6 +1,90 @@
 use super::*;
 
 #[test]
+fn plugin_list_merges_searches_sorts_and_promotes_installed_catalog_entries() {
+    let catalog = vec![
+        crate::registry::CatalogPlugin {
+            name: "Alpha".into(),
+            description: "Available plugin".into(),
+            repository: "owner/alpha".into(),
+        },
+        crate::registry::CatalogPlugin {
+            name: "Beta".into(),
+            description: "Already installed".into(),
+            repository: "owner/beta".into(),
+        },
+    ];
+    let metadata = |name: &str, repository: &str| crate::plugins::Metadata {
+        id: name.to_lowercase(),
+        name: name.into(),
+        author: "Owner".into(),
+        version: "1.0".into(),
+        repository: repository.into(),
+        description: String::new(),
+    };
+    let installed = vec![("beta".into(), Some(metadata("Beta", "OWNER/BETA")))];
+    let rows = plugin_rows(installed.clone(), &catalog, "", false);
+    assert!(
+        matches!(&rows[..], [PluginRow::Installed(_, _), PluginRow::Available(plugin)] if plugin.name == "Alpha")
+    );
+    let rows = plugin_rows(installed.clone(), &catalog, "", true);
+    assert!(
+        matches!(&rows[..], [PluginRow::Available(plugin), PluginRow::Installed(_, _)] if plugin.name == "Alpha")
+    );
+    let rows = plugin_rows(installed.clone(), &catalog, "OWNER/ALPHA", false);
+    assert!(matches!(&rows[..], [PluginRow::Available(plugin)] if plugin.name == "Alpha"));
+    let mut installed = installed;
+    installed.push(("alpha".into(), Some(metadata("Alpha", "owner/alpha"))));
+    let rows = plugin_rows(installed, &catalog, "", false);
+    assert!(matches!(
+        &rows[..],
+        [PluginRow::Installed(_, _), PluginRow::Installed(_, _)]
+    ));
+}
+
+#[test]
+fn available_plugin_card_has_no_installed_badge() {
+    let context = egui::Context::default();
+    let green = egui::Color32::from_rgb(50, 180, 90);
+    let clicked = std::cell::Cell::new(false);
+    let open = std::cell::Cell::new(false);
+    let metadata = crate::plugins::Metadata {
+        id: String::new(),
+        name: "Available".into(),
+        author: "owner/repo".into(),
+        version: String::new(),
+        repository: "owner/repo".into(),
+        description: "An available plugin".into(),
+    };
+    let mut draw = |ctx: &egui::Context| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ctx,
+                egui::Id::new("available-card-test"),
+                false,
+            );
+            plugin_card_header(ui, &mut state, "Available", Some(&metadata), None, |ui| {
+                clicked.set(clicked.get() || ui.button("Install").clicked());
+            });
+            open.set(state.is_open());
+            state.store(ctx);
+        });
+    };
+    let output = context.run(plugin_test_input(vec![]), &mut draw);
+    assert!(
+        !output.shapes.iter().any(
+            |shape| matches!(&shape.shape, egui::Shape::Circle(circle) if circle.fill == green)
+        )
+    );
+    assert!(output.shapes.iter().any(
+        |shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == "Install")
+    ));
+    click_plugin_text(&context, &mut draw, "Install");
+    assert!(clicked.get());
+    assert!(!open.get());
+}
+
+#[test]
 fn automatic_update_checks_are_opt_in_and_deduplicated() {
     let metadata = |id: &str, repository: &str| crate::plugins::Metadata {
         id: id.into(),
@@ -291,13 +375,19 @@ fn plugin_card_header_has_centered_arrow_large_target_and_separate_actions() {
                 egui::Id::new("card-test"),
                 false,
             );
-            let response =
-                plugin_card_header(ui, &mut state, "example", Some(&metadata), green, |ui| {
+            let response = plugin_card_header(
+                ui,
+                &mut state,
+                "example",
+                Some(&metadata),
+                Some(green),
+                |ui| {
                     let _ = ui.button("Disable");
                     let settings = ui.button("Settings");
                     settings_rect.set(settings.rect);
                     settings_clicked.set(settings_clicked.get() || settings.clicked());
-                });
+                },
+            );
             header_rect.set(response.rect);
             open.set(state.is_open());
             state.store(ctx);

@@ -610,6 +610,7 @@ mod tests {
                 "Install plugin",
                 "Loading plugin catalog…",
                 "Plugin catalog failed",
+                "Plugin changes are saved. Restart now to apply them?",
             ] {
                 assert_ne!(translator.translate(key), key, "{language}: {key}");
             }

@@ -1,4 +1,5 @@
 {
+  "Plugin changes are saved. Restart now to apply them?": ["Zmiany wtyczek zapisano. Uruchomić ponownie teraz, aby je zastosować?", "Les modifications des plugins sont enregistrées. Redémarrer maintenant pour les appliquer ?", "Plugin-Änderungen gespeichert. Jetzt neu starten, um sie anzuwenden?", "Se guardaron los cambios de plugins. ¿Reiniciar ahora para aplicarlos?", "插件更改已保存。现在重启以应用更改吗？", "Alterações dos plugins salvas. Reiniciar agora para aplicá-las?", "Изменения плагинов сохранены. Перезапустить сейчас, чтобы применить их?", "Зміни плагінів збережено. Перезапустити зараз, щоб застосувати їх?"],
   "Available plugins": ["Dostępne wtyczki", "Plugins disponibles", "Verfügbare Plugins", "Plugins disponibles", "可用插件", "Plugins disponíveis", "Доступные плагины", "Доступні плагіни"],
   "Installed": ["Zainstalowano", "Installé", "Installiert", "Instalado", "已安装", "Instalado", "Установлен", "Встановлено"],
   "Install plugin": ["Zainstaluj wtyczkę", "Installer le plugin", "Plugin installieren", "Instalar plugin", "安装插件", "Instalar plugin", "Установить плагин", "Встановити плагін"],

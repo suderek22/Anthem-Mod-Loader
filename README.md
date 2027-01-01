@@ -84,7 +84,10 @@ Browse available plugins from the thelapboard.com catalog, or drop a plugin
 folder or ZIP onto the Plugins page to install it. Catalog installs download
 the latest ZIP from the listed GitHub repository after confirmation. The launcher
 validates the package separately and offers to restart; existing plugins are
-not overwritten. A plugin becomes active after restarting the launcher.
+not overwritten. Installed plugins appear first in the default list, with
+available plugins below them. The launcher also offers to restart after
+enabling, disabling, or scheduling a plugin for removal. A plugin becomes
+active after restarting the launcher.
 
 Plugins may add tabs, actions, requirement panels, themes, fonts, languages,
 and compatible Azimuth games. Plugin games keep separate paths, mod state,
