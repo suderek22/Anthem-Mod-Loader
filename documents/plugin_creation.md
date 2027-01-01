@@ -42,6 +42,11 @@ plain labels. The maintained [standalone Changelog](https://github.com/suderek22
 uses the `markdown` widget, link detection and GitHub updates. Do not assume
 the bundled sample and the standalone release are identical.
 
+The standalone [The Lapboard](https://github.com/suderek22/AML-thelapboard)
+plugin requires AML 0.7.4 and demonstrates the additive `columns`, `table`
+and `image` widgets: a selectable car leaderboard beside a thumbnail and
+player times. Older plugins retain their existing ABI and behavior.
+
 ## 2. Build and try the examples
 
 You need the Windows x64 Visual C++ build tools. For the Rust examples, also

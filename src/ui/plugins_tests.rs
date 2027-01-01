@@ -1,6 +1,231 @@
 use super::*;
 
 #[test]
+fn plugin_columns_render_tables_and_dispatch_selected_row() {
+    let view: View = serde_json::from_value(serde_json::json!({"widgets":[{
+        "type":"columns","id":"board",
+        "left":[{"type":"table","id":"cars",
+            "columns":[{"id":"place","label":"Place"},{"id":"car","label":"Car name"},{"id":"time","label":"Time"}],
+            "rows":[{"id":"1","cells":["1","Alpha","0:59.979"]},{"id":"2","cells":["2","Beta","1:05.000"]}],
+            "selected":"1"}],
+        "right":[{"type":"heading","text":"Player times"},
+            {"type":"table","id":"players",
+                "columns":[{"id":"place","label":"Place"},{"id":"player","label":"Player"},{"id":"time","label":"Time"}],
+                "rows":[{"id":"p1","cells":["1","Driver","0:59.979"]}]}]
+    }]})).unwrap();
+    view.validate().unwrap();
+    let context = egui::Context::default();
+    let mut event = None;
+    let mut status = None;
+    let mut draw = |ctx: &egui::Context| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            draw_plugin_widgets(ui, view.widgets.clone(), &mut event, &mut status).unwrap();
+        });
+    };
+    let output = context.run(plugin_test_input(vec![]), &mut draw);
+    let position = |label| {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(position("Driver").x > position("Beta").x);
+    click_plugin_text(&context, &mut draw, "Beta");
+    assert_eq!(event, Some(("cars".into(), serde_json::json!("2"))));
+}
+
+#[test]
+fn plugin_layout_validation_rejects_malformed_and_deep_tables() {
+    for rows in [
+        serde_json::json!([{"id":"1","cells":[]}]),
+        serde_json::json!([{"id":"1","cells":["A"]},{"id":"1","cells":["B"]}]),
+    ] {
+        let view: View = serde_json::from_value(serde_json::json!({"widgets":[{
+            "type":"table","id":"cars","columns":[{"id":"name","label":"Name"}],"rows":rows
+        }]}))
+        .unwrap();
+        assert!(view.validate().is_err());
+    }
+    let mut widget = serde_json::json!({"type":"label","text":"deep"});
+    for _ in 0..9 {
+        widget = serde_json::json!({"type":"columns","id":"nested","left":[widget],"right":[]});
+    }
+    let view: View = serde_json::from_value(serde_json::json!({"widgets":[widget]})).unwrap();
+    assert!(view.validate().is_err());
+}
+
+#[test]
+fn plugin_images_decode_cache_and_report_invalid_data() {
+    use base64::Engine;
+    let encode = |color| {
+        let image = image::RgbaImage::from_pixel(2, 1, image::Rgba(color));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())
+    };
+    let context = egui::Context::default();
+    let data = encode([255, 0, 0, 255]);
+    let first = plugin_image(&context, "car", &data).unwrap();
+    assert_eq!(first.size(), [2, 1]);
+    assert_eq!(
+        first.id(),
+        plugin_image(&context, "car", &data).unwrap().id()
+    );
+    assert_ne!(
+        first.id(),
+        plugin_image(&context, "car", &encode([0, 255, 0, 255]))
+            .unwrap()
+            .id()
+    );
+    assert!(plugin_image(&context, "car", "not base64!").is_err());
+    assert!(plugin_image(&context, "car", &"A".repeat(700_001)).is_err());
+}
+
+#[test]
+#[ignore = "requires a built Lapboard plugin DLL and live thelapboard.com access"]
+fn lapboard_dll_renders_live_tables_thumbnail_and_stock_filter() {
+    let directory = std::env::var_os("ANTHEM_TEST_LAPBOARD_DIR")
+        .expect("ANTHEM_TEST_LAPBOARD_DIR must point to the packaged plugin folder");
+    let plugin = crate::plugins::load(std::path::Path::new(&directory)).unwrap();
+    assert_eq!(plugin.metadata.id, "thelapboard");
+    assert_eq!(plugin.metadata.repository, "suderek22/AML-thelapboard");
+    let context = egui::Context::default();
+    let request = serde_json::json!({"method":"render","surface":"tab","panel":"lapboard"});
+    for stock in [false, true] {
+        if stock {
+            let mut draw = |ctx: &egui::Context| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    draw_plugin_panel(ui, &plugin, "tab", "lapboard", &serde_json::Value::Null)
+                        .unwrap();
+                });
+            };
+            click_plugin_text(&context, &mut draw, "Stock cars only");
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let response = loop {
+            let response = plugin.invoke(&request).unwrap();
+            if response.get("repaint_after_ms").is_none() {
+                break response;
+            }
+            assert!(std::time::Instant::now() < deadline, "Lapboard timed out");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        let widgets = response["widgets"].as_array().unwrap();
+        assert_eq!(widgets[3]["value"], stock);
+        let columns = widgets
+            .iter()
+            .find(|widget| widget["type"] == "columns")
+            .unwrap();
+        let cars = columns["left"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|widget| widget["type"] == "table")
+            .unwrap();
+        let rows = cars["rows"].as_array().unwrap();
+        assert!(!rows.is_empty(), "{response}");
+        let second_car = if !stock {
+            rows.get(1).map(|row| {
+                (
+                    row["id"].as_str().unwrap().to_owned(),
+                    row["cells"][1].as_str().unwrap().to_owned(),
+                )
+            })
+        } else {
+            None
+        };
+        let details = columns["right"].as_array().unwrap();
+        assert!(
+            details.iter().any(|widget| widget["type"] == "image"),
+            "{response}"
+        );
+        assert!(
+            details.iter().any(|widget| widget["type"] == "table"
+                && !widget["rows"].as_array().unwrap().is_empty())
+        );
+        let view: View = serde_json::from_value(response).unwrap();
+        view.validate().unwrap();
+        let output = context.run(plugin_test_input(vec![]), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                draw_plugin_panel(ui, &plugin, "tab", "lapboard", &serde_json::Value::Null)
+                    .unwrap();
+            });
+        });
+        let thumbnail = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect)
+                    if rect.brush.as_ref().is_some_and(|brush| {
+                        brush.fill_texture_id != egui::TextureId::default()
+                    }) =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .expect("Car thumbnail must be painted");
+        assert!(thumbnail.width() > 100.0 && thumbnail.height() > 50.0);
+        assert!(thumbnail.right() <= 700.0 && thumbnail.top() >= 0.0);
+        if let Some((id, name)) = second_car {
+            let mut draw = |ctx: &egui::Context| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    draw_plugin_panel(ui, &plugin, "tab", "lapboard", &serde_json::Value::Null)
+                        .unwrap();
+                });
+            };
+            click_plugin_text(&context, &mut draw, &name);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let response = plugin.invoke(&request).unwrap();
+                let columns = response["widgets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|widget| widget["type"] == "columns")
+                    .unwrap();
+                let table = columns["left"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|widget| widget["type"] == "table")
+                    .unwrap();
+                assert_eq!(table["selected"], id);
+                if response.get("repaint_after_ms").is_none() {
+                    assert!(
+                        columns["right"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|widget| widget["type"] == "heading" && widget["text"] == name)
+                    );
+                    assert!(
+                        columns["right"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|widget| widget["type"] == "table"
+                                && !widget["rows"].as_array().unwrap().is_empty())
+                    );
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Selected car timed out"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+#[test]
 fn plugin_list_merges_searches_sorts_and_promotes_installed_catalog_entries() {
     let catalog = vec![
         crate::registry::CatalogPlugin {

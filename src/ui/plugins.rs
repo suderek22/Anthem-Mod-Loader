@@ -84,6 +84,7 @@ fn draw_plugin_panel(
         "context": context,
     }))?;
     let view: View = serde_json::from_value(response).context("Invalid plugin panel")?;
+    view.validate()?;
     if let Some(milliseconds) = view.repaint_after_ms {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(
@@ -93,98 +94,9 @@ fn draw_plugin_panel(
     let mut event = None;
     let mut status = None;
     ui.push_id((&plugin.metadata.id, surface, panel), |ui| {
-        for widget in view.widgets {
-            match widget {
-                Widget::Heading { text } => {
-                    ui.heading(text);
-                }
-                Widget::Label { text } => {
-                    ui.label(text);
-                }
-                Widget::Markdown { text } => {
-                    if draw_markdown(ui, &text) {
-                        status = Some("Only HTTP and HTTPS links can be opened.".to_owned());
-                    }
-                }
-                Widget::Separator => {
-                    ui.separator();
-                }
-                Widget::Button { id, label } => {
-                    if ui.push_id(&id, |ui| ui.button(label)).inner.clicked() {
-                        event = Some((id, serde_json::Value::Null));
-                    }
-                }
-                Widget::Checkbox {
-                    id,
-                    label,
-                    mut value,
-                } => {
-                    if ui
-                        .push_id(&id, |ui| ui.checkbox(&mut value, label))
-                        .inner
-                        .changed()
-                    {
-                        event = Some((id, serde_json::json!(value)));
-                    }
-                }
-                Widget::TextInput {
-                    id,
-                    label,
-                    mut value,
-                } => {
-                    ui.horizontal(|ui| {
-                        ui.label(label);
-                        if ui
-                            .add(egui::TextEdit::singleline(&mut value).id_salt(&id))
-                            .changed()
-                        {
-                            event = Some((id, serde_json::json!(value)));
-                        }
-                    });
-                }
-                Widget::Select {
-                    id,
-                    label,
-                    mut value,
-                    options,
-                } => {
-                    let selected = options
-                        .iter()
-                        .find(|option| option.id == value)
-                        .map_or(value.as_str(), |option| option.label.as_str())
-                        .to_owned();
-                    ui.horizontal(|ui| {
-                        ui.label(label);
-                        egui::ComboBox::from_id_salt(&id)
-                            .selected_text(selected)
-                            .show_ui(ui, |ui| {
-                                for option in options {
-                                    if ui
-                                        .selectable_value(&mut value, option.id, option.label)
-                                        .changed()
-                                    {
-                                        event = Some((id.clone(), serde_json::json!(value)));
-                                    }
-                                }
-                            });
-                    });
-                }
-                Widget::ButtonRow { buttons } => {
-                    ui.horizontal_wrapped(|ui| {
-                        for button in buttons {
-                            if ui
-                                .push_id(&button.id, |ui| ui.button(button.label))
-                                .inner
-                                .clicked()
-                            {
-                                event = Some((button.id, serde_json::Value::Null));
-                            }
-                        }
-                    });
-                }
-            }
-        }
-    });
+        draw_plugin_widgets(ui, view.widgets, &mut event, &mut status)
+    })
+    .inner?;
     if let Some((id, value)) = event {
         let response = plugin.invoke(&serde_json::json!({
             "method": "event",
@@ -200,6 +112,262 @@ fn draw_plugin_panel(
             .map(str::to_owned));
     }
     Ok(status)
+}
+
+fn draw_plugin_widgets(
+    ui: &mut egui::Ui,
+    widgets: Vec<Widget>,
+    event: &mut Option<(String, serde_json::Value)>,
+    status: &mut Option<String>,
+) -> Result<()> {
+    for widget in widgets {
+        match widget {
+            Widget::Heading { text } => {
+                ui.heading(text);
+            }
+            Widget::Label { text } => {
+                ui.label(text);
+            }
+            Widget::Markdown { text } => {
+                if draw_markdown(ui, &text) {
+                    *status = Some("Only HTTP and HTTPS links can be opened.".to_owned());
+                }
+            }
+            Widget::Separator => {
+                ui.separator();
+            }
+            Widget::Button { id, label } => {
+                if ui.push_id(&id, |ui| ui.button(label)).inner.clicked() {
+                    *event = Some((id, serde_json::Value::Null));
+                }
+            }
+            Widget::Checkbox {
+                id,
+                label,
+                mut value,
+            } => {
+                if ui
+                    .push_id(&id, |ui| ui.checkbox(&mut value, label))
+                    .inner
+                    .changed()
+                {
+                    *event = Some((id, serde_json::json!(value)));
+                }
+            }
+            Widget::TextInput {
+                id,
+                label,
+                mut value,
+            } => {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut value).id_salt(&id))
+                        .changed()
+                    {
+                        *event = Some((id, serde_json::json!(value)));
+                    }
+                });
+            }
+            Widget::Select {
+                id,
+                label,
+                mut value,
+                options,
+            } => {
+                let selected = options
+                    .iter()
+                    .find(|option| option.id == value)
+                    .map_or(value.as_str(), |option| option.label.as_str())
+                    .to_owned();
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    egui::ComboBox::from_id_salt(&id)
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for option in options {
+                                if ui
+                                    .selectable_value(&mut value, option.id, option.label)
+                                    .changed()
+                                {
+                                    *event = Some((id.clone(), serde_json::json!(value)));
+                                }
+                            }
+                        });
+                });
+            }
+            Widget::ButtonRow { buttons } => {
+                ui.horizontal_wrapped(|ui| {
+                    for button in buttons {
+                        if ui
+                            .push_id(&button.id, |ui| ui.button(button.label))
+                            .inner
+                            .clicked()
+                        {
+                            *event = Some((button.id, serde_json::Value::Null));
+                        }
+                    }
+                });
+            }
+            Widget::Columns { id, left, right } => {
+                ui.push_id(&id, |ui| -> Result<()> {
+                    let (rect, _) =
+                        ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+                    let (left_rect, right_rect) = super::split_rect(
+                        ui,
+                        "split",
+                        rect,
+                        0.42,
+                        180.0,
+                        220.0,
+                        ui.visuals().widgets.noninteractive.bg_stroke.color,
+                    );
+                    draw_plugin_widgets(&mut super::pane_ui(ui, left_rect), left, event, status)?;
+                    egui::ScrollArea::vertical()
+                        .id_salt("details")
+                        .auto_shrink([false, false])
+                        .show(
+                            &mut super::pane_ui(ui, right_rect.shrink2(egui::vec2(6.0, 0.0))),
+                            |ui| draw_plugin_widgets(ui, right, event, status),
+                        )
+                        .inner
+                })
+                .inner?;
+            }
+            Widget::Table {
+                id,
+                columns,
+                rows,
+                selected,
+            } => {
+                draw_plugin_table(ui, &id, &columns, &rows, selected.as_deref(), event);
+            }
+            Widget::Image { id, data, alt } => {
+                let texture = plugin_image(ui.ctx(), &id, &data)?;
+                ui.add(egui::Image::new(&texture).fit_to_exact_size(
+                    texture.size_vec2() * (ui.available_width() / texture.size_vec2().x).min(1.0),
+                ))
+                .on_hover_text(alt);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn plugin_image(ctx: &egui::Context, id: &str, data: &str) -> Result<egui::TextureHandle> {
+    use base64::Engine;
+    use std::hash::{Hash, Hasher};
+    let key = egui::Id::new(("plugin-image", id));
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut hasher);
+    let hash = hasher.finish();
+    if let Some((cached_hash, texture)) =
+        ctx.data_mut(|cache| cache.get_temp::<(u64, egui::TextureHandle)>(key))
+        && cached_hash == hash
+    {
+        return Ok(texture);
+    }
+    anyhow::ensure!(data.len() <= 700_000, "Plugin image is too large");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .context("Invalid plugin image encoding")?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .context("Invalid plugin image format")?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(32 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader
+        .decode()
+        .context("Could not decode plugin image")?
+        .to_rgba8();
+    let texture = ctx.load_texture(
+        id,
+        egui::ColorImage::from_rgba_unmultiplied(
+            [image.width() as usize, image.height() as usize],
+            image.as_raw(),
+        ),
+        egui::TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|cache| cache.insert_temp(key, (hash, texture.clone())));
+    Ok(texture)
+}
+
+fn draw_plugin_table(
+    ui: &mut egui::Ui,
+    id: &str,
+    columns: &[crate::plugins::WidgetOption],
+    rows: &[crate::plugins::TableRow],
+    selected: Option<&str>,
+    event: &mut Option<(String, serde_json::Value)>,
+) {
+    let visuals = ui.visuals();
+    let palette = super::colors::Palette {
+        bg: visuals.panel_fill,
+        panel: visuals.widgets.hovered.bg_fill,
+        editor: visuals.extreme_bg_color,
+        border: visuals.widgets.noninteractive.bg_stroke.color,
+        fg: visuals.text_color(),
+        dim: visuals.weak_text_color(),
+        accent: visuals.selection.stroke.color,
+        select: visuals.selection.bg_fill,
+        stripe: visuals.faint_bg_color,
+        green: visuals.text_color(),
+        red: visuals.error_fg_color,
+        orange: visuals.warn_fg_color,
+    };
+    ui.push_id(id, |ui| {
+        let width = ui.available_width().max(1.0);
+        let widths: Vec<_> = if columns.len() == 3 {
+            vec![width * 0.15, width * 0.62, width * 0.23]
+        } else {
+            vec![width / columns.len() as f32; columns.len()]
+        };
+        let headers: Vec<_> = columns
+            .iter()
+            .map(|column| (column.label.as_str(), palette.dim))
+            .collect();
+        super::table_row(ui, &widths, &headers, false, true, false, palette);
+        let focus_id = ui.make_persistent_id("selection");
+        egui::ScrollArea::vertical()
+            .id_salt("rows")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (index, row) in rows.iter().enumerate() {
+                    let cells: Vec<_> = row
+                        .cells
+                        .iter()
+                        .map(|cell| (cell.as_str(), palette.fg))
+                        .collect();
+                    let response = ui
+                        .push_id(&row.id, |ui| {
+                            super::table_row(
+                                ui,
+                                &widths,
+                                &cells,
+                                selected == Some(&row.id),
+                                false,
+                                index % 2 == 1,
+                                palette,
+                            )
+                        })
+                        .inner
+                        .on_hover_text(row.cells.join(" | "));
+                    if let Some(value) = super::table_selection(
+                        ui,
+                        &response,
+                        &row.id,
+                        index.checked_sub(1).map(|i| rows[i].id.as_str()),
+                        rows.get(index + 1).map(|row| row.id.as_str()),
+                        focus_id,
+                    ) {
+                        *event = Some((id.to_owned(), serde_json::json!(value)));
+                    }
+                }
+            });
+    });
 }
 
 fn remove_unsafe_markdown_links(commands: &mut Vec<egui::OutputCommand>, start: usize) -> bool {

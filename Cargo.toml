@@ -1,6 +1,6 @@
 [package]
 name = "anthem-mod-loader"
-version = "0.7.3"
+version = "0.7.4"
 edition = "2024"
 authors = ["suderek22"]
 description = "Portable companion for Azimuth and the Forza mod platforms"
@@ -14,6 +14,7 @@ resolver = "3"
 [dependencies]
 ab_glyph = "0.2"
 anyhow = "1"
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }

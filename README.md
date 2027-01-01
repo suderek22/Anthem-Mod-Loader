@@ -202,7 +202,7 @@ cargo test --target x86_64-pc-windows-msvc
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.7.3` and author `suderek22` properties, and packages exactly `Anthem Mod Manager.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
+`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.7.4` and author `suderek22` properties, and packages exactly `Anthem Mod Manager.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
 
 ## Contributing
 

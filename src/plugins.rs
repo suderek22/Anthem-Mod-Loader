@@ -242,7 +242,30 @@ pub enum Widget {
     ButtonRow {
         buttons: Vec<WidgetOption>,
     },
+    Columns {
+        id: String,
+        left: Vec<Widget>,
+        right: Vec<Widget>,
+    },
+    Table {
+        id: String,
+        columns: Vec<WidgetOption>,
+        rows: Vec<TableRow>,
+        #[serde(default)]
+        selected: Option<String>,
+    },
+    Image {
+        id: String,
+        data: String,
+        alt: String,
+    },
     Separator,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct TableRow {
+    pub id: String,
+    pub cells: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -255,6 +278,44 @@ pub struct WidgetOption {
 pub struct View {
     pub widgets: Vec<Widget>,
     pub repaint_after_ms: Option<u64>,
+}
+
+impl View {
+    pub fn validate(&self) -> Result<()> {
+        fn validate(widgets: &[Widget], depth: usize, count: &mut usize) -> Result<()> {
+            ensure!(depth <= 8, "Plugin layout is nested too deeply");
+            *count += widgets.len();
+            ensure!(*count <= 4096, "Plugin panel contains too many widgets");
+            for widget in widgets {
+                match widget {
+                    Widget::Columns { left, right, .. } => {
+                        validate(left, depth + 1, count)?;
+                        validate(right, depth + 1, count)?;
+                    }
+                    Widget::Table { columns, rows, .. } => {
+                        ensure!(
+                            !columns.is_empty() && columns.len() <= 16 && rows.len() <= 4096,
+                            "Invalid plugin table size"
+                        );
+                        let mut ids = HashSet::new();
+                        for row in rows {
+                            ensure!(
+                                !row.id.is_empty() && ids.insert(&row.id)
+                                    && row.cells.len() == columns.len(),
+                                "Invalid or duplicate plugin table row"
+                            );
+                        }
+                    }
+                    Widget::Image { data, .. } => {
+                        ensure!(data.len() <= 700_000, "Plugin image is too large");
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        validate(&self.widgets, 0, &mut 0)
+    }
 }
 
 impl Plugin {
