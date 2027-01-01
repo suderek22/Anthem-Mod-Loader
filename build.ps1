@@ -69,7 +69,7 @@ $metadata = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
 if ($metadata.FileVersion -notmatch "^$([regex]::Escape($version))(\.0)?$" -or $metadata.ProductVersion -notmatch "^$([regex]::Escape($version))(\.0)?$") {
     throw "Executable version metadata is incorrect: file '$($metadata.FileVersion)', product '$($metadata.ProductVersion)'."
 }
-if ($metadata.CompanyName -ne $author -or $metadata.ProductName -ne "Anthem Mod Loader") {
+if ($metadata.CompanyName -ne $author -or $metadata.ProductName -ne "Anthem Mod Manager") {
     throw "Executable author/product metadata is incorrect."
 }
 
@@ -80,8 +80,8 @@ if (-not $resourceText.Contains("Author") -or -not $resourceText.Contains($autho
 }
 
 $dist = Join-Path $root "dist\$version"
-$bundle = Join-Path $dist "Anthem Mod Loader"
-$expected = @("Anthem Mod Loader.exe", "README.md", "LICENSE")
+$bundle = Join-Path $dist "Anthem Mod Manager"
+$expected = @("Anthem Mod Manager.exe", "README.md", "LICENSE")
 if (Test-Path -LiteralPath $bundle) {
     $existing = @(Get-ChildItem -LiteralPath $bundle -Force)
     $unexpected = @($existing | Where-Object { $_.PSIsContainer -or $_.Name -notin $expected })
@@ -92,7 +92,7 @@ if (Test-Path -LiteralPath $bundle) {
     New-Item -ItemType Directory -Path $bundle -Force | Out-Null
 }
 
-Copy-Item -LiteralPath $exe -Destination (Join-Path $bundle "Anthem Mod Loader.exe") -Force
+Copy-Item -LiteralPath $exe -Destination (Join-Path $bundle "Anthem Mod Manager.exe") -Force
 Copy-Item -LiteralPath (Join-Path $root "README.md") -Destination (Join-Path $bundle "README.md") -Force
 Copy-Item -LiteralPath (Join-Path $root "LICENSE") -Destination (Join-Path $bundle "LICENSE") -Force
 $finalFiles = @(Get-ChildItem -LiteralPath $bundle -Force)
@@ -100,7 +100,7 @@ if ($finalFiles.Count -ne $expected.Count -or @($finalFiles | Where-Object { $_.
     throw "Release folder does not contain exactly the EXE, README, and LICENSE."
 }
 
-$zipPath = Join-Path $root "dist\AnthemModLoader-$version-win64.zip"
+$zipPath = Join-Path $root "dist\AnthemModManager-$version-win64.zip"
 $hashPath = "$zipPath.sha256"
 foreach ($output in @($zipPath, $hashPath)) {
     if (Test-Path -LiteralPath $output) {
@@ -117,7 +117,7 @@ try {
         [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
             $archive,
             $source,
-            "Anthem Mod Loader/$name",
+            "Anthem Mod Manager/$name",
             [System.IO.Compression.CompressionLevel]::Optimal
         ) | Out-Null
     }
@@ -128,7 +128,7 @@ try {
 $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
 try {
     $entries = @($archive.Entries | ForEach-Object { $_.FullName })
-    $wanted = @($expected | ForEach-Object { "Anthem Mod Loader/$_" })
+    $wanted = @($expected | ForEach-Object { "Anthem Mod Manager/$_" })
     if ($entries.Count -ne $wanted.Count -or @($entries | Where-Object { $_ -notin $wanted }).Count -gt 0) {
         throw "Release ZIP contents are not exactly the expected three files."
     }

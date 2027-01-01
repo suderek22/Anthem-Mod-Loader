@@ -150,7 +150,7 @@ static DESCRIPTOR: Descriptor = Descriptor {
     abi_version: 1,
     id: c"calculator".as_ptr(),
     name: c"Calculator".as_ptr(),
-    author: c"Anthem Mod Loader".as_ptr(),
+    author: c"Anthem Mod Manager".as_ptr(),
     version: c"1.0.0".as_ptr(),
     repository: c"".as_ptr(),
     description: c"A simple four-function calculator.".as_ptr(),

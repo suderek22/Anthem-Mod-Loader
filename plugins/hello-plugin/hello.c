@@ -146,7 +146,7 @@ static const anthem_plugin_descriptor_v1 descriptor = {
     ANTHEM_PLUGIN_ABI_VERSION,
     "hello-plugin",
     "Hello Plugin",
-    "Anthem Mod Loader",
+    "Anthem Mod Manager",
     "1.0.0",
     "example/hello-plugin",
     "A demonstration plugin for testing the plugin interface.",

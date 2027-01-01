@@ -3,6 +3,56 @@ use crate::plugins::{Plugin, View, Widget};
 use anyhow::{Context, Result};
 use eframe::egui;
 
+enum PluginRow {
+    Installed(String, Option<crate::plugins::Metadata>),
+    Available(crate::registry::CatalogPlugin),
+}
+
+fn plugin_rows(
+    installed: Vec<(String, Option<crate::plugins::Metadata>)>,
+    catalog: &[crate::registry::CatalogPlugin],
+    query: &str,
+    sort_by_name: bool,
+) -> Vec<PluginRow> {
+    let available = catalog.iter().filter(|plugin| {
+        !installed
+            .iter()
+            .filter_map(|(_, metadata)| metadata.as_ref())
+            .any(|metadata| {
+                crate::github::same_repository(&metadata.repository, &plugin.repository)
+            })
+    });
+    let mut rows: Vec<_> = installed
+        .iter()
+        .cloned()
+        .map(|(folder, metadata)| PluginRow::Installed(folder, metadata))
+        .chain(available.cloned().map(PluginRow::Available))
+        .collect();
+    let query = query.trim().to_lowercase();
+    rows.retain(|row| {
+        match row {
+            PluginRow::Installed(folder, metadata) => metadata.as_ref().map_or_else(
+                || folder.to_lowercase(),
+                |item| format!("{} {} {}", item.name, item.author, item.description).to_lowercase(),
+            ),
+            PluginRow::Available(item) => {
+                format!("{} {} {}", item.name, item.repository, item.description).to_lowercase()
+            }
+        }
+        .contains(&query)
+    });
+    if sort_by_name {
+        rows.sort_by_cached_key(|row| match row {
+            PluginRow::Installed(folder, metadata) => metadata
+                .as_ref()
+                .map_or(folder.as_str(), |item| item.name.as_str())
+                .to_lowercase(),
+            PluginRow::Available(item) => item.name.to_lowercase(),
+        });
+    }
+    rows
+}
+
 fn automatic_update_targets<'a>(
     opted_in: &std::collections::HashSet<String>,
     candidates: impl IntoIterator<Item = &'a crate::plugins::Metadata>,
@@ -280,7 +330,7 @@ fn plugin_card_header(
     state: &mut egui::collapsing_header::CollapsingState,
     folder: &str,
     metadata: Option<&crate::plugins::Metadata>,
-    badge_color: egui::Color32,
+    badge_color: Option<egui::Color32>,
     actions: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
     let mut badge_left = ui.max_rect().right();
@@ -298,7 +348,11 @@ fn plugin_card_header(
                         .strong(),
                 );
                 if let Some(metadata) = metadata {
-                    ui.label(format!("{} · v{}", metadata.author, metadata.version));
+                    if metadata.version.is_empty() {
+                        ui.label(&metadata.author);
+                    } else {
+                        ui.label(format!("{} · v{}", metadata.author, metadata.version));
+                    }
                     ui.label(&metadata.description);
                 }
             },
@@ -307,7 +361,9 @@ fn plugin_card_header(
             actions(ui);
             let (badge, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
             badge_left = badge.left();
-            super::paint_installed_badge(ui, badge.center(), badge_color);
+            if let Some(color) = badge_color {
+                super::paint_installed_badge(ui, badge.center(), color);
+            }
         });
     });
     let rect = row.response.rect;
@@ -413,19 +469,23 @@ pub(super) fn draw_plugin_surface_panels(
 }
 
 impl App {
-    fn start_plugin_install(&mut self, files: &[egui::DroppedFile]) {
-        if self.installing || self.dialog.is_some() || self.pending_plugin_restart.is_some() {
-            self.status = self.t("Wait for the current operation to finish.");
+    pub(super) fn refresh_plugin_catalog(&mut self) {
+        if self.plugin_catalog_loading {
             return;
         }
-        if files.len() != 1 {
-            self.status = self.t("Drop one plugin folder or ZIP at a time.");
-            return;
+        self.plugin_catalog_loading = true;
+        self.plugin_catalog_error = None;
+        if !self.worker(|sender| {
+            let result =
+                crate::registry::fetch_plugin_catalog().map_err(|error| format!("{error:#}"));
+            let _ = sender.send(super::UiEvent::PluginCatalog(result));
+        }) {
+            self.plugin_catalog_loading = false;
+            self.plugin_catalog_error = Some("Could not start plugin catalog loader.".into());
         }
-        let Some(source) = files[0].path.clone() else {
-            self.status = self.t("The dropped file has no local path.");
-            return;
-        };
+    }
+
+    fn installed_plugin_ids(&mut self) -> Option<std::collections::HashSet<String>> {
         let mut ids: std::collections::HashSet<String> = self
             .plugins
             .loaded
@@ -451,10 +511,67 @@ impl App {
             let Some(metadata) = metadata else {
                 self.status = self
                     .t("Open plugin settings first to verify the identity of disabled plugins.");
-                return;
+                return None;
             };
             ids.insert(metadata.id.clone());
         }
+        Some(ids)
+    }
+
+    pub(super) fn install_catalog_plugin(&mut self, plugin: crate::registry::CatalogPlugin) {
+        if self.installing || self.pending_plugin_restart.is_some() {
+            self.status = self.t("Wait for the current operation to finish.");
+            return;
+        }
+        let Some(ids) = self.installed_plugin_ids() else {
+            return;
+        };
+        self.installing = true;
+        self.status = self.t("Installing plugin…");
+        if !self.worker(move |sender| {
+            let result = (|| -> anyhow::Result<_> {
+                let update = crate::github::latest_release(&plugin.repository, None, true)?
+                    .context("Plugin has no release")?;
+                crate::github::validate_release_repository(
+                    &update.download_url,
+                    &plugin.repository,
+                )?;
+                let scratch = tempfile::tempdir()?;
+                let archive = scratch.path().join("plugin.zip");
+                let mut file = std::fs::File::create(&archive)?;
+                crate::github::download_release(&update, &mut file)?;
+                drop(file);
+                let directory = crate::plugins::plugins_dir()?;
+                crate::plugin_install::install_catalog(
+                    &archive,
+                    &directory,
+                    &ids,
+                    &plugin.repository,
+                )
+            })()
+            .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(super::UiEvent::PluginInstalled(result));
+        }) {
+            self.installing = false;
+        }
+    }
+
+    fn start_plugin_install(&mut self, files: &[egui::DroppedFile]) {
+        if self.installing || self.dialog.is_some() || self.pending_plugin_restart.is_some() {
+            self.status = self.t("Wait for the current operation to finish.");
+            return;
+        }
+        if files.len() != 1 {
+            self.status = self.t("Drop one plugin folder or ZIP at a time.");
+            return;
+        }
+        let Some(source) = files[0].path.clone() else {
+            self.status = self.t("The dropped file has no local path.");
+            return;
+        };
+        let Some(ids) = self.installed_plugin_ids() else {
+            return;
+        };
         self.installing = true;
         self.status = self.t("Installing plugin…");
         if !self.worker(move |sender| {
@@ -826,7 +943,11 @@ impl App {
             self.prefs.disabled_plugins.insert(folder.to_owned());
         }
         match self.prefs.save() {
-            Ok(()) => self.status = self.t("Restart the launcher to apply plugin changes."),
+            Ok(()) => {
+                self.status = self.t("Restart the launcher to apply plugin changes.");
+                self.pending_plugin_restart = Some(super::PluginRestart::Changes);
+                self.ctx().request_repaint();
+            }
             Err(error) => {
                 self.prefs.disabled_plugins = previous_disabled;
                 self.prefs.plugin_metadata = previous_metadata;
@@ -878,7 +999,11 @@ impl App {
                 .insert(folder.to_owned(), metadata.clone());
         }
         match self.prefs.save() {
-            Ok(()) => self.status = self.t("Plugin will be removed after restarting the launcher."),
+            Ok(()) => {
+                self.status = self.t("Plugin will be removed after restarting the launcher.");
+                self.pending_plugin_restart = Some(super::PluginRestart::Changes);
+                self.ctx().request_repaint();
+            }
             Err(error) => {
                 self.prefs = previous;
                 self.status = format!("Could not save plugin removal: {error:#}");
@@ -925,7 +1050,27 @@ impl App {
         });
         ui.label(self.t("Plugins are native code and run with the launcher's permissions."));
         ui.label(self.t("Changes to enabled plugins take effect after restarting the launcher."));
-        ui.label(self.t("The FH2Mods plugin catalog is not available yet."));
+        ui.horizontal(|ui| {
+            ui.label(self.t("Catalog from thelapboard.com"));
+            if ui
+                .add_enabled(
+                    !self.plugin_catalog_loading,
+                    egui::Button::new(self.t("Refresh")),
+                )
+                .clicked()
+            {
+                self.refresh_plugin_catalog();
+            }
+        });
+        if self.plugin_catalog_loading {
+            ui.label(self.t("Loading plugin catalog…"));
+        }
+        if let Some(error) = &self.plugin_catalog_error {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                format!("{}: {error}", self.t("Plugin catalog failed")),
+            );
+        }
         for error in &self.plugins.errors {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
@@ -945,7 +1090,17 @@ impl App {
             .collect();
         rows.extend(self.plugins.disabled.iter().filter_map(|path| {
             let folder = path.file_name()?.to_string_lossy().into_owned();
-            let metadata = self.prefs.plugin_metadata.get(&folder).cloned();
+            let metadata = self
+                .prefs
+                .plugin_metadata
+                .get(&folder)
+                .cloned()
+                .or_else(|| {
+                    self.disabled_plugin_settings
+                        .get(path)
+                        .and_then(|result| result.as_ref().ok())
+                        .map(|plugin| plugin.metadata.clone())
+                });
             Some((folder, metadata))
         }));
         rows.extend(
@@ -985,7 +1140,8 @@ impl App {
             }
         });
         ui.add_space(8.0);
-        ui.strong(format!("{} ({})", self.t("Plugins"), rows.len()));
+        let total = plugin_rows(rows.clone(), &self.plugin_catalog, "", false).len();
+        ui.strong(format!("{} ({total})", self.t("Plugins")));
         ui.label(self.t("Drop a plugin folder or ZIP here to install."));
         let search_hint = self.t("Search plugins");
         let default_label = self.t("Default");
@@ -995,23 +1151,68 @@ impl App {
             ui.selectable_value(&mut self.plugin_sort_by_name, false, default_label);
             ui.selectable_value(&mut self.plugin_sort_by_name, true, name_label);
         });
-        let query = self.plugin_query.trim().to_lowercase();
-        rows.retain(|(folder, metadata)| {
-            let text = metadata.as_ref().map_or_else(
-                || folder.to_lowercase(),
-                |item| format!("{} {} {}", item.name, item.author, item.description).to_lowercase(),
-            );
-            text.contains(&query)
-        });
-        if self.plugin_sort_by_name {
-            rows.sort_by_cached_key(|(folder, metadata)| {
-                metadata
-                    .as_ref()
-                    .map_or(folder.as_str(), |item| item.name.as_str())
-                    .to_lowercase()
-            });
-        }
-        for (folder, metadata) in rows {
+        let rows = plugin_rows(
+            rows,
+            &self.plugin_catalog,
+            &self.plugin_query,
+            self.plugin_sort_by_name,
+        );
+        for row in rows {
+            let (folder, metadata) = match row {
+                PluginRow::Installed(folder, metadata) => (folder, metadata),
+                PluginRow::Available(plugin) => {
+                    let metadata = crate::plugins::Metadata {
+                        id: String::new(),
+                        name: plugin.name.clone(),
+                        author: plugin.repository.clone(),
+                        version: String::new(),
+                        repository: plugin.repository.clone(),
+                        description: plugin.description.clone(),
+                    };
+                    ui.group(|ui| {
+                        ui.set_min_width(ui.available_width());
+                        let mut state =
+                            egui::collapsing_header::CollapsingState::load_with_default_open(
+                                ui.ctx(),
+                                ui.make_persistent_id((
+                                    "available-plugin-card",
+                                    &plugin.repository,
+                                )),
+                                false,
+                            );
+                        plugin_card_header(
+                            ui,
+                            &mut state,
+                            &plugin.name,
+                            Some(&metadata),
+                            None,
+                            |ui| {
+                                if ui
+                                    .add_enabled(
+                                        !self.installing,
+                                        egui::Button::new(self.t("Install")),
+                                    )
+                                    .clicked()
+                                {
+                                    self.dialog =
+                                        Some(super::Dialog::InstallCatalogPlugin(plugin.clone()));
+                                }
+                            },
+                        );
+                        state.show_body_unindented(ui, |ui| {
+                            ui.separator();
+                            if ui.button(self.t("Open")).clicked() {
+                                self.update_app_link(&format!(
+                                    "https://github.com/{}",
+                                    plugin.repository
+                                ));
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    continue;
+                }
+            };
             let enabled = !self.prefs.disabled_plugins.contains(&folder);
             let pending = self.prefs.pending_plugin_removals.contains_key(&folder);
             let needs_restart = self
@@ -1030,7 +1231,7 @@ impl App {
                     &mut state,
                     &folder,
                     metadata.as_ref(),
-                    self.palette().green,
+                    Some(self.palette().green),
                     |ui| {
                         if pending {
                             if ui.button(self.t("Cancel removal")).clicked() {

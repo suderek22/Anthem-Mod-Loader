@@ -12,9 +12,133 @@ use url::Url;
 
 pub const DEFAULT_REGISTRY_URL: &str = "https://fh2mods.com/api/mods/v1?kind=all";
 pub const FH3_REGISTRY_URL: &str = "https://thelapboard.com/api/collections/fh3_mods/records";
+pub const PLUGIN_REGISTRY_URL: &str = "https://thelapboard.com/api/collections/aml_plugins/records";
 const PAGE_LIMIT: usize = 100;
 const MAX_PAGES: usize = 100;
 const PAGE_SIZE_LIMIT: u64 = 16 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct CatalogPlugin {
+    pub name: String,
+    pub description: String,
+    pub repository: String,
+}
+
+fn map_catalog_plugin(item: &Value) -> Result<CatalogPlugin> {
+    let name = text(item, &["name"]);
+    let source = text(item, &["github_url"]);
+    ensure!(!name.is_empty(), "Plugin catalog record has no name.");
+    let url = Url::parse(&source).context("Plugin catalog has an invalid GitHub URL")?;
+    let segments = url
+        .path_segments()
+        .context("Plugin repository has no path")?
+        .collect::<Vec<_>>();
+    ensure!(
+        url.scheme() == "https"
+            && url.host_str() == Some("github.com")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && segments.len() == 2,
+        "Plugin catalog contains an unsupported GitHub repository URL."
+    );
+    let repository = repository_from_source(&source);
+    crate::github::validate_repository(&repository)?;
+    Ok(CatalogPlugin {
+        name,
+        description: text(item, &["description"]),
+        repository,
+    })
+}
+
+#[cfg(test)]
+mod plugin_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn parses_public_plugin_records_and_rejects_untrusted_urls() {
+        let mut record = serde_json::json!({
+            "name": "Changelog",
+            "description": "Release history",
+            "github_url": "https://github.com/suderek22/AML-Changelog"
+        });
+        let plugin = map_catalog_plugin(&record).unwrap();
+        assert_eq!(plugin.repository, "suderek22/AML-Changelog");
+        assert_eq!(plugin.description, "Release history");
+        for source in [
+            "http://github.com/a/b",
+            "https://github.com/a/b/extra",
+            "https://github.com@evil.example/a/b",
+            "https://github.com/a/b?x=1",
+        ] {
+            record["github_url"] = source.into();
+            assert!(map_catalog_plugin(&record).is_err(), "{source}");
+        }
+    }
+}
+
+pub fn fetch_plugin_catalog() -> Result<Vec<CatalogPlugin>> {
+    let client = client(&["thelapboard.com"])?;
+    let mut catalog = Vec::new();
+    let mut repositories = std::collections::HashSet::new();
+    for page in 1..=MAX_PAGES {
+        let mut url = Url::parse(PLUGIN_REGISTRY_URL)?;
+        url.query_pairs_mut()
+            .append_pair("perPage", &PAGE_LIMIT.to_string())
+            .append_pair("page", &page.to_string());
+        let response = client
+            .get(url)
+            .header(USER_AGENT, crate::USER_AGENT)
+            .header(ACCEPT, "application/json")
+            .send()
+            .context("Could not read the plugin catalog")?;
+        ensure!(
+            response.status().is_success(),
+            "Plugin catalog returned HTTP {}.",
+            response.status()
+        );
+        ensure!(
+            !response
+                .content_length()
+                .is_some_and(|size| size > PAGE_SIZE_LIMIT),
+            "Plugin catalog response is too large."
+        );
+        let mut bytes = Vec::new();
+        response
+            .take(PAGE_SIZE_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .context("Could not read plugin catalog response")?;
+        ensure!(
+            bytes.len() as u64 <= PAGE_SIZE_LIMIT,
+            "Plugin catalog response is too large."
+        );
+        let payload: Value =
+            serde_json::from_slice(&bytes).context("Plugin catalog returned invalid JSON")?;
+        let total_pages = payload["totalPages"]
+            .as_u64()
+            .context("Plugin catalog has invalid pagination")?;
+        ensure!(
+            total_pages <= MAX_PAGES as u64,
+            "Plugin catalog exceeds the page limit."
+        );
+        let items = payload["items"]
+            .as_array()
+            .context("Plugin catalog has no items list")?;
+        for item in items {
+            let plugin = map_catalog_plugin(item)?;
+            ensure!(
+                repositories.insert(plugin.repository.to_ascii_lowercase()),
+                "Plugin catalog contains a duplicate repository."
+            );
+            catalog.push(plugin);
+        }
+        if page as u64 >= total_pages {
+            return Ok(catalog);
+        }
+    }
+    bail!("Plugin catalog exceeds the page limit.")
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ModRequirement {

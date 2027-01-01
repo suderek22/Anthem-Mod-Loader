@@ -1,6 +1,6 @@
-# Anthem Mod Loader
+# Anthem Mod Manager
 
-I built Anthem Mod Loader as a portable companion for Azimuth and the Forza mod platforms. It puts installed mods, updates, INI settings, logs, and mod shops in one place, so you do not have to manage every DLL by hand.
+I built Anthem Mod Manager as a portable companion for Azimuth and the Forza mod platforms. It puts installed mods, updates, INI settings, logs, and mod shops in one place, so you do not have to manage every DLL by hand.
 
 This is a standalone Windows app, not a replacement for Azimuth or an in-game mod. It does not include Azimuth, game files, or downloaded mods.
 
@@ -38,12 +38,16 @@ The mod manager's requirements are separate from Azimuth's and the game's hardwa
 ## Download and install
 
 1. Open [Releases](https://github.com/suderek22/Anthem-Mod-Loader/releases/latest).
-2. Download `AnthemModLoader-<version>-win64.zip`, not GitHub's source-code archive.
-3. Extract the ZIP to a writable folder. It contains only `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`.
-4. Run `Anthem Mod Loader.exe`.
+2. Download `AnthemModManager-<version>-win64.zip`, not GitHub's source-code archive.
+3. Extract the ZIP to a writable folder. It contains only `Anthem Mod Manager.exe`, `README.md`, and `LICENSE`.
+4. Run `Anthem Mod Manager.exe`.
 5. Choose your game, browse to the folder containing `azimuth.exe`, and click **Connect**.
 
 There is no installer, and you do not need to copy this app into `fh2-mods`. The EXE can run by itself; README and LICENSE are included as documentation. To update the manager, close it and replace it with the new release. On first launch, version 0.5.0 migrates existing language, theme, game, installation paths, and per-install mod metadata from the previous Windows-user settings.
+
+Starting with 0.7.3, the executable is named `Anthem Mod Manager.exe`. When
+upgrading from an older release, remove the old `Anthem Mod Loader.exe` after
+installing the new one. Existing settings and plugin data remain in place.
 
 ## Games and loaders
 
@@ -76,9 +80,14 @@ this settings page loads disabled plugins for their settings only; their
 native code still runs with the launcher's permissions. Their other
 contributions remain disabled.
 
-Drop a plugin folder or ZIP onto the Plugins page to install it. The launcher
+Browse available plugins from the thelapboard.com catalog, or drop a plugin
+folder or ZIP onto the Plugins page to install it. Catalog installs download
+the latest ZIP from the listed GitHub repository after confirmation. The launcher
 validates the package separately and offers to restart; existing plugins are
-not overwritten. A plugin becomes active after restarting the launcher.
+not overwritten. Installed plugins appear first in the default list, with
+available plugins below them. The launcher also offers to restart after
+enabling, disabling, or scheduling a plugin for removal. A plugin becomes
+active after restarting the launcher.
 
 Plugins may add tabs, actions, requirement panels, themes, fonts, languages,
 and compatible Azimuth games. Plugin games keep separate paths, mod state,
@@ -95,15 +104,15 @@ on restart but preserves settings stored separately under `plugin-data`.
 Previous
 plugin folders are retained in
 `%APPDATA%\AnthemModLoader\plugin-update-backups`; these backups can contain
-personal settings. The FH2Mods plugin catalog is not available yet.
+personal settings.
 
 Two additional plugins can be built from this repository: **FH2Mods
 Changelog** displays release notes below shop requirements (three releases by
 default; configurable from one to five in Settings > Plugins), and
 **Calculator** adds a four-function calculator tab. The changelog plugin
 requests public FH2Mods data, caches results for the current session, and
-respects the service's rate limit. These plugins do not yet have published
-update repositories. See the creation guide for build and installation steps.
+respects the service's rate limit. See the creation guide for build and
+installation steps.
 They require a launcher build supporting the `select` and `button_row` widgets.
 
 The [plugin specification](https://github.com/suderek22/Anthem-Mod-Loader/blob/main/documents/plugin_specification.md) and
@@ -193,7 +202,7 @@ cargo test --target x86_64-pc-windows-msvc
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.7.2` and author `suderek22` properties, and packages exactly `Anthem Mod Loader.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
+`build.ps1` runs tests, builds the native release EXE, runs its `--smoke-test`, validates the embedded version `0.7.3` and author `suderek22` properties, and packages exactly `Anthem Mod Manager.exe`, `README.md`, and `LICENSE`. Runtime assets and the Visual C++ runtime are embedded or statically linked; build output is not committed.
 
 ## Contributing
 

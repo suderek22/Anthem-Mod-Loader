@@ -508,6 +508,14 @@ pub fn latest_release(
 ) -> Result<Option<ReleaseUpdate>> {
     let repository = canonical_repository(repository);
     let release = release_metadata(repository, force_refresh, false)?;
+    select_release(repository, release, installed_version)
+}
+
+fn select_release(
+    repository: &str,
+    release: ReleaseMetadata,
+    installed_version: Option<&str>,
+) -> Result<Option<ReleaseUpdate>> {
     ensure!(
         !release.tag_name.trim().is_empty(),
         "The latest release has no version tag."
@@ -519,7 +527,8 @@ pub fn latest_release(
     {
         return Ok(None);
     }
-    let extra_version = Regex::new(r"(?i)Extra[_ -]Options[_ -](\d+(?:\.\d+)+)").unwrap();
+    let extra_version = Regex::new(r"(?i)Extra[_ -]*Options[_ -]+(\d+(?:\.\d+)+)").unwrap();
+    let mut selected: Option<(Asset, String)> = None;
     for asset in release.assets {
         if !asset.name.to_lowercase().ends_with(".zip") {
             continue;
@@ -532,6 +541,18 @@ pub fn latest_release(
         } else {
             tag_version.to_owned()
         };
+        if selected
+            .as_ref()
+            .is_some_and(|(_, selected_version)| !has_newer_version(&version, selected_version))
+        {
+            continue;
+        }
+        selected = Some((asset, version));
+        if !extra_options {
+            break;
+        }
+    }
+    if let Some((asset, version)) = selected {
         if installed_version.is_some_and(|installed| !has_newer_version(&version, installed)) {
             return Ok(None);
         }
@@ -553,6 +574,22 @@ pub fn latest_release(
         "Release {} has no downloadable ZIP asset.",
         release.tag_name
     )
+}
+
+pub fn latest_app_release(installed_version: &str) -> Result<Option<ReleaseUpdate>> {
+    app_release_with(|repository| latest_release(repository, Some(installed_version), true))
+}
+
+fn app_release_with(
+    mut lookup: impl FnMut(&str) -> Result<Option<ReleaseUpdate>>,
+) -> Result<Option<ReleaseUpdate>> {
+    const OLD: &str = "suderek22/Anthem-Mod-Loader";
+    const NEW: &str = "suderek22/Anthem-Mod-Manager";
+    match lookup(OLD) {
+        Ok(update) => Ok(update),
+        Err(first) => lookup(NEW)
+            .with_context(|| format!("Both app repositories failed; {OLD}: {first:#}; {NEW}")),
+    }
 }
 
 fn fh3_release_asset(release: &ReleaseMetadata) -> Result<&Asset> {
@@ -648,6 +685,29 @@ pub fn validate_release_repository(asset_url: &str, repository: &str) -> Result<
         "The loader package is not a release asset from its official repository."
     );
     Ok(())
+}
+
+pub fn release_page(update: &ReleaseUpdate) -> Result<String> {
+    let url = Url::parse(&update.download_url).context("Invalid GitHub release URL")?;
+    let parts: Vec<_> = url
+        .path_segments()
+        .context("GitHub release URL has no path")?
+        .collect();
+    ensure!(
+        url.scheme() == "https"
+            && url.host_str() == Some("github.com")
+            && parts.len() == 6
+            && parts[2] == "releases"
+            && parts[3] == "download"
+            && !parts[4].is_empty(),
+        "Invalid GitHub release asset URL."
+    );
+    let repository = format!("{}/{}", parts[0], parts[1]);
+    validate_release_repository(&update.download_url, &repository)?;
+    Ok(format!(
+        "https://github.com/{repository}/releases/tag/{}",
+        parts[4]
+    ))
 }
 
 pub fn download_release(update: &ReleaseUpdate, output: &mut File) -> Result<()> {
@@ -920,6 +980,75 @@ pub fn download_catalog_asset(url: &str, output: &mut File) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_options_uses_latest_asset_version_not_azimuth_tag_or_asset_order() {
+        let release = ReleaseMetadata {
+            tag_name: "Azimuth_v1.0.4-2".into(),
+            assets: ["0.7.0", "0.7.1"].iter().map(|version| Asset {
+                name: format!("ForzaXB1_ExtraOptions_{version}-release.zip"),
+                browser_download_url: format!("https://github.com/{EXTRA_OPTIONS_REPOSITORY}/releases/download/Azimuth_v1.0.4-2/ForzaXB1_ExtraOptions_{version}-release.zip"),
+            }).collect(),
+        };
+        let update = select_release(EXTRA_OPTIONS_REPOSITORY, release.clone(), Some("0.7.0"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(update.version, "0.7.1");
+        assert!(update.asset_name.contains("0.7.1"));
+        assert!(
+            select_release(EXTRA_OPTIONS_REPOSITORY, release, Some("0.7.1"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn app_update_falls_back_only_on_failure() {
+        let mut calls = Vec::new();
+        let result = app_release_with(|repository| {
+            calls.push(repository.to_owned());
+            if repository.ends_with("Loader") {
+                anyhow::bail!("missing")
+            }
+            Ok(None)
+        })
+        .unwrap();
+        assert!(result.is_none());
+        assert_eq!(
+            calls,
+            [
+                "suderek22/Anthem-Mod-Loader",
+                "suderek22/Anthem-Mod-Manager"
+            ]
+        );
+        let mut count = 0;
+        app_release_with(|_| {
+            count += 1;
+            Ok(None)
+        })
+        .unwrap();
+        assert_eq!(count, 1);
+        assert!(app_release_with(|_| anyhow::bail!("offline")).is_err());
+    }
+
+    #[test]
+    fn app_update_page_uses_the_actual_release_repository() {
+        let update = ReleaseUpdate {
+            download_url:
+                "https://github.com/suderek22/Anthem-Mod-Manager/releases/download/v0.8.0/app.zip"
+                    .into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            release_page(&update).unwrap(),
+            "https://github.com/suderek22/Anthem-Mod-Manager/releases/tag/v0.8.0"
+        );
+        let unsafe_update = ReleaseUpdate {
+            download_url: "https://example.com/owner/repo/releases/download/v1/app.zip".into(),
+            ..Default::default()
+        };
+        assert!(release_page(&unsafe_update).is_err());
+    }
 
     #[test]
     fn fh3_release_selects_binary_assets_and_rejects_ambiguous_releases() {

@@ -1,4 +1,4 @@
-# Creating an Anthem Mod Loader plugin
+# Creating an Anthem Mod Manager plugin
 
 This guide walks through the current plugin interface using the three examples
 in this repository. For the complete contract and validation rules, see the
