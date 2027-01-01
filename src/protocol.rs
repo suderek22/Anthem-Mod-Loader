@@ -48,7 +48,7 @@ pub fn register_protocol() -> Result<()> {
         use winreg::enums::HKEY_CURRENT_USER;
         let base = RegKey::predef(HKEY_CURRENT_USER);
         let (scheme, _) = base.create_subkey("Software\\Classes\\fh2mods")?;
-        scheme.set_value("", &"URL:Anthem Mod Loader")?;
+        scheme.set_value("", &"URL:Anthem Mod Manager")?;
         scheme.set_value("URL Protocol", &"")?;
         let (command, _) =
             base.create_subkey("Software\\Classes\\fh2mods\\shell\\open\\command")?;

@@ -11,7 +11,7 @@ pub mod registry;
 pub mod settings;
 pub mod ui;
 
-pub const APP_NAME: &str = "Anthem Mod Loader";
+pub const APP_NAME: &str = "Anthem Mod Manager";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const APP_AUTHOR: &str = "suderek22";
-pub const USER_AGENT: &str = concat!("Anthem-Mod-Loader/", env!("CARGO_PKG_VERSION"));
+pub const USER_AGENT: &str = concat!("Anthem-Mod-Manager/", env!("CARGO_PKG_VERSION"));

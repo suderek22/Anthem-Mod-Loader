@@ -23,7 +23,7 @@ fn report_error(message: &str) {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let title: Vec<u16> = std::ffi::OsStr::new("Anthem Mod Loader")
+    let title: Vec<u16> = std::ffi::OsStr::new(anthem_mod_loader::APP_NAME)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();

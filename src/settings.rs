@@ -601,6 +601,22 @@ mod tests {
     }
 
     #[test]
+    fn plugin_catalog_strings_are_translated() {
+        for (language, _) in LANGUAGES.iter().skip(1) {
+            let translator = Translator::new(language).unwrap();
+            for key in [
+                "Available plugins",
+                "Installed",
+                "Install plugin",
+                "Loading plugin catalog…",
+                "Plugin catalog failed",
+            ] {
+                assert_ne!(translator.translate(key), key, "{language}: {key}");
+            }
+        }
+    }
+
+    #[test]
     fn fh3_shop_strings_are_translated() {
         for (language, _) in LANGUAGES.iter().skip(1) {
             let translator = Translator::new(language).unwrap();

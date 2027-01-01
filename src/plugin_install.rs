@@ -170,10 +170,35 @@ pub fn install(source: &Path, plugins: &Path, installed_ids: &HashSet<String>) -
     install_with(source, plugins, installed_ids, inspect_in_subprocess)
 }
 
+pub fn install_catalog(
+    source: &Path,
+    plugins: &Path,
+    installed_ids: &HashSet<String>,
+    repository: &str,
+) -> Result<Metadata> {
+    install_with_expected(
+        source,
+        plugins,
+        installed_ids,
+        Some(repository),
+        inspect_in_subprocess,
+    )
+}
+
 fn install_with(
     source: &Path,
     plugins: &Path,
     installed_ids: &HashSet<String>,
+    inspect: impl FnOnce(&Path, &Path) -> Result<Metadata>,
+) -> Result<Metadata> {
+    install_with_expected(source, plugins, installed_ids, None, inspect)
+}
+
+fn install_with_expected(
+    source: &Path,
+    plugins: &Path,
+    installed_ids: &HashSet<String>,
+    repository: Option<&str>,
     inspect: impl FnOnce(&Path, &Path) -> Result<Metadata>,
 ) -> Result<Metadata> {
     let source_metadata = plugin_updates::regular_metadata(source)?;
@@ -214,6 +239,12 @@ fn install_with(
     }
     let root = package_root(&payload)?;
     let metadata = inspect(&root, scratch.path())?;
+    if let Some(repository) = repository {
+        ensure!(
+            crate::github::same_repository(&metadata.repository, repository),
+            "Plugin package repository does not match the catalog."
+        );
+    }
     plugin_updates::folder_name(&metadata.id)?;
     ensure!(
         !installed_ids
@@ -255,6 +286,61 @@ mod tests {
             archive.write_all(data).unwrap();
         }
         archive.finish().unwrap();
+    }
+
+    #[test]
+    fn catalog_install_rejects_mismatched_repository_before_installing() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("package.zip");
+        zip(&source, &[("plugin.dll", b"dll")]);
+        let plugins = root.path().join("plugins");
+        let result = install_with_expected(
+            &source,
+            &plugins,
+            &HashSet::new(),
+            Some("owner/repo"),
+            |_, _| {
+                let mut item = metadata();
+                item.repository = "other/repo".into();
+                Ok(item)
+            },
+        );
+        assert!(result.is_err());
+        assert!(!plugins.join("example").exists());
+    }
+
+    #[test]
+    #[ignore = "downloads and inspects a live catalog plugin in an isolated folder"]
+    fn live_catalog_plugin_downloads_and_installs() {
+        let launcher = std::env::var_os("ANTHEM_TEST_LAUNCHER").expect("Set ANTHEM_TEST_LAUNCHER");
+        let catalog = crate::registry::fetch_plugin_catalog().unwrap();
+        let plugin = catalog
+            .iter()
+            .find(|item| {
+                item.repository
+                    .eq_ignore_ascii_case("suderek22/AML-Changelog")
+            })
+            .expect("Changelog is missing from the catalog");
+        let release = crate::github::latest_release(&plugin.repository, None, true)
+            .unwrap()
+            .unwrap();
+        crate::github::validate_release_repository(&release.download_url, &plugin.repository)
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("package.zip");
+        let mut file = File::create(&source).unwrap();
+        crate::github::download_release(&release, &mut file).unwrap();
+        drop(file);
+        let plugins = root.path().join("plugins");
+        let metadata = install_with_expected(
+            &source,
+            &plugins,
+            &HashSet::new(),
+            Some(&plugin.repository),
+            |directory, scratch| inspect_with_executable(Path::new(&launcher), directory, scratch),
+        )
+        .unwrap();
+        assert!(plugins.join(metadata.id).join("plugin.dll").is_file());
     }
 
     #[test]

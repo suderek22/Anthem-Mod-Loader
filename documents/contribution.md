@@ -1,6 +1,6 @@
-# Contributing to Anthem Mod Loader
+# Contributing to Anthem Mod Manager
 
-Thanks for helping improve Anthem Mod Loader. Keep changes focused and preserve the safety of users' game installations.
+Thanks for helping improve Anthem Mod Manager. Keep changes focused and preserve the safety of users' game installations.
 
 ## Branches
 

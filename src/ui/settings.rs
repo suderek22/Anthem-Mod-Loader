@@ -487,7 +487,7 @@ fn bug_report_url() -> String {
         .expect("static GitHub URL is valid");
     url.query_pairs_mut().append_pair(
         "body",
-        &format!("## Description\n\n\n## System\n- Anthem Mod Loader: {APP_VERSION}\n- OS: {}\n- Architecture: {}\n", std::env::consts::OS, std::env::consts::ARCH),
+        &format!("## Description\n\n\n## System\n- Anthem Mod Manager: {APP_VERSION}\n- OS: {}\n- Architecture: {}\n", std::env::consts::OS, std::env::consts::ARCH),
     );
     url.into()
 }

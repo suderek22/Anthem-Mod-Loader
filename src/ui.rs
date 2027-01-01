@@ -390,7 +390,8 @@ enum Dialog {
     RemovePlugin(String, Option<crate::plugins::Metadata>),
     RestartAfterPluginInstall(String),
     UpdateAll(u64, Vec<(InstalledMod, ReleaseUpdate)>),
-    AppUpdate(String),
+    AppUpdate(ReleaseUpdate),
+    InstallCatalogPlugin(registry::CatalogPlugin),
     ApplyProfile(crate::profiles::Profile),
     DeleteProfile(crate::profiles::Profile),
     UpdateProfile(crate::profiles::Profile),
@@ -566,6 +567,7 @@ enum UiEvent {
         ask_before_install: bool,
     },
     AppUpdate(Result<Option<ReleaseUpdate>, String>),
+    PluginCatalog(Result<Vec<registry::CatalogPlugin>, String>),
     PluginUpdateCheck {
         id: String,
         automatic: bool,
@@ -804,6 +806,9 @@ pub struct App {
     selected_plugin_settings: Option<String>,
     plugin_query: String,
     plugin_sort_by_name: bool,
+    plugin_catalog: Vec<registry::CatalogPlugin>,
+    plugin_catalog_loading: bool,
+    plugin_catalog_error: Option<String>,
     tab: Tab,
     status: String,
     mods: Vec<InstalledMod>,
@@ -1152,6 +1157,9 @@ impl App {
             selected_plugin_settings: None,
             plugin_query: String::new(),
             plugin_sort_by_name: false,
+            plugin_catalog: Vec::new(),
+            plugin_catalog_loading: false,
+            plugin_catalog_error: None,
             tab: Tab::Installed,
             status: initial_status,
             mods: Vec::new(),
@@ -1226,6 +1234,7 @@ impl App {
             app.refresh_fh3_catalog(false);
         }
         app.check_app_update();
+        app.refresh_plugin_catalog();
         app.check_automatic_plugin_updates();
         if app.root.is_some() {
             app.check_all_updates(false, false);
@@ -1489,8 +1498,7 @@ impl App {
         self.about_update_status = self.t("Checking for updates…");
         self.worker(|sender| {
             let result =
-                github::latest_release("suderek22/Anthem-Mod-Loader", Some(APP_VERSION), true)
-                    .map_err(|error| format!("{error:#}"));
+                github::latest_app_release(APP_VERSION).map_err(|error| format!("{error:#}"));
             let _ = sender.send(UiEvent::AppUpdate(result));
         });
     }
@@ -2698,10 +2706,10 @@ impl App {
                         if let Some(Dialog::RestartAfterPluginInstall(name)) = &self.dialog {
                             self.pending_plugin_restart = Some(name.clone());
                         }
-                        self.dialog = Some(Dialog::AppUpdate(update.version));
+                        self.dialog = Some(Dialog::AppUpdate(update));
                     }
                     Ok(None) => {
-                        self.about_update_status = self.t("Anthem Mod Loader is up to date.");
+                        self.about_update_status = self.t("Anthem Mod Manager is up to date.");
                         self.status = format!("v{APP_VERSION} · Latest");
                     }
                     Err(error) => {
@@ -2709,6 +2717,16 @@ impl App {
                         self.status = format!("App update check failed: {error}");
                     }
                 },
+                UiEvent::PluginCatalog(result) => {
+                    self.plugin_catalog_loading = false;
+                    match result {
+                        Ok(catalog) => {
+                            self.plugin_catalog = catalog;
+                            self.plugin_catalog_error = None;
+                        }
+                        Err(error) => self.plugin_catalog_error = Some(error),
+                    }
+                }
                 UiEvent::PluginUpdateCheck {
                     id,
                     automatic,
@@ -3091,10 +3109,14 @@ impl App {
             ),
             Dialog::RestartAfterPluginInstall(_) => self.t("Restart launcher"),
             Dialog::UpdateAll(..) => self.t("Update all mods"),
-            Dialog::AppUpdate(version) => format!(
-                "{}: {version}",
-                self.t("Anthem Mod Loader update available")
+            Dialog::AppUpdate(update) => format!(
+                "{}: {}",
+                self.t("Anthem Mod Manager update available"),
+                update.version
             ),
+            Dialog::InstallCatalogPlugin(plugin) => {
+                format!("{}: {}", self.t("Install plugin"), plugin.name)
+            }
             Dialog::ApplyProfile(profile) => self
                 .translator
                 .format("Apply profile: {p0}", &[&profile.name]),
@@ -3300,15 +3322,24 @@ impl App {
                         ui.colored_label(self.palette().orange, error);
                         if ui.button(self.t("Close")).clicked() { answer = Some(false); }
                     }
-                    Dialog::AppUpdate(version) => {
+                    Dialog::AppUpdate(update) => {
                         ui.label(self.translator.format("You are running {p0}. Open the release download page?", &[APP_VERSION]));
                         ui.horizontal(|ui| {
                             if ui.button(self.t("No")).clicked() {
                                 answer = Some(false);
                             }
-                            if ui.button(format!("{} {version}", self.t("Open"))).clicked() {
+                            if ui.button(format!("{} {}", self.t("Open"), update.version)).clicked() {
                                 answer = Some(true);
                             }
+                        });
+                    }
+                    Dialog::InstallCatalogPlugin(plugin) => {
+                        ui.label(self.t("Plugins are native code and run with the launcher's permissions."));
+                        ui.label(format!("{} ({})", plugin.name, plugin.repository));
+                        ui.label(&plugin.description);
+                        ui.horizontal(|ui| {
+                            if ui.button(self.t("Cancel")).clicked() { answer = Some(false); }
+                            if ui.button(self.t("Install")).clicked() { answer = Some(true); }
                         });
                     }
                     Dialog::ApplyProfile(profile) => {
@@ -3430,11 +3461,17 @@ impl App {
                         self.update_mods(items);
                     }
                 }
-                Dialog::AppUpdate(_) => {
+                Dialog::AppUpdate(update) => {
                     if accepted {
-                        self.update_app_link(
-                            "https://github.com/suderek22/Anthem-Mod-Loader/releases/latest",
-                        );
+                        match github::release_page(&update) {
+                            Ok(url) => self.update_app_link(&url),
+                            Err(error) => self.status = format!("{error:#}"),
+                        }
+                    }
+                }
+                Dialog::InstallCatalogPlugin(plugin) => {
+                    if accepted {
+                        self.install_catalog_plugin(plugin);
                     }
                 }
                 Dialog::ApplyProfile(profile) => {
@@ -3692,7 +3729,7 @@ impl App {
     }
 
     fn draw_help(&self, ui: &mut egui::Ui) {
-        ui.heading(self.t("How to use Anthem Mod Loader"));
+        ui.heading(self.t("How to use Anthem Mod Manager"));
         ui.separator();
         egui::ScrollArea::vertical().show(ui, |ui| {
         for (heading, body) in [

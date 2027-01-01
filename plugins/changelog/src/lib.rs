@@ -436,7 +436,7 @@ static DESCRIPTOR: Descriptor = Descriptor {
     abi_version: 1,
     id: c"changelog".as_ptr(),
     name: c"FH2Mods Changelog".as_ptr(),
-    author: c"Anthem Mod Loader".as_ptr(),
+    author: c"Anthem Mod Manager".as_ptr(),
     version: c"1.0.0".as_ptr(),
     repository: c"".as_ptr(),
     description: c"Shows FH2Mods release notes under mod requirements.".as_ptr(),
